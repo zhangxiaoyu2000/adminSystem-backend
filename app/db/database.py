@@ -1,0 +1,379 @@
+# -*- coding: utf-8 -*-
+"""数据库访问层：MariaDB/MySQL 连接池 + RBAC + 三类记录 + IP 限流"""
+import asyncio
+import json
+import threading
+import time
+from datetime import datetime, timedelta
+from typing import Any, Dict, List, Optional, Tuple
+
+import pymysql
+from pymysql.cursors import DictCursor
+
+from app.core import auth
+from app.core.config import CONFIG_PATH
+
+
+def _load_db_cfg() -> Dict[str, Any]:
+    with open(CONFIG_PATH, encoding="utf-8") as f:
+        cfg = json.load(f)
+    return cfg.get("database", {
+        "host": "127.0.0.1", "port": 3306, "user": "smapp",
+        "password": "SmApp_2026_7qW2rT", "database": "server_monitor",
+        "charset": "utf8mb4",
+    })
+
+
+DB_CFG = _load_db_cfg()
+
+# RBAC 查询缓存（key=api_key, value=(expire_ts, user_dict, perms_set)）
+_rbac_cache: Dict[str, Tuple[float, Dict[str, Any], set]] = {}
+_cache_lock = threading.Lock()
+RBAC_CACHE_SEC = 60
+
+
+def get_conn():
+    return pymysql.connect(
+        host=DB_CFG.get("host", "127.0.0.1"),
+        port=int(DB_CFG.get("port", 3306)),
+        user=DB_CFG.get("user", "smapp"),
+        password=DB_CFG.get("password", ""),
+        db=DB_CFG.get("database", "server_monitor"),
+        charset=DB_CFG.get("charset", "utf8mb4"),
+        cursorclass=DictCursor,
+        autocommit=True,
+    )
+
+
+def now_str() -> str:
+    return datetime.now().strftime("%Y-%m-%d %H:%M:%S")
+
+
+# ---------------- RBAC ----------------
+def query_permissions(api_key: str) -> Optional[Dict[str, Any]]:
+    """根据 api_key 查询用户及其权限集合（带缓存）。返回 None 表示无效/禁用。"""
+    cache_hit = _rbac_cache.get(api_key)
+    if cache_hit and cache_hit[0] > time.time():
+        return {"user": cache_hit[1], "permissions": set(cache_hit[2]), "source": "cache"}
+
+    conn = None
+    try:
+        conn = get_conn()
+        with conn.cursor() as cur:
+            cur.execute(
+                "SELECT u.id,u.username,u.display_name,u.status "
+                "FROM users u WHERE u.api_key=%s AND u.status=1 LIMIT 1",
+                (api_key,),
+            )
+            user = cur.fetchone()
+            if not user:
+                _rbac_cache.pop(api_key, None)
+                return None
+            cur.execute(
+                "SELECT DISTINCT p.name FROM permissions p "
+                "JOIN role_permissions rp ON rp.permission_id=p.id "
+                "JOIN user_roles ur ON ur.role_id=rp.role_id "
+                "WHERE ur.user_id=%s",
+                (user["id"],),
+            )
+            perms = set(r["name"] for r in cur.fetchall())
+        result = {"user": user, "permissions": perms, "source": "db"}
+        with _cache_lock:
+            _rbac_cache[api_key] = (time.time() + RBAC_CACHE_SEC, user, perms)
+        return result
+    except Exception:
+        # DB 故障时：若有过期缓存则降级使用，保证服务可用
+        if cache_hit:
+            return {"user": cache_hit[1], "permissions": set(cache_hit[2]), "source": "stale_cache"}
+        return None
+    finally:
+        if conn:
+            conn.close()
+
+
+def clear_rbac_cache(api_key: Optional[str] = None):
+    with _cache_lock:
+        if api_key:
+            _rbac_cache.pop(api_key, None)
+        else:
+            _rbac_cache.clear()
+
+
+def list_users() -> List[Dict[str, Any]]:
+    conn = None
+    try:
+        conn = get_conn()
+        with conn.cursor() as cur:
+            cur.execute(
+                "SELECT u.id,u.username,u.display_name,u.status,u.created_at,"
+                "GROUP_CONCAT(r.name ORDER BY r.name) AS roles "
+                "FROM users u LEFT JOIN user_roles ur ON ur.user_id=u.id "
+                "LEFT JOIN roles r ON r.id=ur.role_id GROUP BY u.id ORDER BY u.id"
+            )
+            return cur.fetchall()
+    finally:
+        if conn:
+            conn.close()
+
+
+# ---------------- 登录鉴权（Token 模式） ----------------
+def get_user_by_username(username: str) -> Optional[Dict[str, Any]]:
+    """按登录名查用户（含密码哈希），不存在返回 None"""
+    conn = None
+    try:
+        conn = get_conn()
+        with conn.cursor() as cur:
+            cur.execute(
+                "SELECT id,username,display_name,status,password_hash "
+                "FROM users WHERE username=%s LIMIT 1",
+                (username,),
+            )
+            return cur.fetchone()
+    except Exception:
+        return None
+    finally:
+        if conn:
+            conn.close()
+
+
+def get_user_access(user_id: int) -> Tuple[List[str], set]:
+    """查用户角色与权限；admin 角色强制拥有全部权限"""
+    conn = None
+    try:
+        conn = get_conn()
+        with conn.cursor() as cur:
+            cur.execute(
+                "SELECT DISTINCT r.name AS name FROM roles r "
+                "JOIN user_roles ur ON ur.role_id=r.id WHERE ur.user_id=%s",
+                (user_id,),
+            )
+            roles = [r["name"] for r in cur.fetchall()]
+            cur.execute(
+                "SELECT DISTINCT p.name AS name FROM permissions p "
+                "JOIN role_permissions rp ON rp.permission_id=p.id "
+                "JOIN user_roles ur ON ur.role_id=rp.role_id WHERE ur.user_id=%s",
+                (user_id,),
+            )
+            perms = set(r["name"] for r in cur.fetchall())
+        if "admin" in roles:
+            perms |= auth.ALL_PERMISSIONS
+        return roles, perms
+    except Exception:
+        return [], set()
+    finally:
+        if conn:
+            conn.close()
+
+
+# ---------------- 采集 / 分析 / SSE 记录 ----------------
+def insert_collect(status: Dict[str, Any], source: str = "manual") -> Optional[int]:
+    conn = None
+    try:
+        conn = get_conn()
+        cpu = float(status.get("cpu", {}).get("usage_pct") or 0)
+        mem = float(status.get("memory", {}).get("usage_pct") or 0)
+        disks = status.get("disk", []) or []
+        disk_pct = max([float(d.get("usage_pct") or 0) for d in disks], default=0)
+        net = status.get("network", {}) or {}
+        with conn.cursor() as cur:
+            cur.execute(
+                "INSERT INTO collect_records "
+                "(ts,source,hostname,cpu_pct,mem_pct,disk_pct,load_1min,net_rx_bps,net_tx_bps,established,payload) "
+                "VALUES (%s,%s,%s,%s,%s,%s,%s,%s,%s,%s,%s)",
+                (
+                    status.get("timestamp") or now_str(), source,
+                    status.get("host", {}).get("hostname", ""),
+                    cpu, mem, disk_pct,
+                    float(status.get("cpu", {}).get("load_1min") or 0),
+                    int(net.get("rx_bytes_per_sec") or 0),
+                    int(net.get("tx_bytes_per_sec") or 0),
+                    int(net.get("established_conns") or 0),
+                    json.dumps(status, ensure_ascii=False),
+                ),
+            )
+            return cur.lastrowid
+    except Exception:
+        return None
+    finally:
+        if conn:
+            conn.close()
+
+
+def insert_analysis(record: Dict[str, Any]) -> Optional[int]:
+    conn = None
+    try:
+        conn = get_conn()
+        with conn.cursor() as cur:
+            cur.execute(
+                "INSERT INTO analysis_records "
+                "(collect_id,trigger_src,source,health_level,summary,issues_json,rec_json,"
+                "raw_output,elapsed_ms,error,prompt_sha) "
+                "VALUES (%s,%s,%s,%s,%s,%s,%s,%s,%s,%s,%s)",
+                (
+                    record.get("collect_id"), record.get("trigger", "manual"),
+                    record.get("source", "fallback"), record.get("health_level", ""),
+                    record.get("summary", ""),
+                    json.dumps(record.get("issues", []), ensure_ascii=False),
+                    json.dumps(record.get("recommendations", []), ensure_ascii=False),
+                    record.get("raw_output", ""),
+                    record.get("elapsed_ms"), record.get("error", ""),
+                    record.get("prompt_sha", ""),
+                ),
+            )
+            return cur.lastrowid
+    except Exception:
+        return None
+    finally:
+        if conn:
+            conn.close()
+
+
+def insert_sse_message(event_type: str, client_key: str, payload: Dict[str, Any],
+                       analysis_id: Optional[int] = None, delivered: bool = True) -> Optional[int]:
+    conn = None
+    try:
+        conn = get_conn()
+        with conn.cursor() as cur:
+            cur.execute(
+                "INSERT INTO sse_messages (event_type,client_key,analysis_id,payload,delivered) "
+                "VALUES (%s,%s,%s,%s,%s)",
+                (event_type, client_key[:120], analysis_id,
+                 json.dumps(payload, ensure_ascii=False)[:60000], 1 if delivered else 0),
+            )
+            return cur.lastrowid
+    except Exception:
+        return None
+    finally:
+        if conn:
+            conn.close()
+
+
+# ---------------- IP 限流 / 黑名单 ----------------
+def add_ip_request(ip: str, path: str, api_key: str = "") -> bool:
+    conn = None
+    try:
+        conn = get_conn()
+        with conn.cursor() as cur:
+            cur.execute(
+                "INSERT INTO ip_requests (ip,path,api_key,ts) VALUES (%s,%s,%s,NOW())",
+                (ip[:64], path[:255], (api_key or "")[:128]),
+            )
+        return True
+    except Exception:
+        return False
+    finally:
+        if conn:
+            conn.close()
+
+
+def count_ip_requests(ip: str, window_sec: int) -> int:
+    conn = None
+    try:
+        conn = get_conn()
+        with conn.cursor() as cur:
+            cur.execute(
+                "SELECT COUNT(*) AS n FROM ip_requests "
+                "WHERE ip=%s AND ts >= NOW() - INTERVAL %s SECOND",
+                (ip[:64], int(window_sec)),
+            )
+            row = cur.fetchone()
+            return int(row["n"]) if row else 0
+    except Exception:
+        return 0
+    finally:
+        if conn:
+            conn.close()
+
+
+def is_blacklisted(ip: str) -> Optional[Dict[str, Any]]:
+    conn = None
+    try:
+        conn = get_conn()
+        with conn.cursor() as cur:
+            cur.execute(
+                "SELECT id,ip,reason,hit_count,blocked_at,unblock_at FROM ip_blacklist "
+                "WHERE ip=%s AND status=1 AND unblock_at > NOW() LIMIT 1",
+                (ip[:64],),
+            )
+            return cur.fetchone()
+    except Exception:
+        return None
+    finally:
+        if conn:
+            conn.close()
+
+
+def add_blacklist(ip: str, reason: str, hit_count: int, block_sec: int) -> bool:
+    conn = None
+    try:
+        conn = get_conn()
+        unblock = (datetime.now() + timedelta(seconds=block_sec)).strftime("%Y-%m-%d %H:%M:%S")
+        with conn.cursor() as cur:
+            cur.execute(
+                "INSERT INTO ip_blacklist (ip,reason,hit_count,unblock_at,status) "
+                "VALUES (%s,%s,%s,%s,1) "
+                "ON DUPLICATE KEY UPDATE reason=VALUES(reason),hit_count=VALUES(hit_count),"
+                "unblock_at=VALUES(unblock_at),status=1,blocked_at=NOW()",
+                (ip[:64], reason[:255], int(hit_count), unblock),
+            )
+        return True
+    except Exception:
+        return False
+    finally:
+        if conn:
+            conn.close()
+
+
+def cleanup_expired_blacklist() -> int:
+    """定时解封：把过期的封禁标记 status=0。返回解封数量。"""
+    conn = None
+    try:
+        conn = get_conn()
+        with conn.cursor() as cur:
+            cur.execute(
+                "UPDATE ip_blacklist SET status=0 WHERE status=1 AND unblock_at <= NOW()"
+            )
+            return cur.rowcount or 0
+    except Exception:
+        return 0
+    finally:
+        if conn:
+            conn.close()
+
+
+def cleanup_old_requests(keep_hours: int = 2) -> int:
+    conn = None
+    try:
+        conn = get_conn()
+        with conn.cursor() as cur:
+            cur.execute(
+                "DELETE FROM ip_requests WHERE ts < NOW() - INTERVAL %s HOUR",
+                (int(keep_hours),),
+            )
+            return cur.rowcount or 0
+    except Exception:
+        return 0
+    finally:
+        if conn:
+            conn.close()
+
+
+def db_health() -> Dict[str, Any]:
+    conn = None
+    try:
+        conn = get_conn()
+        with conn.cursor() as cur:
+            cur.execute("SELECT 1 AS ok, VERSION() AS version")
+            row = cur.fetchone()
+        return {"ok": True, "version": row.get("version", "")}
+    except Exception as e:
+        return {"ok": False, "error": str(e)}
+    finally:
+        if conn:
+            conn.close()
+
+
+# ---------------- 异步包装（避免阻塞事件循环） ----------------
+async def async_call(fn, *args, **kwargs):
+    loop = asyncio.get_event_loop()
+    return await loop.run_in_executor(None, lambda: fn(*args, **kwargs))

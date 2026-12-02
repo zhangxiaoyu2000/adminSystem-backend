@@ -1,0 +1,12 @@
+{
+  "keys": {
+    "sm-admin-8f3a9c2d7e1b4f6a": {
+      "role": "admin",
+      "note": "管理员 - 全部权限"
+    },
+    "sm-viewer-2b7e4d1c9a3f8056": {
+      "role": "viewer",
+      "note": "只读 - 状态/SSE 订阅"
+    }
+  }
+}

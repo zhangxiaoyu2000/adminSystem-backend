@@ -1,0 +1,19 @@
+{
+  "$schema": "https://opencode.ai/config.json",
+  "_comment": "V1 只读分析模式：禁止一切系统工具，仅允许纯文本推理。free 模型无需订阅。",
+  "permission": {
+    "bash": "deny",
+    "write": "deny",
+    "edit": "deny",
+    "patch": "deny",
+    "task": "deny",
+    "skill": "deny",
+    "webfetch": "deny",
+    "websearch": "deny",
+    "read": "deny",
+    "glob": "deny",
+    "grep": "deny",
+    "external_directory": "deny",
+    "question": "deny"
+  }
+}

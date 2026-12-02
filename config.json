@@ -1,0 +1,117 @@
+{
+  "monitor": {
+    "enabled": true,
+    "sample_interval_sec": 2,
+    "status_push_interval_sec": 5,
+    "memory_sample_interval_sec": 5,
+    "proc_baseline_reset_sec": 180,
+    "baseline_window_sec": 60,
+    "history_points": 5,
+    "sse_heartbeat_sec": 15,
+    "analyze_timeout_sec": 30
+  },
+  "thresholds": {
+    "cpu": {
+      "enabled": true,
+      "abs_pct": 80,
+      "rise_pct_points": 30,
+      "sustain_pct": 90,
+      "sustain_count": 3
+    },
+    "memory": {
+      "enabled": true,
+      "rise_pct_points_per_min": 15,
+      "available_min_pct": 10,
+      "sustain_count": 2
+    },
+    "port_traffic": {
+      "enabled": true,
+      "ports": [80, 8000],
+      "rise_ratio": 2.0,
+      "min_conns": 100,
+      "min_bytes_delta": 1048576,
+      "window_sec": 10,
+      "sustain_count": 2
+    },
+    "disk": {
+      "enabled": true,
+      "usage_pct": 85,
+      "inode_pct": 85,
+      "min_file_mb": 20,
+      "scan_top_n": 15
+    }
+  },
+  "debounce": {
+    "confirm_count": 2,
+    "cooldown_sec": 300,
+    "merge_window_sec": 10
+  },
+  "snapshot": {
+    "top_processes": 10,
+    "port_conn_details": 20,
+    "log_lines": 20,
+    "trend_points": 12,
+    "max_chars": 20000
+  },
+  "security": {
+    "max_extra_chars": 500
+  },
+  "database": {
+    "host": "127.0.0.1",
+    "port": 3306,
+    "user": "smapp",
+    "password": "SmApp_2026_7qW2rT",
+    "database": "server_monitor",
+    "charset": "utf8mb4"
+  },
+  "rate_limit": {
+    "enabled": true,
+    "window_sec": 60,
+    "global_limit": 120,
+    "analyze_limit": 30,
+    "events_limit": 20,
+    "login_limit": 20,
+    "block_sec": 300,
+    "whitelist_ips": ["127.0.0.1", "::1"]
+  },
+  "llm": {
+    "enabled": true,
+    "opencode_fallback": false,
+    "providers": [
+      {
+        "name": "glm-4.7-flash",
+        "enabled": true,
+        "base_url": "https://open.bigmodel.cn/api/paas/v4",
+        "api_key": "e2532f95a4ec408ebfe2fb1b4eb94c13.98GoXDIVidTc9mBU",
+        "model": "glm-4.7-flash",
+        "timeout_sec": 15,
+        "max_tokens": 3000,
+        "extra_body": {"thinking": {"type": "disabled"}}
+      },
+      {
+        "name": "qwen3-8b-siliconflow",
+        "enabled": true,
+        "base_url": "https://api.siliconflow.cn/v1",
+        "api_key": "sk-ebvraoixfblansinjxcnivxlyoatafjpgogzrlodlnhoblqv",
+        "model": "Qwen/Qwen3-8B",
+        "timeout_sec": 30,
+        "max_tokens": 3000,
+        "extra_body": {"enable_thinking": false}
+      }
+    ]
+  },
+  "opencode": {
+    "mode": "read_only",
+    "bin": "/opt/opencode-v1/opencode-v1",
+    "model": "opencode/deepseek-v4.1-flash-free",
+    "data_dir": "/opt/opencode-v1/data",
+    "timeout_sec": 45,
+    "max_retries": 1,
+    "config_file": "opencode.json",
+    "circuit_cooldown_sec": 300
+  },
+  "auth": {
+    "secret": "906f1b783bab020bd88dff782836646c1725fbe123da2316104dd79d06e5d87a",
+    "token_ttl_sec": 86400
+  }
+}
