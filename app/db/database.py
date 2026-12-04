@@ -832,6 +832,63 @@ def clear_chat_messages(user_id: int) -> Optional[int]:
             conn.close()
 
 
+# ---------------- 权限管理写入 ----------------
+def delete_permission(permission_id: int) -> Any:
+    """按 id 删除权限（单事务）：存在性 → 内置判定 → 绑定判定 → DELETE → commit。
+
+    内置权限（name ∈ status/analyze/events/config）返回 "built_in"；
+    仍有 role_permissions 角色绑定时返回 "bound"（不删除，提示先解绑）；
+    权限不存在返回 "not_found"；成功返回 True（删除前防御性清理该权限的
+    role_permissions 残留，正常路径该句删 0 行）；其他失败返回 None。
+    全部语句 %s 参数化；中途异常整体回滚，不留部分删除。
+    """
+    conn = None
+    try:
+        conn = get_conn()
+        with conn.cursor() as cur:
+            conn.begin()
+            cur.execute(
+                "SELECT name FROM permissions WHERE id=%s LIMIT 1",
+                (int(permission_id),),
+            )
+            row = cur.fetchone()
+            if not row:
+                conn.rollback()
+                return "not_found"
+            if (row.get("name") or "") in ("status", "analyze", "events", "config"):
+                conn.rollback()
+                return "built_in"
+            cur.execute(
+                "SELECT COUNT(*) AS n FROM role_permissions WHERE permission_id=%s",
+                (int(permission_id),),
+            )
+            n_bound = int((cur.fetchone() or {}).get("n") or 0)
+            if n_bound > 0:
+                conn.rollback()
+                return "bound"
+            # 防御性清理绑定残留（此时应无绑定，正常删 0 行），再删除权限本体
+            cur.execute(
+                "DELETE FROM role_permissions WHERE permission_id=%s",
+                (int(permission_id),),
+            )
+            cur.execute(
+                "DELETE FROM permissions WHERE id=%s",
+                (int(permission_id),),
+            )
+            conn.commit()
+            return True
+    except Exception:
+        if conn:
+            try:
+                conn.rollback()
+            except Exception:
+                pass
+        return None
+    finally:
+        if conn:
+            conn.close()
+
+
 # ---------------- 异步包装（避免阻塞事件循环） ----------------
 async def async_call(fn, *args, **kwargs):
     loop = asyncio.get_event_loop()
