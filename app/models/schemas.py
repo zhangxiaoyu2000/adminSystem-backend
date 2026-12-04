@@ -20,13 +20,27 @@ class Analysis(BaseModel):
     error: Optional[str] = None
 
 
-class AnalyzeResponse(BaseModel):
+class AskRequest(BaseModel):
+    question: str
+
+
+class AskAnalysis(BaseModel):
+    health_level: str
+    summary: str
+    issues: List[Issue]
+    recommendations: List[str]
+    source: str
+    error: Optional[str] = None
+
+
+class AskResponse(BaseModel):
     timestamp: str
-    status: Dict[str, Any]
-    analysis: Analysis
+    question: str
+    analysis: AskAnalysis
     elapsed_ms: int
     collect_id: Optional[int] = None
     analysis_id: Optional[int] = None
+    message_id: int
 
 
 class LoginRequest(BaseModel):
