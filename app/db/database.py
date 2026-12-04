@@ -1081,3 +1081,52 @@ def delete_role(role_id: int) -> Any:
 async def async_call(fn, *args, **kwargs):
     loop = asyncio.get_event_loop()
     return await loop.run_in_executor(None, lambda: fn(*args, **kwargs))
+
+# ---------------- 角色管理：编辑（issue #8） ----------------
+def update_role(role_id: int, description: str) -> Any:
+    """更新角色描述（roles.description）并同事务回读，返回更新后角色 dict。
+
+    角色标识 name 不可改（避免破坏 JWT 与关联关系），仅更新 description 列；
+    角色不存在返回 "not_found"；其他失败返回 None。
+    不依赖 UPDATE 的 rowcount 判断存在性：值未变化时 MySQL rowcount 为 0，
+    以同事务回读结果为准（与 update_user 一致）；permissions 经
+    role_permissions JOIN permissions 后 GROUP_CONCAT 聚合（组内按权限名排序，
+    与 list_roles 口径一致），在 DB 层拆分为数组；中途异常整体回滚。
+    """
+    conn = None
+    try:
+        conn = get_conn()
+        with conn.cursor() as cur:
+            conn.begin()
+            cur.execute(
+                "UPDATE roles SET description=%s WHERE id=%s",
+                (str(description or "")[:255], int(role_id)),
+            )
+            cur.execute(
+                "SELECT r.id,r.name,r.description,r.created_at,"
+                "GROUP_CONCAT(p.name ORDER BY p.name) AS perms_str "
+                "FROM roles r LEFT JOIN role_permissions rp ON rp.role_id=r.id "
+                "LEFT JOIN permissions p ON p.id=rp.permission_id "
+                "WHERE r.id=%s GROUP BY r.id",
+                (int(role_id),),
+            )
+            row = cur.fetchone()
+            conn.commit()
+            if not row:
+                return "not_found"
+            perms = [x for x in (row.get("perms_str") or "").split(",") if x]
+            return {
+                "id": row["id"], "name": row["name"] or "",
+                "description": row["description"] or "",
+                "permissions": perms, "created_at": row["created_at"],
+            }
+    except Exception:
+        if conn:
+            try:
+                conn.rollback()
+            except Exception:
+                pass
+        return None
+    finally:
+        if conn:
+            conn.close()

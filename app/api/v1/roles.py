@@ -9,7 +9,7 @@ from fastapi import APIRouter, Depends, HTTPException, Request
 from app.api.deps import check_rate_limit, require_config
 from app.db import database as db
 from app.models.schemas import (
-    RoleCreateRequest, RoleItem, RolePermissionsRequest,
+    RoleCreateRequest, RoleItem, RolePermissionsRequest, RoleUpdateRequest,
 )
 
 router = APIRouter()
@@ -162,3 +162,44 @@ async def assign_role_permissions(request: Request, role_id: int,
     if not isinstance(result, dict):
         raise HTTPException(status_code=500, detail="分配角色权限失败，请稍后重试")
     return result
+
+
+@router.put("/roles/{role_id}", response_model=RoleItem, tags=["admin"])
+async def update_role(request: Request, role_id: int, payload: RoleUpdateRequest,
+                      user: Dict[str, Any] = Depends(require_config)):
+    """编辑角色：require_config 鉴权 + 限流，仅更新 description 并同事务回读返回角色对象。
+
+    角色标识 name 不可改（无 name 入参，避免破坏 JWT 与关联关系）；
+    description 可选 ≤255，未提供（空 body / None）返回 400——与 update_user /
+    PUT /permissions 的先例口径一致；permissions 为该角色经 role_permissions
+    绑定的权限名数组（DB 层同事务回读，聚合口径与 GET /roles 一致）。
+    """
+    check_rate_limit(request)
+    if payload.description is not None and len(payload.description) > 255:
+        raise HTTPException(status_code=400, detail="角色描述不能超过 255 字符")
+    if payload.description is None:
+        raise HTTPException(status_code=400, detail="请提供 description")
+
+    # 1) 更新 roles.description 并同事务回读（同步 DB 函数经 async_call 调用，不阻塞事件循环；异常向上抛由本层兜底）
+    try:
+        result = await db.async_call(db.update_role, int(role_id), payload.description)
+    except Exception as e:
+        raise HTTPException(status_code=500, detail="更新角色失败: %s" % str(e)[:200])
+    if result == "not_found":
+        raise HTTPException(status_code=404, detail="角色不存在")
+    if not isinstance(result, dict):
+        raise HTTPException(status_code=500, detail="更新角色失败，请稍后重试")
+
+    # 2) 按契约组装出参：DB 层已聚合 permissions 数组，这里仅做时间格式化与类型收敛
+    created = result.get("created_at")
+    if isinstance(created, datetime):
+        created = created.strftime("%Y-%m-%d %H:%M:%S")
+    else:
+        created = str(created or "")
+    return RoleItem(
+        id=int(result.get("id") or 0),
+        name=result.get("name") or "",
+        description=result.get("description") or "",
+        permissions=list(result.get("permissions") or []),
+        created_at=created,
+    )

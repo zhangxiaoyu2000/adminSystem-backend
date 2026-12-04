@@ -138,3 +138,9 @@ class RolePermissionsRequest(BaseModel):
     # PUT /roles/{role_id}/permissions 入参契约：permissions 必填 string[]，
     # 可传空数组表示清空该角色全部权限绑定（缺失/null 由 FastAPI 422 兜底）
     permissions: List[str]
+class RoleUpdateRequest(BaseModel):
+    # PUT /roles/{role_id} 入参契约：仅可编辑 description（角色标识 name 不可改，
+    # 无 name 入参，避免破坏 JWT 与关联关系）；description 可选 ≤255，
+    # 未提供（空 body / None）由路由层返回中文 400（与 update_user /
+    # PUT /permissions 先例口径一致）
+    description: Optional[str] = None
