@@ -43,6 +43,17 @@ class AskResponse(BaseModel):
     message_id: int
 
 
+class ChatMessageItem(BaseModel):
+    # GET /assistant/messages 出参契约：字段与 chat_messages 列一一对应（answer_json 不出参）
+    id: int
+    question: str
+    summary: str
+    health_level: str
+    collect_id: Optional[int] = None
+    analysis_id: Optional[int] = None
+    created_at: str
+
+
 class LoginRequest(BaseModel):
     username: str
     password: str

@@ -1,16 +1,16 @@
 # -*- coding: utf-8 -*-
-"""悬浮助手问答接口：POST /assistant/ask（采集 + 多级模型分析 + 问答暂存）"""
+"""悬浮助手问答接口：POST /assistant/ask（采集 + 多级模型分析 + 问答暂存）、GET /assistant/messages（查看本人暂存）"""
 import json
 import time
 from datetime import datetime
-from typing import Any, Dict
+from typing import Any, Dict, List
 
 from fastapi import APIRouter, Depends, HTTPException, Request
 
 from app.api.deps import check_rate_limit, require_analyze
 from app.core import security
 from app.db import database as db
-from app.models.schemas import AskAnalysis, AskRequest, AskResponse
+from app.models.schemas import AskAnalysis, AskRequest, AskResponse, ChatMessageItem
 from app.services.analysis import analyse_status
 from app.services.collector import collect_status
 
@@ -82,3 +82,35 @@ async def assistant_ask(request: Request, payload: AskRequest,
         analysis_id=res["analysis_id"],
         message_id=message_id,
     )
+
+
+@router.get("/assistant/messages", response_model=List[ChatMessageItem], tags=["monitor"])
+async def assistant_messages(request: Request,
+                            user: Dict[str, Any] = Depends(require_analyze)):
+    """查看当前登录用户的问答暂存消息：时间正序（id ASC），仅本人数据。"""
+    check_rate_limit(request)
+
+    # 1) 按当前登录用户查询暂存（同步 DB 函数经 async_call 调用，不阻塞事件循环；异常向上抛由本层兜底）
+    try:
+        rows = await db.async_call(db.list_chat_messages, int(user.get("uid") or 0))
+    except Exception as e:
+        raise HTTPException(status_code=500, detail="问答暂存读取失败: %s" % str(e)[:200])
+
+    # 2) 按契约组装出参：剔除 answer_json / user_id，created_at 统一 %Y-%m-%d %H:%M:%S
+    items = []
+    for row in rows or []:
+        created = row.get("created_at")
+        if isinstance(created, datetime):
+            created = created.strftime("%Y-%m-%d %H:%M:%S")
+        else:
+            created = str(created or "")
+        items.append(ChatMessageItem(
+            id=int(row.get("id") or 0),
+            question=row.get("question") or "",
+            summary=row.get("summary") or "",
+            health_level=row.get("health_level") or "",
+            collect_id=row.get("collect_id"),
+            analysis_id=row.get("analysis_id"),
+            created_at=created,
+        ))
+    return items
