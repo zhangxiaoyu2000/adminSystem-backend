@@ -106,3 +106,12 @@ class PermissionItem(BaseModel):
     name: str
     description: str
     created_at: str
+
+
+class RoleItem(BaseModel):
+    # GET /roles 出参契约：permissions 为该角色绑定的权限名数组（无绑定为 []）
+    id: int
+    name: str
+    description: str
+    permissions: List[str]
+    created_at: str

@@ -365,6 +365,43 @@ def update_user_roles(user_id: int, role_ids: Optional[List[int]]) -> Any:
             conn.close()
 
 
+# ---------------- 角色管理查询 ----------------
+def list_roles() -> List[Dict[str, Any]]:
+    """查询全部角色及各自已绑定权限名数组（只读；无入参，语句不含拼接值）。
+
+    permissions 经 role_permissions JOIN permissions 后 GROUP_CONCAT 聚合
+    （组内按权限名排序，保证出参稳定），在 DB 层拆分为数组；
+    角色按 id 升序返回（排序口径）；无绑定时 permissions 为 []；
+    异常向上抛由路由层兜底。
+    """
+    conn = None
+    try:
+        conn = get_conn()
+        with conn.cursor() as cur:
+            cur.execute(
+                "SELECT r.id,r.name,r.description,r.created_at,"
+                "GROUP_CONCAT(p.name ORDER BY p.name) AS perms_str "
+                "FROM roles r LEFT JOIN role_permissions rp ON rp.role_id=r.id "
+                "LEFT JOIN permissions p ON p.id=rp.permission_id "
+                "GROUP BY r.id ORDER BY r.id"
+            )
+            rows = cur.fetchall()
+    finally:
+        if conn:
+            conn.close()
+    result = []
+    for row in rows or []:
+        perms = [x for x in (row.get("perms_str") or "").split(",") if x]
+        result.append({
+            "id": row["id"],
+            "name": row["name"] or "",
+            "description": row["description"] or "",
+            "permissions": perms,
+            "created_at": row["created_at"],
+        })
+    return result
+
+
 # ---------------- 登录鉴权（Token 模式） ----------------
 def get_user_by_username(username: str) -> Optional[Dict[str, Any]]:
     """按登录名查用户（含密码哈希），不存在返回 None"""
