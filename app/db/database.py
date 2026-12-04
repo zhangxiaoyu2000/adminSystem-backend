@@ -116,6 +116,26 @@ def list_users() -> List[Dict[str, Any]]:
             conn.close()
 
 
+# ---------------- 权限管理（只读） ----------------
+def list_permissions() -> List[Dict[str, Any]]:
+    """查询全部权限（只读），返回 [{id,name,description,created_at}]，按 id 升序。
+
+    固定语句、无用户输入参数（安全查询）；ORDER BY id 与 list_users 同口径保证列表稳定；
+    异常向上抛由路由层兜底。
+    """
+    conn = None
+    try:
+        conn = get_conn()
+        with conn.cursor() as cur:
+            cur.execute(
+                "SELECT id,name,description,created_at FROM permissions ORDER BY id"
+            )
+            return list(cur.fetchall())
+    finally:
+        if conn:
+            conn.close()
+
+
 # ---------------- 用户管理写入 ----------------
 def get_roles_by_names(names: List[str]) -> List[Dict[str, Any]]:
     """按角色名列表查询角色，返回 [{id,name}]；异常向上抛由路由层兜底。
