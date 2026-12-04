@@ -296,6 +296,55 @@ def update_user_password(user_id: int, password_hash: str) -> Any:
             conn.close()
 
 
+def update_user_roles(user_id: int, role_ids: Optional[List[int]]) -> Any:
+    """覆盖式更新用户角色绑定（单事务）：DELETE 该用户全部 user_roles 行 → INSERT 新集合。
+
+    空列表表示清空（只删不插）；成功返回 {"roles": [更新后实际绑定的角色名数组]}
+    （同事务回读，按角色名排序）；用户不存在返回 "not_found"；其他失败返回 None。
+    全部语句 %s 参数化；中途异常整体回滚，不留部分绑定。
+    """
+    conn = None
+    try:
+        conn = get_conn()
+        with conn.cursor() as cur:
+            conn.begin()
+            cur.execute(
+                "SELECT id FROM users WHERE id=%s LIMIT 1",
+                (int(user_id),),
+            )
+            if not cur.fetchone():
+                conn.rollback()
+                return "not_found"
+            cur.execute(
+                "DELETE FROM user_roles WHERE user_id=%s",
+                (int(user_id),),
+            )
+            for rid in (role_ids or []):
+                cur.execute(
+                    "INSERT INTO user_roles (user_id,role_id) VALUES (%s,%s)",
+                    (int(user_id), int(rid)),
+                )
+            cur.execute(
+                "SELECT r.name AS name FROM roles r "
+                "JOIN user_roles ur ON ur.role_id=r.id "
+                "WHERE ur.user_id=%s ORDER BY r.name",
+                (int(user_id),),
+            )
+            rows = cur.fetchall()
+            conn.commit()
+            return {"roles": [r["name"] for r in rows]}
+    except Exception:
+        if conn:
+            try:
+                conn.rollback()
+            except Exception:
+                pass
+        return None
+    finally:
+        if conn:
+            conn.close()
+
+
 # ---------------- 登录鉴权（Token 模式） ----------------
 def get_user_by_username(username: str) -> Optional[Dict[str, Any]]:
     """按登录名查用户（含密码哈希），不存在返回 None"""

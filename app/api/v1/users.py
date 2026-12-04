@@ -1,5 +1,5 @@
 # -*- coding: utf-8 -*-
-"""用户管理接口：POST /users、PUT /users/{user_id}、PUT /users/{user_id}/password"""
+"""用户管理接口：POST /users、PUT /users/{user_id}、PUT /users/{user_id}/password、PUT /users/{user_id}/roles"""
 from typing import Any, Dict
 
 from fastapi import APIRouter, Depends, HTTPException, Request
@@ -7,7 +7,12 @@ from fastapi import APIRouter, Depends, HTTPException, Request
 from app.api.deps import check_rate_limit, require_config
 from app.core import auth
 from app.db import database as db
-from app.models.schemas import PasswordResetRequest, UserCreateRequest, UserUpdateRequest
+from app.models.schemas import (
+    PasswordResetRequest,
+    UserCreateRequest,
+    UserRolesRequest,
+    UserUpdateRequest,
+)
 
 router = APIRouter()
 
@@ -102,3 +107,30 @@ async def reset_user_password(request: Request, user_id: int,
     if result is not True:
         raise HTTPException(status_code=500, detail="重置密码失败，请稍后重试")
     return {"ok": True}
+
+
+@router.put("/users/{user_id}/roles", tags=["admin"])
+async def assign_user_roles(request: Request, user_id: int,
+                           payload: UserRolesRequest,
+                           user: Dict[str, Any] = Depends(require_config)):
+    """分配用户角色：require_config 鉴权 + 限流，校验角色均存在后覆盖式更新并回读返回。
+
+    roles 为角色名数组（去重保序）；空数组表示清空该用户全部角色；
+    角色变更后需重新登录生效（JWT 既有机制）。
+    """
+    check_rate_limit(request)
+    # 去重保序（3.6 兼容）
+    role_names = list(dict.fromkeys(payload.roles or []))
+    role_rows = []
+    if role_names:
+        role_rows = await db.async_call(db.get_roles_by_names, role_names)
+        if len(role_rows) != len(role_names):
+            raise HTTPException(status_code=400, detail="roles 含不存在的角色")
+
+    role_ids = [r["id"] for r in role_rows]
+    result = await db.async_call(db.update_user_roles, int(user_id), role_ids)
+    if result == "not_found":
+        raise HTTPException(status_code=404, detail="用户不存在")
+    if not isinstance(result, dict):
+        raise HTTPException(status_code=500, detail="分配用户角色失败，请稍后重试")
+    return result

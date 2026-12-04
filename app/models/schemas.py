@@ -78,6 +78,11 @@ class PasswordResetRequest(BaseModel):
     new_password: str
 
 
+class UserRolesRequest(BaseModel):
+    # roles 必填 string[]，可传空数组表示清空该用户全部角色
+    roles: List[str]
+
+
 class HealthResponse(BaseModel):
     status: str
     service: str
