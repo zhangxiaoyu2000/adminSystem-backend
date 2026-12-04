@@ -373,6 +373,67 @@ def db_health() -> Dict[str, Any]:
             conn.close()
 
 
+# ---------------- 助手问答暂存（chat_messages） ----------------
+def insert_chat_message(user_id: int, question: str, summary: str = "",
+                        health_level: str = "", answer_json: str = "",
+                        collect_id: Optional[int] = None,
+                        analysis_id: Optional[int] = None) -> Optional[int]:
+    """插入一条助手问答暂存记录，返回新记录 id（失败返回 None）。"""
+    conn = None
+    try:
+        conn = get_conn()
+        with conn.cursor() as cur:
+            cur.execute(
+                "INSERT INTO chat_messages "
+                "(user_id,question,summary,health_level,answer_json,collect_id,analysis_id,created_at) "
+                "VALUES (%s,%s,%s,%s,%s,%s,%s,%s)",
+                (
+                    int(user_id), (question or "")[:500], summary or "",
+                    (health_level or "")[:32], answer_json or "",
+                    collect_id, analysis_id, now_str(),
+                ),
+            )
+            return cur.lastrowid
+    except Exception:
+        return None
+    finally:
+        if conn:
+            conn.close()
+
+
+def list_chat_messages(user_id: int) -> List[Dict[str, Any]]:
+    """按用户查询问答暂存（时间正序，仅本人）。异常向上抛，由路由层兜底。"""
+    conn = None
+    try:
+        conn = get_conn()
+        with conn.cursor() as cur:
+            cur.execute(
+                "SELECT id,user_id,question,summary,health_level,answer_json,"
+                "collect_id,analysis_id,created_at "
+                "FROM chat_messages WHERE user_id=%s ORDER BY id ASC",
+                (int(user_id),),
+            )
+            return cur.fetchall()
+    finally:
+        if conn:
+            conn.close()
+
+
+def clear_chat_messages(user_id: int) -> Optional[int]:
+    """按用户清空问答暂存（关闭对话窗即清除），返回删除条数（失败返回 None）。"""
+    conn = None
+    try:
+        conn = get_conn()
+        with conn.cursor() as cur:
+            cur.execute("DELETE FROM chat_messages WHERE user_id=%s", (int(user_id),))
+            return int(cur.rowcount or 0)
+    except Exception:
+        return None
+    finally:
+        if conn:
+            conn.close()
+
+
 # ---------------- 异步包装（避免阻塞事件循环） ----------------
 async def async_call(fn, *args, **kwargs):
     loop = asyncio.get_event_loop()
