@@ -2,7 +2,7 @@
 """v1 路由汇总：挂载到 FastAPI 应用"""
 from fastapi import APIRouter
 
-from . import admin, assistant, auth, events, info, users, web
+from . import admin, assistant, auth, events, info, permissions, users, web
 
 api_router = APIRouter()
 api_router.include_router(info.router)
@@ -10,5 +10,6 @@ api_router.include_router(auth.router)
 api_router.include_router(assistant.router)
 api_router.include_router(admin.router)
 api_router.include_router(users.router)
+api_router.include_router(permissions.router)
 api_router.include_router(events.router)
 api_router.include_router(web.router)

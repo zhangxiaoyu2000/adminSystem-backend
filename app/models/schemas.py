@@ -98,3 +98,11 @@ class HealthResponse(BaseModel):
     monitor_running: bool
     sse_subscribers: int
     database_ok: bool
+
+
+class PermissionItem(BaseModel):
+    # GET /permissions 出参契约：字段与 permissions 列一一对应（id,name,description,created_at）
+    id: int
+    name: str
+    description: str
+    created_at: str
