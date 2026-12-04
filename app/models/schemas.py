@@ -63,6 +63,10 @@ class UserUpdateRequest(BaseModel):
     status: Optional[Any] = None
 
 
+class PasswordResetRequest(BaseModel):
+    new_password: str
+
+
 class HealthResponse(BaseModel):
     status: str
     service: str

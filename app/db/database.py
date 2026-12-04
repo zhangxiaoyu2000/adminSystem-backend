@@ -260,6 +260,42 @@ def update_user(user_id: int, updates: Dict[str, Any]) -> Any:
             conn.close()
 
 
+def update_user_password(user_id: int, password_hash: str) -> Any:
+    """重置用户密码：仅更新 users.password_hash 为新 PBKDF2 哈希。
+
+    成功返回 True；用户不存在返回 "not_found"；其他失败返回 None。
+    存在性以同事务回读结果为准（与 update_user 一致，不依赖 UPDATE rowcount）。
+    """
+    conn = None
+    try:
+        conn = get_conn()
+        with conn.cursor() as cur:
+            conn.begin()
+            cur.execute(
+                "UPDATE users SET password_hash=%s WHERE id=%s",
+                (password_hash, int(user_id)),
+            )
+            cur.execute(
+                "SELECT id FROM users WHERE id=%s LIMIT 1",
+                (int(user_id),),
+            )
+            row = cur.fetchone()
+            conn.commit()
+            if not row:
+                return "not_found"
+            return True
+    except Exception:
+        if conn:
+            try:
+                conn.rollback()
+            except Exception:
+                pass
+        return None
+    finally:
+        if conn:
+            conn.close()
+
+
 # ---------------- 登录鉴权（Token 模式） ----------------
 def get_user_by_username(username: str) -> Optional[Dict[str, Any]]:
     """按登录名查用户（含密码哈希），不存在返回 None"""

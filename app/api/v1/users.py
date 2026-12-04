@@ -1,5 +1,5 @@
 # -*- coding: utf-8 -*-
-"""用户管理接口：POST /users、PUT /users/{user_id}"""
+"""用户管理接口：POST /users、PUT /users/{user_id}、PUT /users/{user_id}/password"""
 from typing import Any, Dict
 
 from fastapi import APIRouter, Depends, HTTPException, Request
@@ -7,7 +7,7 @@ from fastapi import APIRouter, Depends, HTTPException, Request
 from app.api.deps import check_rate_limit, require_config
 from app.core import auth
 from app.db import database as db
-from app.models.schemas import UserCreateRequest, UserUpdateRequest
+from app.models.schemas import PasswordResetRequest, UserCreateRequest, UserUpdateRequest
 
 router = APIRouter()
 
@@ -84,3 +84,21 @@ async def update_user(request: Request, user_id: int, payload: UserUpdateRequest
     if not isinstance(result, dict):
         raise HTTPException(status_code=500, detail="更新用户失败，请稍后重试")
     return result
+
+
+@router.put("/users/{user_id}/password", tags=["admin"])
+async def reset_user_password(request: Request, user_id: int,
+                              payload: PasswordResetRequest,
+                              user: Dict[str, Any] = Depends(require_config)):
+    """重置用户密码：require_config 鉴权 + 限流，新密码经 PBKDF2 重新哈希后仅更新 password_hash。"""
+    check_rate_limit(request)
+    new_password = payload.new_password or ""
+    if len(new_password) < 6:
+        raise HTTPException(status_code=400, detail="新密码至少 6 位")
+    password_hash = auth.hash_password(new_password)
+    result = await db.async_call(db.update_user_password, int(user_id), password_hash)
+    if result == "not_found":
+        raise HTTPException(status_code=404, detail="用户不存在")
+    if result is not True:
+        raise HTTPException(status_code=500, detail="重置密码失败，请稍后重试")
+    return {"ok": True}
