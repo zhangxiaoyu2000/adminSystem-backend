@@ -54,6 +54,11 @@ class ChatMessageItem(BaseModel):
     created_at: str
 
 
+class ClearedResponse(BaseModel):
+    # DELETE /assistant/messages 出参契约：本次为当前登录用户删除的暂存条数
+    cleared: int
+
+
 class LoginRequest(BaseModel):
     username: str
     password: str

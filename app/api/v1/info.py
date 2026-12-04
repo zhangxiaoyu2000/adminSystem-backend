@@ -16,8 +16,8 @@ router = APIRouter()
 async def root():
     return {
         "service": "Server Monitor API", "version": "3.2.0",
-        "endpoints": ["/login", "/me", "/health", "/assistant/ask", "/events",
-                      "/config", "/users", "/blacklist", "/web/"],
+        "endpoints": ["/login", "/me", "/health", "/assistant/ask", "/assistant/messages",
+                      "/events", "/config", "/users", "/blacklist", "/web/"],
         "auth": "POST /login 获取 JWT，后续用 Authorization: Bearer <token>；SSE 用 ?token=",
     }
 
