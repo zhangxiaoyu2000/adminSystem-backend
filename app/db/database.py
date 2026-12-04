@@ -202,6 +202,64 @@ def create_user(username: str, password_hash: str, display_name: str = "",
             conn.close()
 
 
+def update_user(user_id: int, updates: Dict[str, Any]) -> Any:
+    """按列部分更新用户并同事务回读，返回更新后用户 dict（roles 为角色名数组）。
+
+    仅更新 updates 提供的列（列名取自代码内白名单，值全部走 %s 参数化）；
+    用户不存在返回 "not_found"；其他失败返回 None。
+    不依赖 UPDATE 的 rowcount 判断存在性：值未变化时 MySQL rowcount 为 0，以回读结果为准。
+    """
+    conn = None
+    try:
+        conn = get_conn()
+        with conn.cursor() as cur:
+            allowed = ("display_name", "email", "status")
+            cols = [c for c in allowed if c in (updates or {})]
+            if not cols:
+                return None
+            # 列名来自白名单（非用户数据），值一律 %s 参数化
+            set_clause = ",".join([c + "=%s" for c in cols])
+            values = []
+            for c in cols:
+                v = updates.get(c)
+                values.append(int(v) if c == "status" else str(v or "")[:128])
+            conn.begin()
+            cur.execute(
+                "UPDATE users SET " + set_clause + " WHERE id=%s",
+                tuple(values) + (int(user_id),),
+            )
+            cur.execute(
+                "SELECT u.id,u.username,u.display_name,u.email,u.status,u.created_at,"
+                "GROUP_CONCAT(r.name ORDER BY r.name) AS roles_str "
+                "FROM users u LEFT JOIN user_roles ur ON ur.user_id=u.id "
+                "LEFT JOIN roles r ON r.id=ur.role_id "
+                "WHERE u.id=%s GROUP BY u.id",
+                (int(user_id),),
+            )
+            row = cur.fetchone()
+            conn.commit()
+            if not row:
+                return "not_found"
+            roles = [r for r in (row.get("roles_str") or "").split(",") if r]
+            return {
+                "id": row["id"], "username": row["username"],
+                "display_name": row["display_name"] or "",
+                "email": row["email"] or "",
+                "roles": roles, "status": row["status"],
+                "created_at": row["created_at"],
+            }
+    except Exception:
+        if conn:
+            try:
+                conn.rollback()
+            except Exception:
+                pass
+        return None
+    finally:
+        if conn:
+            conn.close()
+
+
 # ---------------- 登录鉴权（Token 模式） ----------------
 def get_user_by_username(username: str) -> Optional[Dict[str, Any]]:
     """按登录名查用户（含密码哈希），不存在返回 None"""
