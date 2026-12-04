@@ -136,6 +136,74 @@ def list_permissions() -> List[Dict[str, Any]]:
             conn.close()
 
 
+# ---------------- 权限管理（写入） ----------------
+def get_permission_by_name(name: str) -> Optional[Dict[str, Any]]:
+    """按权限标识查询权限行，存在返回 {id,name,description,created_at}，不存在返回 None。"""
+    conn = None
+    try:
+        conn = get_conn()
+        with conn.cursor() as cur:
+            cur.execute(
+                "SELECT id,name,description,created_at FROM permissions WHERE name=%s LIMIT 1",
+                (name,),
+            )
+            return cur.fetchone()
+    finally:
+        if conn:
+            conn.close()
+
+
+def create_permission(name: str, description: str = "") -> Any:
+    """新增权限行并同事务回读，返回新权限 dict（{id,name,description,created_at}）。
+
+    标识唯一冲突返回 "duplicate"（并发竞态由 permissions.name 的 UNIQUE 约束兜底）；
+    其他失败返回 None。description 不传默认 ''，与列 DEFAULT '' 一致；
+    全部语句 %s 参数化，中途异常整体回滚，不留部分写入。
+    """
+    conn = None
+    try:
+        conn = get_conn()
+        with conn.cursor() as cur:
+            conn.begin()
+            cur.execute(
+                "INSERT INTO permissions (name,description,created_at) VALUES (%s,%s,%s)",
+                (name, description, now_str()),
+            )
+            new_id = cur.lastrowid
+            cur.execute(
+                "SELECT id,name,description,created_at FROM permissions WHERE id=%s",
+                (new_id,),
+            )
+            row = cur.fetchone()
+            conn.commit()
+            if not row:
+                return None
+            return {
+                "id": row["id"], "name": row["name"],
+                "description": row["description"] or "",
+                "created_at": row["created_at"],
+            }
+    except pymysql.err.IntegrityError as exc:
+        if conn:
+            try:
+                conn.rollback()
+            except Exception:
+                pass
+        if exc.args and exc.args[0] == 1062:
+            return "duplicate"
+        return None
+    except Exception:
+        if conn:
+            try:
+                conn.rollback()
+            except Exception:
+                pass
+        return None
+    finally:
+        if conn:
+            conn.close()
+
+
 # ---------------- 用户管理写入 ----------------
 def get_roles_by_names(names: List[str]) -> List[Dict[str, Any]]:
     """按角色名列表查询角色，返回 [{id,name}]；异常向上抛由路由层兜底。

@@ -115,3 +115,9 @@ class RoleItem(BaseModel):
     description: str
     permissions: List[str]
     created_at: str
+
+class PermissionCreateRequest(BaseModel):
+    # POST /permissions 入参契约：name 必填（3~64 字母/数字/下划线，正则校验放路由层以返回中文 400
+    # 而非 FastAPI 422）；description 可选 ≤255，不传默认 ''（与 permissions.description 列 DEFAULT '' 一致）
+    name: str
+    description: Optional[str] = None
