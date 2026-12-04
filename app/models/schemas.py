@@ -34,6 +34,14 @@ class LoginRequest(BaseModel):
     password: str
 
 
+class UserCreateRequest(BaseModel):
+    username: str
+    password: str
+    display_name: Optional[str] = None
+    email: Optional[str] = None
+    roles: Optional[List[str]] = None
+
+
 class HealthResponse(BaseModel):
     status: str
     service: str

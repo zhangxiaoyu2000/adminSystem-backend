@@ -116,6 +116,92 @@ def list_users() -> List[Dict[str, Any]]:
             conn.close()
 
 
+# ---------------- 用户管理写入 ----------------
+def get_roles_by_names(names: List[str]) -> List[Dict[str, Any]]:
+    """按角色名列表查询角色，返回 [{id,name}]；异常向上抛由路由层兜底。
+
+    占位符结构按长度拼接（值仍全部走 %s 参数，不拼接用户数据）。
+    """
+    conn = None
+    try:
+        conn = get_conn()
+        with conn.cursor() as cur:
+            placeholders = ",".join(["%s"] * len(names))
+            cur.execute(
+                "SELECT id,name FROM roles WHERE name IN (" + placeholders + ")",
+                tuple(names),
+            )
+            return list(cur.fetchall())
+    finally:
+        if conn:
+            conn.close()
+
+
+def create_user(username: str, password_hash: str, display_name: str = "",
+                email: str = "",
+                role_ids: Optional[List[int]] = None) -> Any:
+    """创建用户并绑定角色（单事务原子）。
+
+    成功返回新用户 dict（roles 为角色名数组）；用户名唯一冲突返回 "duplicate"
+    （并发竞态由 UNIQUE 约束兜底）；其他失败返回 None。
+    """
+    conn = None
+    try:
+        conn = get_conn()
+        with conn.cursor() as cur:
+            conn.begin()
+            cur.execute(
+                "INSERT INTO users (username,password_hash,display_name,email,status,created_at) "
+                "VALUES (%s,%s,%s,%s,1,%s)",
+                (username, password_hash, display_name[:128], email[:128], now_str()),
+            )
+            new_id = cur.lastrowid
+            for rid in (role_ids or []):
+                cur.execute(
+                    "INSERT INTO user_roles (user_id,role_id) VALUES (%s,%s)",
+                    (new_id, int(rid)),
+                )
+            cur.execute(
+                "SELECT u.id,u.username,u.display_name,u.email,u.status,u.created_at,"
+                "GROUP_CONCAT(r.name ORDER BY r.name) AS roles_str "
+                "FROM users u LEFT JOIN user_roles ur ON ur.user_id=u.id "
+                "LEFT JOIN roles r ON r.id=ur.role_id "
+                "WHERE u.id=%s GROUP BY u.id",
+                (new_id,),
+            )
+            row = cur.fetchone()
+            conn.commit()
+            if not row:
+                return None
+            roles = [r for r in (row.get("roles_str") or "").split(",") if r]
+            return {
+                "id": row["id"], "username": row["username"],
+                "display_name": row["display_name"] or "",
+                "email": row["email"] or "",
+                "roles": roles, "status": row["status"],
+                "created_at": row["created_at"],
+            }
+    except pymysql.err.IntegrityError as exc:
+        if conn:
+            try:
+                conn.rollback()
+            except Exception:
+                pass
+        if exc.args and exc.args[0] == 1062:
+            return "duplicate"
+        return None
+    except Exception:
+        if conn:
+            try:
+                conn.rollback()
+            except Exception:
+                pass
+        return None
+    finally:
+        if conn:
+            conn.close()
+
+
 # ---------------- 登录鉴权（Token 模式） ----------------
 def get_user_by_username(username: str) -> Optional[Dict[str, Any]]:
     """按登录名查用户（含密码哈希），不存在返回 None"""
