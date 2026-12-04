@@ -1,5 +1,5 @@
 # -*- coding: utf-8 -*-
-"""悬浮助手问答接口：POST /assistant/ask（采集 + 多级模型分析 + 问答暂存）、GET /assistant/messages（查看本人暂存）"""
+"""悬浮助手问答接口：POST /assistant/ask（采集 + 多级模型分析 + 问答暂存）、GET /assistant/messages（查看本人暂存）、DELETE /assistant/messages（清空本人暂存）"""
 import json
 import time
 from datetime import datetime
@@ -10,7 +10,9 @@ from fastapi import APIRouter, Depends, HTTPException, Request
 from app.api.deps import check_rate_limit, require_analyze
 from app.core import security
 from app.db import database as db
-from app.models.schemas import AskAnalysis, AskRequest, AskResponse, ChatMessageItem
+from app.models.schemas import (
+    AskAnalysis, AskRequest, AskResponse, ChatMessageItem, ClearedResponse,
+)
 from app.services.analysis import analyse_status
 from app.services.collector import collect_status
 
@@ -114,3 +116,22 @@ async def assistant_messages(request: Request,
             created_at=created,
         ))
     return items
+
+
+@router.delete("/assistant/messages", response_model=ClearedResponse, tags=["monitor"])
+async def assistant_clear_messages(request: Request,
+                                  user: Dict[str, Any] = Depends(require_analyze)):
+    """清空当前登录用户的问答暂存消息（前端关闭对话窗时调用）：按用户隔离，返回本次删除条数。"""
+    check_rate_limit(request)
+
+    # 1) 复用基线清空方法按当前登录用户删除（同步 DB 函数经 async_call 调用，不阻塞事件循环）
+    try:
+        cleared = await db.async_call(db.clear_chat_messages, int(user.get("uid") or 0))
+    except Exception as e:
+        raise HTTPException(status_code=500, detail="问答暂存清空失败: %s" % str(e)[:200])
+    if not isinstance(cleared, int):
+        # 基线方法失败时返回 None，不伪造 cleared=0，直接 500
+        raise HTTPException(status_code=500, detail="问答暂存清空失败，请稍后重试")
+
+    # 2) 按契约返回 {cleared: 本次删除条数}；无消息时 cleared=0（幂等，重复清空亦为 0）
+    return ClearedResponse(cleared=int(cleared))
