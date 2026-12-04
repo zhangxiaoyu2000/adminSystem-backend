@@ -56,6 +56,13 @@ class UserCreateRequest(BaseModel):
     roles: Optional[List[str]] = None
 
 
+class UserUpdateRequest(BaseModel):
+    # status 用 Any：契约要求非 0/1 一律 400，由路由层校验（避免 FastAPI 对类型不匹配直接 422）
+    display_name: Optional[str] = None
+    email: Optional[str] = None
+    status: Optional[Any] = None
+
+
 class HealthResponse(BaseModel):
     status: str
     service: str

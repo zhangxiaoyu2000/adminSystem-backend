@@ -1,5 +1,5 @@
 # -*- coding: utf-8 -*-
-"""用户管理接口：POST /users"""
+"""用户管理接口：POST /users、PUT /users/{user_id}"""
 from typing import Any, Dict
 
 from fastapi import APIRouter, Depends, HTTPException, Request
@@ -7,7 +7,7 @@ from fastapi import APIRouter, Depends, HTTPException, Request
 from app.api.deps import check_rate_limit, require_config
 from app.core import auth
 from app.db import database as db
-from app.models.schemas import UserCreateRequest
+from app.models.schemas import UserCreateRequest, UserUpdateRequest
 
 router = APIRouter()
 
@@ -48,4 +48,39 @@ async def create_user(request: Request, payload: UserCreateRequest,
         raise HTTPException(status_code=400, detail="用户名已存在")
     if not isinstance(result, dict):
         raise HTTPException(status_code=500, detail="创建用户失败，请稍后重试")
+    return result
+
+
+@router.put("/users/{user_id}", tags=["admin"])
+async def update_user(request: Request, user_id: int, payload: UserUpdateRequest,
+                      user: Dict[str, Any] = Depends(require_config)):
+    """编辑用户：require_config 鉴权 + 限流，部分更新 display_name/email/status 并回读返回。
+
+    未提供（None）的字段保持不变；不能停用当前登录用户自己。
+    """
+    check_rate_limit(request)
+    if payload.display_name is not None and len(payload.display_name) > 128:
+        raise HTTPException(status_code=400, detail="显示名不能超过 128 字符")
+    if payload.email is not None and len(payload.email) > 128:
+        raise HTTPException(status_code=400, detail="邮箱不能超过 128 字符")
+    if payload.status is not None and (
+            isinstance(payload.status, bool) or payload.status not in (0, 1)):
+        raise HTTPException(status_code=400, detail="status 只能为 1（启用）或 0（停用）")
+    # 保护规则：不能停用自己（status=0 且目标为当前登录者）
+    if payload.status == 0 and int(user.get("uid") or 0) == int(user_id):
+        raise HTTPException(status_code=400, detail="不能停用当前登录用户")
+    updates = {}
+    if payload.display_name is not None:
+        updates["display_name"] = payload.display_name
+    if payload.email is not None:
+        updates["email"] = payload.email
+    if payload.status is not None:
+        updates["status"] = int(payload.status)
+    if not updates:
+        raise HTTPException(status_code=400, detail="请至少提供 display_name / email / status 之一")
+    result = await db.async_call(db.update_user, int(user_id), updates)
+    if result == "not_found":
+        raise HTTPException(status_code=404, detail="用户不存在")
+    if not isinstance(result, dict):
+        raise HTTPException(status_code=500, detail="更新用户失败，请稍后重试")
     return result
