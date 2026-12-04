@@ -136,6 +136,50 @@ def list_permissions() -> List[Dict[str, Any]]:
             conn.close()
 
 
+# ---------------- 权限管理写入 ----------------
+def update_permission(permission_id: int, description: str) -> Any:
+    """更新权限描述（permissions.description）并同事务回读，返回更新后权限 dict。
+
+    权限标识 name 不可改（本函数无 name 入参，仅更新 description 列）；
+    值全部走 %s 参数化；权限不存在返回 "not_found"；其他失败返回 None。
+    存在性以同事务回读结果为准（与 update_user 一致，不依赖 UPDATE 的 rowcount：
+    描述未变化时 MySQL rowcount 为 0）。
+    """
+    conn = None
+    try:
+        conn = get_conn()
+        with conn.cursor() as cur:
+            conn.begin()
+            cur.execute(
+                "UPDATE permissions SET description=%s WHERE id=%s",
+                (str(description or "")[:255], int(permission_id)),
+            )
+            cur.execute(
+                "SELECT id,name,description,created_at FROM permissions "
+                "WHERE id=%s LIMIT 1",
+                (int(permission_id),),
+            )
+            row = cur.fetchone()
+            conn.commit()
+            if not row:
+                return "not_found"
+            return {
+                "id": row["id"], "name": row["name"],
+                "description": row["description"] or "",
+                "created_at": row["created_at"],
+            }
+    except Exception:
+        if conn:
+            try:
+                conn.rollback()
+            except Exception:
+                pass
+        return None
+    finally:
+        if conn:
+            conn.close()
+
+
 # ---------------- 权限管理（写入） ----------------
 def get_permission_by_name(name: str) -> Optional[Dict[str, Any]]:
     """按权限标识查询权限行，存在返回 {id,name,description,created_at}，不存在返回 None。"""

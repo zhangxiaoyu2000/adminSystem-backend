@@ -121,3 +121,7 @@ class PermissionCreateRequest(BaseModel):
     # 而非 FastAPI 422）；description 可选 ≤255，不传默认 ''（与 permissions.description 列 DEFAULT '' 一致）
     name: str
     description: Optional[str] = None
+class PermissionUpdateRequest(BaseModel):
+    # PUT /permissions/{permission_id} 入参契约：仅 description 可编辑（可选，≤255），
+    # 权限标识 name 不可改（无 name 入参）；未提供时由路由层参照 update_user 先例返回 400
+    description: Optional[str] = None

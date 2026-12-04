@@ -1,5 +1,5 @@
 # -*- coding: utf-8 -*-
-"""权限管理接口：GET /permissions、POST /permissions"""
+"""权限管理接口：GET /permissions、POST /permissions、PUT /permissions/{permission_id}"""
 import re
 from datetime import datetime
 from typing import Any, Dict, List
@@ -8,7 +8,9 @@ from fastapi import APIRouter, Depends, HTTPException, Request
 
 from app.api.deps import check_rate_limit, require_config
 from app.db import database as db
-from app.models.schemas import PermissionCreateRequest, PermissionItem
+from app.models.schemas import (
+    PermissionCreateRequest, PermissionItem, PermissionUpdateRequest,
+)
 
 router = APIRouter()
 
@@ -40,6 +42,43 @@ async def list_permissions(request: Request,
             created_at=created,
         ))
     return items
+
+
+@router.put("/permissions/{permission_id}", response_model=PermissionItem, tags=["admin"])
+async def update_permission(request: Request, permission_id: int,
+                            payload: PermissionUpdateRequest,
+                            user: Dict[str, Any] = Depends(require_config)):
+    """编辑权限：require_config 鉴权 + 限流，仅更新 description 并同事务回读返回。
+
+    权限标识 name 不可改（本接口无 name 入参）；description 可选（≤255，超长 400），
+    未提供时参照 update_user 对空 body 的先例返回 400 提示必须提供 description。
+    """
+    check_rate_limit(request)
+    if payload.description is not None and len(payload.description) > 255:
+        raise HTTPException(status_code=400, detail="描述不能超过 255 字符")
+    if payload.description is None:
+        raise HTTPException(status_code=400, detail="请提供 description")
+
+    # 1) 仅更新 description 列（not_found 哨兵模式参照 update_user；异常返回 None 由本层兜底）
+    result = await db.async_call(db.update_permission, int(permission_id),
+                                 payload.description)
+    if result == "not_found":
+        raise HTTPException(status_code=404, detail="权限不存在")
+    if not isinstance(result, dict):
+        raise HTTPException(status_code=500, detail="更新权限失败，请稍后重试")
+
+    # 2) 按契约组装出参：字段与 permissions 列一一对应，created_at 统一 %Y-%m-%d %H:%M:%S
+    created = result.get("created_at")
+    if isinstance(created, datetime):
+        created = created.strftime("%Y-%m-%d %H:%M:%S")
+    else:
+        created = str(created or "")
+    return {
+        "id": int(result.get("id") or 0),
+        "name": result.get("name") or "",
+        "description": result.get("description") or "",
+        "created_at": created,
+    }
 
 
 @router.post("/permissions", response_model=PermissionItem, tags=["admin"])
