@@ -2487,3 +2487,68 @@ def backfill_ai_chat_title(chat_id: int, content: str) -> bool:
     finally:
         if conn:
             conn.close()
+
+
+# ---------------- cd 环境检查（issue #53） ----------------
+# 环境检查执行器（app/services/cd_env_check.py）专用：钩子 + 项目 SSH 配置联查、
+# last_check JSON 回写。只追加不改动上方既有分区；全部 %s 参数化；
+# 密码列按现库原样返回（若存储侧后续落地密文，解密由调用方/存储侧扩展，
+# 本层不做加解密）。
+
+def get_cd_hook_with_project(hook_id: int) -> Optional[Dict[str, Any]]:
+    """联查钩子与其所属项目的目标服务器配置（环境检查执行输入），不存在返回 None。
+
+    返回 {id,project_id,name,container_name,registry,tag,
+          server_ip,ssh_port,username,password,sudo_password}；
+    cd_projects 无对应行（脏数据）同样返回 None（JOIN 不出即视为不存在）。
+    异常向上抛由调用方兜底。
+    """
+    conn = None
+    try:
+        conn = get_conn()
+        with conn.cursor() as cur:
+            cur.execute(
+                "SELECT h.id,h.project_id,h.name,h.container_name,h.registry,h.tag,"
+                "p.server_ip,p.ssh_port,p.username,p.password,p.sudo_password "
+                "FROM cd_hooks h JOIN cd_projects p ON p.id=h.project_id "
+                "WHERE h.id=%s LIMIT 1",
+                (int(hook_id),),
+            )
+            return cur.fetchone()
+    finally:
+        if conn:
+            conn.close()
+
+
+def update_cd_hook_last_check(hook_id: int, last_check: Dict[str, Any]) -> bool:
+    """事务内整体覆盖回写钩子 last_check（JSON 列，按钩子 id），返回是否有行受影响。
+
+    last_check 为 dict 时 JSON 序列化（ensure_ascii=False）落库；非 dict 抛
+    ValueError（不落非 JSON 结构）。单事务 UPDATE，异常整体回滚不留半写入；
+    钩子不存在返回 False（rowcount=0）。异常向上抛由服务层兜底。
+    """
+    if not isinstance(last_check, dict):
+        raise ValueError("last_check 必须为 dict（JSON 序列化落库）")
+    payload = json.dumps(last_check, ensure_ascii=False)
+    conn = None
+    try:
+        conn = get_conn()
+        with conn.cursor() as cur:
+            conn.begin()
+            cur.execute(
+                "UPDATE cd_hooks SET last_check=%s WHERE id=%s",
+                (payload, int(hook_id)),
+            )
+            affected = int(cur.rowcount or 0) > 0
+            conn.commit()
+            return affected
+    except Exception:
+        if conn:
+            try:
+                conn.rollback()
+            except Exception:
+                pass
+        raise
+    finally:
+        if conn:
+            conn.close()
