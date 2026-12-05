@@ -181,3 +181,68 @@ class NotificationListResponse(BaseModel):
 class UnreadCountResponse(BaseModel):
     # GET /notifications/unread-count 出参契约：count 口径 is_deleted=0 且 is_read=0
     count: int
+
+
+# ---------------- project-cd：目录树与文件夹（issue #54） ----------------
+class CdFolderOut(BaseModel):
+    # POST/PUT /cd/folders 出参契约：{ id, name, parent_id }（parent_id null=根）
+    id: int
+    name: str
+    parent_id: Optional[int] = None
+
+
+class CdFolderItem(BaseModel):
+    # GET /cd/tree 出参 folders 项：children 递归嵌套（无子文件夹为 []）
+    id: int
+    name: str
+    parent_id: Optional[int] = None
+    children: List["CdFolderItem"] = []
+
+
+CdFolderItem.model_rebuild()  # 解析自引用前向引用（children 递归）
+
+
+class CdProjectSummary(BaseModel):
+    # 项目 summary 聚合：最近一次部署状态与时间（无部署均 null）
+    hooks_count: int
+    last_deploy_status: Optional[str] = None
+    last_deploy_at: Optional[str] = None
+
+
+class CdProjectItem(BaseModel):
+    # GET /cd/tree 出参 projects 项：契约平铺数组、按 folder_id 字段归属（前端分组展示）；
+    # tech_stack/repo 为 JSON 列解析结果（key:value 对象）；敏感字段（repo_secret 等）不在本张出参
+    id: int
+    folder_id: Optional[int] = None
+    name: str
+    project_type: str
+    tech_stack: Any = {}
+    repo: Any = {}
+    is_private: bool
+    summary: CdProjectSummary
+
+
+class CdTreeResponse(BaseModel):
+    # GET /cd/tree 出参契约：folders 树形嵌套 + projects 平铺（含 summary 聚合）
+    folders: List[CdFolderItem] = []
+    projects: List[CdProjectItem] = []
+
+
+class CdFolderCreateRequest(BaseModel):
+    # POST /cd/folders 入参契约：name 必填（非空校验放路由层以返回中文 400 而非 422）；
+    # parent_id 可空（null=根文件夹）
+    name: str
+    parent_id: Optional[int] = None
+
+
+class CdFolderUpdateRequest(BaseModel):
+    # PUT /cd/folders/{folder_id} 入参契约：name/parent_id 均可选（提交才改）；
+    # 「提交才改」语义由路由层经 model_fields_set 区分（未提交=保持原值，
+    # 显式提交 parent_id=null=改回根；显式提交空 name=400）
+    name: Optional[str] = None
+    parent_id: Optional[int] = None
+
+
+class CdDeleteResponse(BaseModel):
+    # DELETE /cd/folders/{folder_id} 出参契约：{ "deleted": true }
+    deleted: bool

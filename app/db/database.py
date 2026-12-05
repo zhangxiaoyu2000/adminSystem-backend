@@ -1439,3 +1439,198 @@ def update_role(role_id: int, description: str) -> Any:
     finally:
         if conn:
             conn.close()
+
+
+# ---------------- project-cd 文件夹/树（cd folders） ----------------
+# issue #54：目录树与文件夹 CRUD。写入 cd_folders；cd_projects/cd_hooks/cd_deployments
+# 仅只读聚合（summary 组装在路由层）。全部 %s 参数化，异常向上抛由路由层兜底。
+
+
+def get_cd_folder(folder_id: int) -> Optional[Dict[str, Any]]:
+    """按 id 查询单个文件夹（cd_folders），不存在返回 None。异常向上抛。"""
+    conn = None
+    try:
+        conn = get_conn()
+        with conn.cursor() as cur:
+            cur.execute(
+                "SELECT id,name,parent_id,created_at FROM cd_folders "
+                "WHERE id=%s LIMIT 1",
+                (int(folder_id),),
+            )
+            return cur.fetchone()
+    finally:
+        if conn:
+            conn.close()
+
+
+def get_cd_folder_by_name(name: str, parent_id: Optional[int]) -> Optional[Dict[str, Any]]:
+    """同父重名查询：parent_id None 表示根层级（匹配 parent_id IS NULL），否则精确匹配父 id。"""
+    conn = None
+    try:
+        conn = get_conn()
+        with conn.cursor() as cur:
+            if parent_id is None:
+                cur.execute(
+                    "SELECT id,name,parent_id,created_at FROM cd_folders "
+                    "WHERE name=%s AND parent_id IS NULL LIMIT 1",
+                    (str(name),),
+                )
+            else:
+                cur.execute(
+                    "SELECT id,name,parent_id,created_at FROM cd_folders "
+                    "WHERE name=%s AND parent_id=%s LIMIT 1",
+                    (str(name), int(parent_id)),
+                )
+            return cur.fetchone()
+    finally:
+        if conn:
+            conn.close()
+
+
+def list_cd_folders() -> List[Dict[str, Any]]:
+    """查询全部文件夹（平铺，按 id 升序），树形嵌套由路由层组装。异常向上抛。"""
+    conn = None
+    try:
+        conn = get_conn()
+        with conn.cursor() as cur:
+            cur.execute(
+                "SELECT id,name,parent_id,created_at FROM cd_folders ORDER BY id"
+            )
+            return cur.fetchall()
+    finally:
+        if conn:
+            conn.close()
+
+
+def count_cd_folders_by_parent(parent_id: int) -> int:
+    """统计某文件夹下的直接子文件夹数（非空删除校验用）。异常向上抛。"""
+    conn = None
+    try:
+        conn = get_conn()
+        with conn.cursor() as cur:
+            cur.execute(
+                "SELECT COUNT(*) AS n FROM cd_folders WHERE parent_id=%s",
+                (int(parent_id),),
+            )
+            return int((cur.fetchone() or {}).get("n") or 0)
+    finally:
+        if conn:
+            conn.close()
+
+
+def create_cd_folder(name: str, parent_id: Optional[int]) -> Dict[str, Any]:
+    """新建文件夹并回读，返回完整行（id/name/parent_id/created_at）。异常向上抛。"""
+    conn = None
+    try:
+        conn = get_conn()
+        with conn.cursor() as cur:
+            cur.execute(
+                "INSERT INTO cd_folders (name, parent_id) VALUES (%s, %s)",
+                (str(name), int(parent_id) if parent_id is not None else None),
+            )
+            cur.execute(
+                "SELECT id,name,parent_id,created_at FROM cd_folders "
+                "WHERE id=%s LIMIT 1",
+                (int(cur.lastrowid),),
+            )
+            return cur.fetchone()
+    finally:
+        if conn:
+            conn.close()
+
+
+def update_cd_folder(folder_id: int, name: str,
+                     parent_id: Optional[int]) -> Any:
+    """更新文件夹 name/parent_id 并同事务回读，返回更新后行。
+
+    不依赖 UPDATE 的 rowcount 判断存在性（值未变化时 rowcount 为 0）：
+    以同事务回读结果为准（update_role 先例）；不存在返回 "not_found" 哨兵。
+    """
+    conn = None
+    try:
+        conn = get_conn()
+        with conn.cursor() as cur:
+            conn.begin()
+            cur.execute(
+                "UPDATE cd_folders SET name=%s, parent_id=%s WHERE id=%s",
+                (str(name), int(parent_id) if parent_id is not None else None,
+                 int(folder_id)),
+            )
+            cur.execute(
+                "SELECT id,name,parent_id,created_at FROM cd_folders "
+                "WHERE id=%s LIMIT 1",
+                (int(folder_id),),
+            )
+            row = cur.fetchone()
+            conn.commit()
+            if not row:
+                return "not_found"
+            return row
+    except Exception:
+        if conn:
+            try:
+                conn.rollback()
+            except Exception:
+                pass
+        return None
+    finally:
+        if conn:
+            conn.close()
+
+
+def delete_cd_folder(folder_id: int) -> bool:
+    """删除文件夹（物理 DELETE），返回是否有行被删除（0 行=False，由路由层映射 404）。"""
+    conn = None
+    try:
+        conn = get_conn()
+        with conn.cursor() as cur:
+            cur.execute("DELETE FROM cd_folders WHERE id=%s", (int(folder_id),))
+            return int(cur.rowcount or 0) > 0
+    finally:
+        if conn:
+            conn.close()
+
+
+def count_cd_projects_in_folder(folder_id: int) -> int:
+    """统计某文件夹下的项目数（非空删除校验用）。异常向上抛。"""
+    conn = None
+    try:
+        conn = get_conn()
+        with conn.cursor() as cur:
+            cur.execute(
+                "SELECT COUNT(*) AS n FROM cd_projects WHERE folder_id=%s",
+                (int(folder_id),),
+            )
+            return int((cur.fetchone() or {}).get("n") or 0)
+    finally:
+        if conn:
+            conn.close()
+
+
+def list_cd_projects_with_summary() -> List[Dict[str, Any]]:
+    """查询全部项目并聚合 summary（tree 出参用，按 id 升序）。
+
+    hooks_count = cd_hooks 中该项目钩子数；
+    last_deploy_status/last_deploy_at = cd_deployments 中该项目最近一次部署
+    （ORDER BY started_at DESC, id DESC 取第一条；无部署为 NULL）。
+    tech_stack/repo 为 JSON 列（pymysql 原样回传字符串），解析在路由层。
+    异常向上抛。
+    """
+    conn = None
+    try:
+        conn = get_conn()
+        with conn.cursor() as cur:
+            cur.execute(
+                "SELECT p.id,p.folder_id,p.name,p.project_type,p.tech_stack,p.repo,"
+                "p.is_private,"
+                "(SELECT COUNT(*) FROM cd_hooks h WHERE h.project_id=p.id) AS hooks_count,"
+                "(SELECT d.status FROM cd_deployments d WHERE d.project_id=p.id "
+                "ORDER BY d.started_at DESC, d.id DESC LIMIT 1) AS last_deploy_status,"
+                "(SELECT d.started_at FROM cd_deployments d WHERE d.project_id=p.id "
+                "ORDER BY d.started_at DESC, d.id DESC LIMIT 1) AS last_deploy_at "
+                "FROM cd_projects p ORDER BY p.id"
+            )
+            return cur.fetchall()
+    finally:
+        if conn:
+            conn.close()
