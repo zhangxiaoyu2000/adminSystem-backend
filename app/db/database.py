@@ -963,6 +963,16 @@ def clear_chat_messages(user_id: int) -> Optional[int]:
 
 
 # ---------------- 权限管理写入 ----------------
+# 内置权限保护清单（delete_permission 按 name 判定，命中不可删）：
+# 4 个存量权限 + settings + 11 个动作权限点，共 16 项（#30 权限点重梳理扩展）
+BUILT_IN_PERMISSIONS = (
+    "status", "analyze", "events", "config", "settings",
+    "user:create", "user:update", "user:reset_password", "user:assign_roles",
+    "role:create", "role:update", "role:delete", "role:assign_permissions",
+    "permission:create", "permission:update", "permission:delete",
+)
+
+
 def delete_permission(permission_id: int) -> Any:
     """按 id 删除权限（单事务）：存在性 → 内置判定 → 绑定判定 → DELETE → commit。
 
@@ -985,7 +995,7 @@ def delete_permission(permission_id: int) -> Any:
             if not row:
                 conn.rollback()
                 return "not_found"
-            if (row.get("name") or "") in ("status", "analyze", "events", "config"):
+            if (row.get("name") or "") in BUILT_IN_PERMISSIONS:
                 conn.rollback()
                 return "built_in"
             cur.execute(
