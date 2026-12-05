@@ -1844,6 +1844,8 @@ def list_execution_logs(deployment_id: int, limit: int = 200, offset: int = 0
     finally:
         if conn:
             conn.close()
+
+
 # ---------------- AI 进度事件（issue #66） ----------------
 def insert_progress_event(project: str, skill: str, stage: str, status: str,
                           detail: Optional[Dict[str, Any]] = None,
@@ -1904,6 +1906,117 @@ def get_progress_event(event_id: int) -> Optional[Dict[str, Any]]:
                 (int(event_id),),
             )
             return cur.fetchone()
+    finally:
+        if conn:
+            conn.close()
+
+
+# ---------------- ai-collab 会话与消息（issue #63） ----------------
+# 需求分析 WebSocket 中转（issue #63）所需：会话存在性/参与者校验读、消息插入
+# （同事务推进会话 last_message_at）、AI 处理水位单调推进。写入
+# ai_chat_sessions / ai_chat_messages（migrate_ai_collab.py 建表）。
+# 全部 %s 参数化；get_ai_chat_session / advance_ai_chat_read 异常向上抛由
+# WS 层兜底；insert_ai_chat_message 失败返回 None（WS 层据此不转发）。
+
+
+def get_ai_chat_session(chat_id: int) -> Optional[Dict[str, Any]]:
+    """按 id 查询会话（含状态与 AI 处理水位），供 WS 认证后的会话/状态校验。
+
+    返回 {id,user_id,project,title,status,ai_read_message_id,created_at,
+    last_message_at}；不存在返回 None。异常向上抛由 WS 层兜底。
+    """
+    conn = None
+    try:
+        conn = get_conn()
+        with conn.cursor() as cur:
+            cur.execute(
+                "SELECT id,user_id,project,title,status,ai_read_message_id,"
+                "created_at,last_message_at FROM ai_chat_sessions "
+                "WHERE id=%s LIMIT 1",
+                (int(chat_id),),
+            )
+            return cur.fetchone()
+    finally:
+        if conn:
+            conn.close()
+
+
+def insert_ai_chat_message(chat_id: int, role: str, kind: str, content: str,
+                           options: Optional[List[Any]] = None
+                           ) -> Optional[Dict[str, Any]]:
+    """插入一条会话消息并同事务推进会话 last_message_at，回读返回完整消息行。
+
+    单事务：INSERT ai_chat_messages（role=user|ai，kind=message|question|summary，
+    options 数组 JSON 序列化落列、空数组与缺省落 NULL）→ UPDATE
+    ai_chat_sessions.last_message_at=消息 created_at → 同事务回读消息行 → commit。
+    成功返回 {id,chat_id,role,kind,content,options(已解析数组),created_at}；
+    失败（异常整体回滚）返回 None，WS 层据此不转发该帧（保证 REST 补拉完整）。
+    全部语句 %s 参数化。
+    """
+    conn = None
+    try:
+        created = now_str()
+        options_json = (json.dumps([str(o) for o in options], ensure_ascii=False)
+                        if options else None)
+        conn = get_conn()
+        with conn.cursor() as cur:
+            conn.begin()
+            cur.execute(
+                "INSERT INTO ai_chat_messages "
+                "(chat_id,role,kind,content,options,created_at) "
+                "VALUES (%s,%s,%s,%s,%s,%s)",
+                (int(chat_id), str(role)[:16], str(kind)[:16],
+                 str(content or ""), options_json, created),
+            )
+            new_id = cur.lastrowid
+            cur.execute(
+                "UPDATE ai_chat_sessions SET last_message_at=%s WHERE id=%s",
+                (created, int(chat_id)),
+            )
+            cur.execute(
+                "SELECT id,chat_id,role,kind,content,options,created_at "
+                "FROM ai_chat_messages WHERE id=%s LIMIT 1",
+                (new_id,),
+            )
+            row = cur.fetchone()
+            conn.commit()
+        if not row:
+            return None
+        opts = row.get("options")
+        if isinstance(opts, (bytes, str)):
+            try:
+                row["options"] = json.loads(opts)
+            except Exception:
+                row["options"] = []
+        elif opts is None:
+            row["options"] = []
+        return row
+    except Exception:
+        if conn:
+            try:
+                conn.rollback()
+            except Exception:
+                pass
+        return None
+
+
+def advance_ai_chat_read(chat_id: int, message_id: int) -> bool:
+    """单调推进 AI 处理水位 ai_read_message_id 到 message_id（只进不退）。
+
+    WHERE 附带 ai_read_message_id < %s 保证并发/乱序推进时不回退；
+    实际推进返回 True，水位已领先（0 行更新）或会话不存在返回 False。
+    异常向上抛由 WS 层兜底。
+    """
+    conn = None
+    try:
+        conn = get_conn()
+        with conn.cursor() as cur:
+            cur.execute(
+                "UPDATE ai_chat_sessions SET ai_read_message_id=%s "
+                "WHERE id=%s AND ai_read_message_id < %s",
+                (int(message_id), int(chat_id), int(message_id)),
+            )
+            return int(cur.rowcount or 0) > 0
     finally:
         if conn:
             conn.close()
