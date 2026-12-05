@@ -117,3 +117,74 @@ async def get_notification(request: Request, notification_id: int,
     if not row:
         raise HTTPException(status_code=404, detail="消息不存在")
     return _to_item(row)
+
+
+def _uid(user: Dict[str, Any]) -> int:
+    """从 Token 载荷取当前登录用户 ID（仅本人消息可操作）。"""
+    return int(user.get("uid") or 0)
+
+
+async def _ensure_own_notification(user_id: int, notification_id: int) -> None:
+    """校验通知归属本人且未删除；非本人/不存在/已删统一 404「消息不存在」。"""
+    try:
+        row = await db.async_call(db.get_notification, user_id, notification_id)
+    except Exception as e:
+        raise HTTPException(status_code=500, detail="查询消息失败: %s" % str(e)[:200])
+    if not row:
+        raise HTTPException(status_code=404, detail="消息不存在")
+
+
+@router.put("/notifications/{notification_id}/read", tags=["monitor"])
+async def mark_notification_read(request: Request, notification_id: int,
+                                 user: Dict[str, Any] = Depends(require_auth)):
+    """标记单条通知已读（幂等）：已读重复标记仍返回 {ok:true}；非本人/不存在/已删 404。"""
+    check_rate_limit(request)
+    user_id = _uid(user)
+    await _ensure_own_notification(user_id, notification_id)
+    try:
+        # 已读时 UPDATE 命中 0 行（is_read=0 条件），语义仍为成功，幂等
+        await db.async_call(db.mark_notification_read, user_id, notification_id)
+    except Exception as e:
+        raise HTTPException(status_code=500, detail="标记已读失败: %s" % str(e)[:200])
+    return {"ok": True}
+
+
+@router.put("/notifications/read-all", tags=["monitor"])
+async def mark_all_notifications_read(request: Request,
+                                      user: Dict[str, Any] = Depends(require_auth)):
+    """全部已读：仅本人未读通知置为已读，返回本次置读条数（已全部已读为 0）。"""
+    check_rate_limit(request)
+    user_id = _uid(user)
+    try:
+        updated = await db.async_call(db.mark_all_notifications_read, user_id)
+    except Exception as e:
+        raise HTTPException(status_code=500, detail="全部已读失败: %s" % str(e)[:200])
+    return {"updated": int(updated or 0)}
+
+
+@router.delete("/notifications/{notification_id}", tags=["monitor"])
+async def delete_notification(request: Request, notification_id: int,
+                              user: Dict[str, Any] = Depends(require_auth)):
+    """幂等逻辑删除单条通知（is_deleted=1，行保留）：重复删除仍返回 {ok:true}；非本人/不存在 404。"""
+    check_rate_limit(request)
+    user_id = _uid(user)
+    try:
+        result = await db.async_call(db.soft_delete_notification, user_id, notification_id)
+    except Exception as e:
+        raise HTTPException(status_code=500, detail="删除消息失败: %s" % str(e)[:200])
+    if result == "not_found":
+        raise HTTPException(status_code=404, detail="消息不存在")
+    return {"ok": True}
+
+
+@router.delete("/notifications", tags=["monitor"])
+async def delete_all_notifications(request: Request,
+                                   user: Dict[str, Any] = Depends(require_auth)):
+    """清空本人全部未删除通知（逻辑删除），返回本次删除条数（无可删为 0）；他人消息不受影响。"""
+    check_rate_limit(request)
+    user_id = _uid(user)
+    try:
+        cleared = await db.async_call(db.delete_all_notifications, user_id)
+    except Exception as e:
+        raise HTTPException(status_code=500, detail="清空消息失败: %s" % str(e)[:200])
+    return {"cleared": int(cleared or 0)}
