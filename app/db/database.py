@@ -514,6 +514,86 @@ def list_roles() -> List[Dict[str, Any]]:
     return result
 
 
+# ---------------- 角色管理（写入） ----------------
+def get_role_by_name(name: str) -> Optional[Dict[str, Any]]:
+    """按角色名查询角色行，存在返回 {id,name,description,created_at}，不存在返回 None。"""
+    conn = None
+    try:
+        conn = get_conn()
+        with conn.cursor() as cur:
+            cur.execute(
+                "SELECT id,name,description,created_at FROM roles WHERE name=%s LIMIT 1",
+                (name,),
+            )
+            return cur.fetchone()
+    finally:
+        if conn:
+            conn.close()
+
+
+def create_role(name: str, description: str = "",
+                permission_ids: Optional[List[int]] = None) -> Any:
+    """创建角色并绑定权限（单事务原子）：INSERT roles 行 → INSERT role_permissions 绑定 → commit。
+
+    成功返回新角色 dict（permissions 为同事务回读的权限名数组，GROUP_CONCAT
+    ORDER BY p.name 排序，与 GET /roles 口径一致）；角色名唯一冲突返回
+    "duplicate"（并发竞态由 roles.name UNIQUE 约束兜底）；其他失败返回 None
+    （异常整体回滚，不留部分绑定）。全部语句 %s 参数化。
+    """
+    conn = None
+    try:
+        conn = get_conn()
+        with conn.cursor() as cur:
+            conn.begin()
+            cur.execute(
+                "INSERT INTO roles (name,description,created_at) VALUES (%s,%s,%s)",
+                (name, description[:255], now_str()),
+            )
+            new_id = cur.lastrowid
+            for pid in (permission_ids or []):
+                cur.execute(
+                    "INSERT INTO role_permissions (role_id,permission_id) VALUES (%s,%s)",
+                    (new_id, int(pid)),
+                )
+            cur.execute(
+                "SELECT r.id,r.name,r.description,r.created_at,"
+                "GROUP_CONCAT(p.name ORDER BY p.name) AS perms_str "
+                "FROM roles r LEFT JOIN role_permissions rp ON rp.role_id=r.id "
+                "LEFT JOIN permissions p ON p.id=rp.permission_id "
+                "WHERE r.id=%s GROUP BY r.id",
+                (new_id,),
+            )
+            row = cur.fetchone()
+            conn.commit()
+            if not row:
+                return None
+            perms = [x for x in (row.get("perms_str") or "").split(",") if x]
+            return {
+                "id": row["id"], "name": row["name"] or "",
+                "description": row["description"] or "",
+                "permissions": perms, "created_at": row["created_at"],
+            }
+    except pymysql.err.IntegrityError as exc:
+        if conn:
+            try:
+                conn.rollback()
+            except Exception:
+                pass
+        if exc.args and exc.args[0] == 1062:
+            return "duplicate"
+        return None
+    except Exception:
+        if conn:
+            try:
+                conn.rollback()
+            except Exception:
+                pass
+        return None
+    finally:
+        if conn:
+            conn.close()
+
+
 # ---------------- 登录鉴权（Token 模式） ----------------
 def get_user_by_username(username: str) -> Optional[Dict[str, Any]]:
     """按登录名查用户（含密码哈希），不存在返回 None"""

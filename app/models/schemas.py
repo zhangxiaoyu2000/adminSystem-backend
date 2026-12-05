@@ -125,3 +125,12 @@ class PermissionUpdateRequest(BaseModel):
     # PUT /permissions/{permission_id} 入参契约：仅 description 可编辑（可选，≤255），
     # 权限标识 name 不可改（无 name 入参）；未提供时由路由层参照 update_user 先例返回 400
     description: Optional[str] = None
+
+
+class RoleCreateRequest(BaseModel):
+    # POST /roles 入参契约：name 必填（3~64 字母/数字/下划线，格式与唯一性由路由层校验）；
+    # description 可选（≤255，不传默认 ''）；permissions 可选 string[] 默认 []
+    # （不传/空数组均视为不绑定；含不存在的权限名由路由层 400）
+    name: str
+    description: Optional[str] = None
+    permissions: Optional[List[str]] = []
