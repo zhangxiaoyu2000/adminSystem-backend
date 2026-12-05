@@ -1,0 +1,79 @@
+name: Backend Docker CI
+
+on:
+  push:
+    branches: [develop]
+    tags: ["v*"]
+  pull_request:
+    branches: [develop]
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+env:
+  # 阿里云容器镜像服务（ACR 个人版实例）
+  ACR_REGISTRY: crpi-2ysauva2p36apcfw.cn-shenzhen.personal.cr.aliyuncs.com
+  IMAGE_NAME: docker-cloud1/admin_system_backend
+
+jobs:
+  test:
+    runs-on: ubuntu-latest
+    steps:
+      - name: 检出代码
+        uses: actions/checkout@v4
+
+      - name: 安装 Python
+        uses: actions/setup-python@v5
+        with:
+          python-version: "3.14"
+          cache: pip
+
+      - name: 安装依赖
+        run: pip install -r requirements.txt
+
+      - name: 语法检查
+        run: python -m compileall app
+
+      - name: 应用可导入检查
+        run: python -c "import app.main; print('app import ok')"
+
+  build-and-push:
+    # PR 只跑测试；push develop / 打 tag 才构建发布镜像
+    if: github.event_name != 'pull_request'
+    needs: test
+    runs-on: ubuntu-latest
+    steps:
+      - name: 检出代码
+        uses: actions/checkout@v4
+
+      - name: 登录阿里云 ACR
+        uses: docker/login-action@v3
+        with:
+          registry: ${{ env.ACR_REGISTRY }}
+          username: ${{ secrets.ACR_USERNAME }}
+          password: ${{ secrets.ACR_PASSWORD }}
+
+      - name: 生成镜像标签
+        uses: docker/metadata-action@v5
+        id: meta
+        with:
+          images: ${{ env.ACR_REGISTRY }}/${{ env.IMAGE_NAME }}
+          tags: |
+            # tag 推送（v1.2.3）→ 语义化版本 + latest
+            type=semver,pattern={{version}}
+            type=raw,value=latest,enable=${{ startsWith(github.ref, 'refs/tags/v') }}
+            # push develop → develop 标签
+            type=ref,event=branch
+            # 附加短 SHA 便于回溯
+            type=sha,prefix=sha-
+
+      - name: 构建并推送镜像
+        uses: docker/build-push-action@v6
+        with:
+          context: .
+          push: true
+          tags: ${{ steps.meta.outputs.tags }}
+          labels: ${{ steps.meta.outputs.labels }}
+          cache-from: type=registry,ref=${{ env.ACR_REGISTRY }}/${{ env.IMAGE_NAME }}:develop
+          cache-to: type=inline

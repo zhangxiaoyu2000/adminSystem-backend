@@ -1,0 +1,28 @@
+# Git 与 CI
+.git
+.github
+.gitignore
+
+# 本地工作区文件
+.ai-runs
+.local
+.opencode
+AGENTS.md
+*.md
+*.pid
+*.log
+
+# 数据库脚本（初始化在容器外执行，容器内不打包）
+schema.sql
+install_db.sh
+migrate_*.py
+check_env.sh
+restart_verify.sh
+
+# 密钥类文件（运行时通过环境变量/挂载注入）
+api_keys.json
+
+# Python 缓存
+__pycache__
+*.pyc
+.venv

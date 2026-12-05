@@ -11,13 +11,12 @@ import pymysql
 from pymysql.cursors import DictCursor
 
 from app.core import auth
-from app.core.config import CONFIG_PATH
+from app.core.config import CONFIG_PATH, load_config
 
 
 def _load_db_cfg() -> Dict[str, Any]:
-    with open(CONFIG_PATH, encoding="utf-8") as f:
-        cfg = json.load(f)
-    return cfg.get("database", {
+    # 统一走 config.load_config()（含环境变量覆盖，容器化部署必需）
+    return load_config().get("database", {
         "host": "127.0.0.1", "port": 3306, "user": "smapp",
         "password": "SmApp_2026_7qW2rT", "database": "server_monitor",
         "charset": "utf8mb4",
