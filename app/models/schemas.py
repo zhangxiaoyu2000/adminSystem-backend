@@ -246,3 +246,22 @@ class CdFolderUpdateRequest(BaseModel):
 class CdDeleteResponse(BaseModel):
     # DELETE /cd/folders/{folder_id} 出参契约：{ "deleted": true }
     deleted: bool
+
+
+# ---------------- ai-collab：进度推送（issue #66） ----------------
+class ProgressPushRequest(BaseModel):
+    # POST /progress 入参契约：project/skill/stage/status 均必填；缺省给空串
+    # 让「缺失/空值」走路由层校验返回中文 400（而非 Pydantic 422），
+    # 枚举与非空校验同在路由层（与 cd 先例口径一致）；
+    # detail 可选自由键值对象，类型校验放路由层（非法 object 返回中文 400）
+    project: str = ""
+    skill: str = ""
+    stage: str = ""
+    status: str = ""
+    detail: Any = None
+
+
+class ProgressPushResponse(BaseModel):
+    # POST /progress 出参契约：id=落库事件 id；notified=是否同时成功落行 pipeline 通知
+    id: int
+    notified: bool

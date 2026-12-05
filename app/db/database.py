@@ -1107,7 +1107,7 @@ def delete_role(role_id: int) -> Any:
 
 # ---------------- 系统消息通知（notifications） ----------------
 # 通知 type 枚举：既有 alert/system + issue #50 扩展 cd（部署结果广播）
-NOTIFICATION_TYPES = ("alert", "system", "cd")
+NOTIFICATION_TYPES = ("alert", "system", "cd", "pipeline")
 
 
 def list_notifications(user_id: int, limit: int = 20, offset: int = 0,
@@ -1375,6 +1375,55 @@ def broadcast_cd_notification(success: bool, content: Dict[str, Any]) -> int:
     except Exception as e:
         # 部署结果广播失败不抛出：记日志、整体回滚不落库，执行流程不受影响
         print("[broadcast_cd_notification] 部署结果广播落库失败: %s" % str(e)[:200])
+        if conn:
+            try:
+                conn.rollback()
+            except Exception:
+                pass
+        return -1
+    finally:
+        if conn:
+            conn.close()
+
+
+def broadcast_notification_to_all(source: str, type: str, content: Dict[str, Any]) -> int:
+    """泛化全员广播：向全部启用用户（users.status=1）广播一条通知（一事件每人一行）。
+
+    issue #66 新增：与 broadcast_cd_notification 完全一致的失败口径
+    （查询/写入失败：记错误日志、整体回滚不落库、返回 -1、不抛出），
+    但 source/type/content 均由调用方传入（type 仅限 NOTIFICATION_TYPES，
+    非法 type 不落库、返回 -1、不抛出，与 broadcast_notification 口径一致）。
+    content 非 dict 按既有兜底（{"raw": 原文}）处理。成功返回写入行数。
+    不改动既有 broadcast_notification / broadcast_cd_notification 行为。
+    """
+    if type not in NOTIFICATION_TYPES:
+        # type 非法不落库：口径与广播失败路径一致（返回 -1，不抛出）
+        print("[broadcast_notification_to_all] 非法通知 type=%r，已拒绝广播" % (type,))
+        return -1
+    conn = None
+    try:
+        conn = get_conn()
+        payload = content if isinstance(content, dict) else {"raw": str(content)}
+        with conn.cursor() as cur:
+            conn.begin()
+            cur.execute("SELECT id FROM users WHERE status=1")
+            receivers = [int(row["id"]) for row in cur.fetchall()]
+            if not receivers:
+                conn.commit()
+                return 0
+            content_text = json.dumps(payload, ensure_ascii=False)[:60000]
+            cur.executemany(
+                "INSERT INTO notifications (user_id,source,type,content,created_at) "
+                "VALUES (%s,%s,%s,%s,%s)",
+                [(uid, (source or "system")[:16], (type or "system")[:16],
+                  content_text, now_str()) for uid in receivers],
+            )
+            written = int(cur.rowcount or 0)
+            conn.commit()
+            return written
+    except Exception as e:
+        # 广播失败不抛出：记日志、整体回滚不落库，推送与写入主流程不受影响
+        print("[broadcast_notification_to_all] 广播通知落库失败: %s" % str(e)[:200])
         if conn:
             try:
                 conn.rollback()
@@ -1792,6 +1841,69 @@ def list_execution_logs(deployment_id: int, limit: int = 200, offset: int = 0
                 (int(deployment_id), limit_i, offset_i),
             )
             return cur.fetchall()
+    finally:
+        if conn:
+            conn.close()
+# ---------------- AI 进度事件（issue #66） ----------------
+def insert_progress_event(project: str, skill: str, stage: str, status: str,
+                          detail: Optional[Dict[str, Any]] = None,
+                          created_at: Optional[str] = None) -> int:
+    """写入一条 AI 进度事件，返回自增 id。
+
+    同一连接事务内顺带执行 90 天过期清理（DELETE created_at <
+    NOW()-90 天）：本表是 ai_progress_events 的唯一写入方，写入时清理
+    可保证每次写入后表中不存在过期行，无需后台任务（表注释约定口径）。
+    project 不与 cd_projects 校验存在性（聚合在查询侧，原样保存）；
+    detail 仅在为 dict 时 JSON 落库，其余（None/非 dict）落 NULL。
+    created_at 由调用方传入以保证落库时间与 SSE payload 一致，缺省用 now_str()。
+    异常向上抛，由路由层兜底。
+    """
+    conn = None
+    try:
+        conn = get_conn()
+        with conn.cursor() as cur:
+            conn.begin()
+            # 90 天过期清理（本表唯一写入方，写入时顺带清理，避免后台任务）
+            cur.execute(
+                "DELETE FROM ai_progress_events "
+                "WHERE created_at < DATE_SUB(NOW(), INTERVAL 90 DAY)"
+            )
+            detail_text = (json.dumps(detail, ensure_ascii=False)[:60000]
+                           if isinstance(detail, dict) else None)
+            cur.execute(
+                "INSERT INTO ai_progress_events "
+                "(project,skill,stage,status,detail,created_at) "
+                "VALUES (%s,%s,%s,%s,%s,%s)",
+                (str(project)[:128], str(skill)[:64], str(stage)[:32],
+                 str(status)[:32], detail_text, created_at or now_str()),
+            )
+            event_id = int(cur.lastrowid)
+            conn.commit()
+            return event_id
+    except Exception:
+        if conn:
+            try:
+                conn.rollback()
+            except Exception:
+                pass
+        raise
+    finally:
+        if conn:
+            conn.close()
+
+
+def get_progress_event(event_id: int) -> Optional[Dict[str, Any]]:
+    """按 id 查询单条进度事件（写入回读用；#67 查询分区另行扩展）。异常向上抛。"""
+    conn = None
+    try:
+        conn = get_conn()
+        with conn.cursor() as cur:
+            cur.execute(
+                "SELECT id,project,skill,stage,status,detail,created_at "
+                "FROM ai_progress_events WHERE id=%s LIMIT 1",
+                (int(event_id),),
+            )
+            return cur.fetchone()
     finally:
         if conn:
             conn.close()
