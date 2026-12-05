@@ -969,6 +969,64 @@ def delete_permission(permission_id: int) -> Any:
             conn.close()
 
 
+# ---------------- 角色管理写入 ----------------
+def delete_role(role_id: int) -> Any:
+    """按 id 删除角色（单事务）：存在性 → admin 判定 → 绑定判定 → DELETE → commit。
+
+    内置角色 admin（按 name 判定，与 #14 delete_permission 内置权限按 name
+    判定的先例一致）返回 "built_in"；仍有 user_roles 用户绑定时返回 "bound"
+    （不删除，提示先在用户管理解绑）；角色不存在返回 "not_found"；成功返回
+    True（删除前防御性清理该角色的 role_permissions 残留——该角色已无用户
+    绑定，正常路径该句删 0 行）；其他失败返回 None。
+    全部语句 %s 参数化；中途异常整体回滚，不留部分删除。
+    """
+    conn = None
+    try:
+        conn = get_conn()
+        with conn.cursor() as cur:
+            conn.begin()
+            cur.execute(
+                "SELECT name FROM roles WHERE id=%s LIMIT 1",
+                (int(role_id),),
+            )
+            row = cur.fetchone()
+            if not row:
+                conn.rollback()
+                return "not_found"
+            if (row.get("name") or "") == "admin":
+                conn.rollback()
+                return "built_in"
+            cur.execute(
+                "SELECT COUNT(*) AS n FROM user_roles WHERE role_id=%s",
+                (int(role_id),),
+            )
+            n_bound = int((cur.fetchone() or {}).get("n") or 0)
+            if n_bound > 0:
+                conn.rollback()
+                return "bound"
+            # 防御性清理权限绑定残留（此时应无 user_roles 绑定，正常删 0 行），再删除角色本体
+            cur.execute(
+                "DELETE FROM role_permissions WHERE role_id=%s",
+                (int(role_id),),
+            )
+            cur.execute(
+                "DELETE FROM roles WHERE id=%s",
+                (int(role_id),),
+            )
+            conn.commit()
+            return True
+    except Exception:
+        if conn:
+            try:
+                conn.rollback()
+            except Exception:
+                pass
+        return None
+    finally:
+        if conn:
+            conn.close()
+
+
 # ---------------- 异步包装（避免阻塞事件循环） ----------------
 async def async_call(fn, *args, **kwargs):
     loop = asyncio.get_event_loop()

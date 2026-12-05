@@ -101,3 +101,33 @@ async def create_role(request: Request, payload: RoleCreateRequest,
         permissions=list(result.get("permissions") or []),
         created_at=created,
     )
+
+
+@router.delete("/roles/{role_id}", tags=["admin"])
+async def delete_role(request: Request,
+                      role_id: int,
+                      user: Dict[str, Any] = Depends(require_config)):
+    """删除角色：require_config 鉴权 + 限流；内置 admin 角色与仍有用户绑定的角色不可删。
+
+    删除成功同步清理该角色的 role_permissions 绑定（防御性清理，与 #14
+    delete_permission 同口径）；仍有 user_roles 用户绑定时 400 提示先在用户管理解绑。
+    """
+    check_rate_limit(request)
+
+    # 1) 单事务校验 + 删除（同步 DB 函数经 async_call 调用，异常向上抛由本层兜底）
+    try:
+        result = await db.async_call(db.delete_role, int(role_id))
+    except Exception as e:
+        raise HTTPException(status_code=500, detail="角色删除失败: %s" % str(e)[:200])
+
+    # 2) 哨兵结果映射为契约错误码（detail 均为中文）
+    if result == "not_found":
+        raise HTTPException(status_code=404, detail="角色不存在")
+    if result == "built_in":
+        raise HTTPException(status_code=400, detail="内置 admin 角色不可删")
+    if result == "bound":
+        raise HTTPException(status_code=400,
+                            detail="该角色仍有用户绑定，请先在用户管理中解绑后再删除")
+    if result is not True:
+        raise HTTPException(status_code=500, detail="角色删除失败，请稍后重试")
+    return {"ok": True}
