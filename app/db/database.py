@@ -1846,6 +1846,206 @@ def list_execution_logs(deployment_id: int, limit: int = 200, offset: int = 0
             conn.close()
 
 
+# ---------------- project-cd 执行查询/保留清理（issue #61，本段纯追加） ----------------
+# 契约：列表/详情/日志查询 + SSE 轮询数据源 + 保留清理（90 天 & 每项目 500 条）。
+# 仅追加查询与清理方法，不改动上方既有分区方法；全部 %s 参数化。
+
+def get_cd_project(project_id: int) -> Optional[Dict[str, Any]]:
+    """按 id 查询单个项目（存在性判定用，#61 执行列表 404 依据），不存在返回 None。异常向上抛。"""
+    conn = None
+    try:
+        conn = get_conn()
+        with conn.cursor() as cur:
+            cur.execute(
+                "SELECT id,folder_id,name,project_type,is_private FROM cd_projects "
+                "WHERE id=%s LIMIT 1",
+                (int(project_id),),
+            )
+            return cur.fetchone()
+    finally:
+        if conn:
+            conn.close()
+
+
+def list_executions_page(project_id: int, hook_id: Optional[int] = None,
+                         status: str = "", limit: int = 20, offset: int = 0
+                         ) -> Tuple[List[Dict[str, Any]], int]:
+    """分页查询项目执行记录（hook_id/status 可选过滤），返回 (items, total)，id 倒序。
+
+    hook_name 经 LEFT JOIN cd_hooks 取 name（钩子被删时 COALESCE 兜底空串，
+    不让历史执行记录因 JOIN 内连接而丢失）；status 非法抛 ValueError（路由层
+    已先行校验转 400，此处为直接调用方的防御）；limit ∈ [1,100]、offset ≥ 0
+    按 list_executions 先例钳制；total 为同条件总数。异常向上抛由路由层兜底。
+    """
+    if status and status not in EXECUTION_STATUSES:
+        raise ValueError("非法执行状态: %r" % (status,))
+    where = "WHERE d.project_id=%s"
+    params: List[Any] = [int(project_id)]
+    if hook_id is not None:
+        where += " AND d.hook_id=%s"
+        params.append(int(hook_id))
+    if status:
+        where += " AND d.status=%s"
+        params.append(status)
+    conn = None
+    try:
+        conn = get_conn()
+        with conn.cursor() as cur:
+            cur.execute(
+                "SELECT COUNT(*) AS n FROM cd_deployments d " + where,
+                tuple(params),
+            )
+            total = int((cur.fetchone() or {}).get("n") or 0)
+            limit_i = max(1, min(int(limit or 20), 100))
+            offset_i = max(0, int(offset or 0))
+            cur.execute(
+                "SELECT d.id,d.hook_id,COALESCE(h.name,'') AS hook_name,"
+                "d.status,d.`trigger`,d.source_ip,d.image,d.tag,"
+                "d.started_at,d.finished_at "
+                "FROM cd_deployments d LEFT JOIN cd_hooks h ON h.id=d.hook_id "
+                + where + " ORDER BY d.id DESC LIMIT %s OFFSET %s",
+                tuple(params) + (limit_i, offset_i),
+            )
+            return cur.fetchall(), total
+    finally:
+        if conn:
+            conn.close()
+
+
+def get_execution_detail(execution_id: int) -> Optional[Dict[str, Any]]:
+    """查询执行详情：含 hook_name（LEFT JOIN cd_hooks）与 log_count（子查询日志行数）。
+
+    不存在返回 None（路由层映射 404）；异常向上抛由路由层兜底。
+    """
+    conn = None
+    try:
+        conn = get_conn()
+        with conn.cursor() as cur:
+            cur.execute(
+                "SELECT d.id,d.project_id,d.hook_id,COALESCE(h.name,'') AS hook_name,"
+                "d.status,d.`trigger`,d.source_ip,d.image,d.tag,"
+                "d.started_at,d.finished_at,"
+                "(SELECT COUNT(*) FROM cd_deployment_logs l "
+                "WHERE l.deployment_id=d.id) AS log_count "
+                "FROM cd_deployments d LEFT JOIN cd_hooks h ON h.id=d.hook_id "
+                "WHERE d.id=%s LIMIT 1",
+                (int(execution_id),),
+            )
+            return cur.fetchone()
+    finally:
+        if conn:
+            conn.close()
+
+
+def list_execution_logs_after(deployment_id: int, after_id: int = 0,
+                              limit: int = 200) -> List[Dict[str, Any]]:
+    """查询执行日志增量（id > after_id，id 升序），SSE 轮询与 after_id 兜底拉取共用。
+
+    limit ∈ [1,1000] 按 list_execution_logs 先例钳制；异常向上抛由路由层兜底。
+    """
+    conn = None
+    try:
+        conn = get_conn()
+        with conn.cursor() as cur:
+            limit_i = max(1, min(int(limit or 200), 1000))
+            cur.execute(
+                "SELECT id,deployment_id,line,level,created_at FROM cd_deployment_logs "
+                "WHERE deployment_id=%s AND id>%s ORDER BY id ASC LIMIT %s",
+                (int(deployment_id), int(after_id or 0), limit_i),
+            )
+            return cur.fetchall()
+    finally:
+        if conn:
+            conn.close()
+
+
+def cleanup_executions(retain_days: int = 90, max_per_project: int = 500
+                       ) -> Dict[str, int]:
+    """执行记录保留清理（单事务），返回清理统计。
+
+    规则（契约口径）：
+    - 删除 started_at 早于 NOW()-retain_days 天的执行记录（保留最近 90 天），
+      级联删除其 cd_deployment_logs 日志行（以 started_at 为时间锚：该列
+      NOT NULL DEFAULT CURRENT_TIMESTAMP 恒有值，finished_at 可为 NULL）；
+    - 每项目最多保留 max_per_project 条：超出部分删最旧（id 最小者先删），
+      同样级联删除日志行。
+    全程 conn.begin()/commit 单事务，异常整体回滚向上抛；
+    重复执行幂等（无过期/超限时统计全 0、零数据变化）。
+    """
+    conn = None
+    try:
+        conn = get_conn()
+        with conn.cursor() as cur:
+            conn.begin()
+            # 1) 过期删除：先删日志行（子查询定位待删执行的日志）再删执行记录
+            cur.execute(
+                "DELETE FROM cd_deployment_logs WHERE deployment_id IN "
+                "(SELECT id FROM cd_deployments "
+                "WHERE started_at < DATE_SUB(NOW(), INTERVAL %s DAY))",
+                (int(retain_days),),
+            )
+            expired_logs = int(cur.rowcount or 0)
+            cur.execute(
+                "DELETE FROM cd_deployments "
+                "WHERE started_at < DATE_SUB(NOW(), INTERVAL %s DAY)",
+                (int(retain_days),),
+            )
+            expired_executions = int(cur.rowcount or 0)
+            # 2) 每项目裁剪：超出 max_per_project 的项目删最旧（id 升序最先删）
+            cur.execute(
+                "SELECT project_id, COUNT(*) AS n FROM cd_deployments "
+                "GROUP BY project_id HAVING n > %s",
+                (int(max_per_project),),
+            )
+            over_projects = cur.fetchall()
+            trimmed_projects = 0
+            trimmed_executions = 0
+            trimmed_logs = 0
+            for row in over_projects or []:
+                pid = int(row["project_id"])
+                # 截断锚点：按 id 倒序第 max_per_project 条的 id，比它小的全删
+                cur.execute(
+                    "SELECT id FROM cd_deployments WHERE project_id=%s "
+                    "ORDER BY id DESC LIMIT 1 OFFSET %s",
+                    (pid, int(max_per_project) - 1),
+                )
+                anchor = cur.fetchone()
+                if not anchor:
+                    continue
+                cutoff_id = int(anchor["id"])
+                cur.execute(
+                    "DELETE FROM cd_deployment_logs WHERE deployment_id IN "
+                    "(SELECT id FROM cd_deployments "
+                    "WHERE project_id=%s AND id<%s)",
+                    (pid, cutoff_id),
+                )
+                trimmed_logs += int(cur.rowcount or 0)
+                cur.execute(
+                    "DELETE FROM cd_deployments WHERE project_id=%s AND id<%s",
+                    (pid, cutoff_id),
+                )
+                trimmed_executions += int(cur.rowcount or 0)
+                trimmed_projects += 1
+            conn.commit()
+            return {
+                "expired_executions": expired_executions,
+                "expired_logs": expired_logs,
+                "trimmed_projects": trimmed_projects,
+                "trimmed_executions": trimmed_executions,
+                "trimmed_logs": trimmed_logs,
+            }
+    except Exception:
+        if conn:
+            try:
+                conn.rollback()
+            except Exception:
+                pass
+        raise
+    finally:
+        if conn:
+            conn.close()
+
+
 # ---------------- AI 进度事件（issue #66） ----------------
 def insert_progress_event(project: str, skill: str, stage: str, status: str,
                           detail: Optional[Dict[str, Any]] = None,
