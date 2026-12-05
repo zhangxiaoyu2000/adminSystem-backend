@@ -226,6 +226,10 @@ def require_permission(permission: str):
         authorization: Optional[str] = Header(None),
     ) -> Dict[str, Any]:
         payload = decode_request_token(request, authorization)
+        # admin 角色直接放行：替代固定 ALL_PERMISSIONS 集合依赖，数据库
+        # 新增权限点（含 #30 的 11 个动作点）无需改代码即被 admin 天然覆盖
+        if "admin" in (payload.get("roles") or []):
+            return payload
         perms = auth.token_permissions(payload)
         if permission not in perms:
             raise HTTPException(status_code=403, detail="角色无权访问 %s" % permission)

@@ -7,6 +7,7 @@ from typing import Any, Dict, List
 from fastapi import APIRouter, Depends, HTTPException, Request
 
 from app.api.deps import check_rate_limit, require_config
+from app.core.security import require_permission
 from app.db import database as db
 from app.models.schemas import (
     RoleCreateRequest, RoleItem, RolePermissionsRequest, RoleUpdateRequest,
@@ -52,8 +53,8 @@ async def list_roles(request: Request,
 
 @router.post("/roles", response_model=RoleItem, tags=["admin"])
 async def create_role(request: Request, payload: RoleCreateRequest,
-                      user: Dict[str, Any] = Depends(require_config)):
-    """新增角色：require_config 鉴权 + 限流，校验后写 roles 并绑定 role_permissions（单事务）。
+                      user: Dict[str, Any] = Depends(require_permission("role:create"))):
+    """新增角色：role:create 动作点鉴权 + 限流，校验后写 roles 并绑定 role_permissions（单事务）。
 
     name 3~64 位字母/数字/下划线且唯一（先查重 + DB UNIQUE 兜底 duplicate）；
     permissions 可选（string[] 默认 []，去重保序，空数组视为不绑定），
@@ -108,8 +109,8 @@ async def create_role(request: Request, payload: RoleCreateRequest,
 @router.delete("/roles/{role_id}", tags=["admin"])
 async def delete_role(request: Request,
                       role_id: int,
-                      user: Dict[str, Any] = Depends(require_config)):
-    """删除角色：require_config 鉴权 + 限流；内置 admin 角色与仍有用户绑定的角色不可删。
+                      user: Dict[str, Any] = Depends(require_permission("role:delete"))):
+    """删除角色：role:delete 动作点鉴权 + 限流；内置 admin 角色与仍有用户绑定的角色不可删。
 
     删除成功同步清理该角色的 role_permissions 绑定（防御性清理，与 #14
     delete_permission 同口径）；仍有 user_roles 用户绑定时 400 提示先在用户管理解绑。
@@ -138,8 +139,8 @@ async def delete_role(request: Request,
 @router.put("/roles/{role_id}/permissions", tags=["admin"])
 async def assign_role_permissions(request: Request, role_id: int,
                                  payload: RolePermissionsRequest,
-                                 user: Dict[str, Any] = Depends(require_config)):
-    """分配角色权限：require_config 鉴权 + 限流，校验权限均存在后覆盖式更新并回读返回。
+                                 user: Dict[str, Any] = Depends(require_permission("role:assign_permissions"))):
+    """分配角色权限：role:assign_permissions 动作点鉴权 + 限流，校验权限均存在后覆盖式更新并回读返回。
 
     permissions 为权限名数组（去重保序）；空数组表示清空该角色全部权限绑定；
     权限变更后需重新登录生效（JWT 既有机制）；admin 角色的全权限来自代码内规则
@@ -166,8 +167,8 @@ async def assign_role_permissions(request: Request, role_id: int,
 
 @router.put("/roles/{role_id}", response_model=RoleItem, tags=["admin"])
 async def update_role(request: Request, role_id: int, payload: RoleUpdateRequest,
-                      user: Dict[str, Any] = Depends(require_config)):
-    """编辑角色：require_config 鉴权 + 限流，仅更新 description 并同事务回读返回角色对象。
+                      user: Dict[str, Any] = Depends(require_permission("role:update"))):
+    """编辑角色：role:update 动作点鉴权 + 限流，仅更新 description 并同事务回读返回角色对象。
 
     角色标识 name 不可改（无 name 入参，避免破坏 JWT 与关联关系）；
     description 可选 ≤255，未提供（空 body / None）返回 400——与 update_user /

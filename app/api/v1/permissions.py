@@ -7,6 +7,7 @@ from typing import Any, Dict, List
 from fastapi import APIRouter, Depends, HTTPException, Request
 
 from app.api.deps import check_rate_limit, require_config
+from app.core.security import require_permission
 from app.db import database as db
 from app.models.schemas import (
     PermissionCreateRequest, PermissionItem, PermissionUpdateRequest,
@@ -47,7 +48,7 @@ async def list_permissions(request: Request,
 @router.put("/permissions/{permission_id}", response_model=PermissionItem, tags=["admin"])
 async def update_permission(request: Request, permission_id: int,
                             payload: PermissionUpdateRequest,
-                            user: Dict[str, Any] = Depends(require_config)):
+                            user: Dict[str, Any] = Depends(require_permission("permission:update"))):
     """编辑权限：require_config 鉴权 + 限流，仅更新 description 并同事务回读返回。
 
     权限标识 name 不可改（本接口无 name 入参）；description 可选（≤255，超长 400），
@@ -83,7 +84,7 @@ async def update_permission(request: Request, permission_id: int,
 
 @router.post("/permissions", response_model=PermissionItem, tags=["admin"])
 async def create_permission(request: Request, payload: PermissionCreateRequest,
-                            user: Dict[str, Any] = Depends(require_config)):
+                            user: Dict[str, Any] = Depends(require_permission("permission:create"))):
     """新增权限：require_config 鉴权 + 限流，校验 name 3~64 字母/数字/下划线且唯一后写 permissions。
 
     新权限标识仅用于数据管理：不自动生成前端路由，
@@ -124,7 +125,7 @@ async def create_permission(request: Request, payload: PermissionCreateRequest,
 @router.delete("/permissions/{permission_id}", tags=["admin"])
 async def delete_permission(request: Request,
                             permission_id: int,
-                            user: Dict[str, Any] = Depends(require_config)):
+                            user: Dict[str, Any] = Depends(require_permission("permission:delete"))):
     """删除权限：require_config 鉴权 + 限流；内置权限与仍有角色绑定的权限不可删。"""
     check_rate_limit(request)
 

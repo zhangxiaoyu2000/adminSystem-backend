@@ -4,8 +4,9 @@ from typing import Any, Dict
 
 from fastapi import APIRouter, Depends, HTTPException, Request
 
-from app.api.deps import check_rate_limit, require_config
+from app.api.deps import check_rate_limit
 from app.core import auth
+from app.core.security import require_permission
 from app.db import database as db
 from app.models.schemas import (
     PasswordResetRequest,
@@ -19,8 +20,8 @@ router = APIRouter()
 
 @router.post("/users", tags=["admin"])
 async def create_user(request: Request, payload: UserCreateRequest,
-                      user: Dict[str, Any] = Depends(require_config)):
-    """新增用户：require_config 鉴权 + 限流，校验后写 users 并绑定 user_roles（单事务）。"""
+                      user: Dict[str, Any] = Depends(require_permission("user:create"))):
+    """新增用户：user:create 动作点鉴权 + 限流，校验后写 users 并绑定 user_roles（单事务）。"""
     check_rate_limit(request)
     username = (payload.username or "").strip()
     if not (3 <= len(username) <= 64):
@@ -58,8 +59,8 @@ async def create_user(request: Request, payload: UserCreateRequest,
 
 @router.put("/users/{user_id}", tags=["admin"])
 async def update_user(request: Request, user_id: int, payload: UserUpdateRequest,
-                      user: Dict[str, Any] = Depends(require_config)):
-    """编辑用户：require_config 鉴权 + 限流，部分更新 display_name/email/status 并回读返回。
+                      user: Dict[str, Any] = Depends(require_permission("user:update"))):
+    """编辑用户：user:update 动作点鉴权 + 限流，部分更新 display_name/email/status 并回读返回。
 
     未提供（None）的字段保持不变；不能停用当前登录用户自己。
     """
@@ -94,8 +95,8 @@ async def update_user(request: Request, user_id: int, payload: UserUpdateRequest
 @router.put("/users/{user_id}/password", tags=["admin"])
 async def reset_user_password(request: Request, user_id: int,
                               payload: PasswordResetRequest,
-                              user: Dict[str, Any] = Depends(require_config)):
-    """重置用户密码：require_config 鉴权 + 限流，新密码经 PBKDF2 重新哈希后仅更新 password_hash。"""
+                              user: Dict[str, Any] = Depends(require_permission("user:reset_password"))):
+    """重置用户密码：user:reset_password 动作点鉴权 + 限流，新密码经 PBKDF2 重新哈希后仅更新 password_hash。"""
     check_rate_limit(request)
     new_password = payload.new_password or ""
     if len(new_password) < 6:
@@ -112,8 +113,8 @@ async def reset_user_password(request: Request, user_id: int,
 @router.put("/users/{user_id}/roles", tags=["admin"])
 async def assign_user_roles(request: Request, user_id: int,
                            payload: UserRolesRequest,
-                           user: Dict[str, Any] = Depends(require_config)):
-    """分配用户角色：require_config 鉴权 + 限流，校验角色均存在后覆盖式更新并回读返回。
+                           user: Dict[str, Any] = Depends(require_permission("user:assign_roles"))):
+    """分配用户角色：user:assign_roles 动作点鉴权 + 限流，校验角色均存在后覆盖式更新并回读返回。
 
     roles 为角色名数组（去重保序）；空数组表示清空该用户全部角色；
     角色变更后需重新登录生效（JWT 既有机制）。
