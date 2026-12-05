@@ -210,3 +210,33 @@ def run_command(host: str, port: int, username: str, password: str, command: str
         return exit_code, stderr_text
     finally:
         client.close()
+
+
+def upload_file(host: str, port: int, username: str, password: str,
+                local_path: str, remote_path: str,
+                connect_timeout: float = DEFAULT_CONNECT_TIMEOUT) -> None:
+    """经 SFTP 上传本地文件到目标服务器（issue #52 镜像中转上传用），失败抛异常。
+
+    - 实现口径：复用 connect() 建连后打开 SFTP 通道 sftp.put() 传输（paramiko
+      封装扩展，与 run_command 的连接/认证异常分类一致：认证失败抛 SshAuthError、
+      连接失败抛 SshConnectError；SFTP 传输失败抛 SshExecutorError 附原因）；
+      未做总时长超时上限（tar 体积波动大，put 期间无进度可轮询，超时截断会留下
+      半截 tar 导致目标侧 docker load 失败，宁可由上层按步骤 timeout 兜底）。
+    - local_path 不存在等本地异常原样抛出（OSError），由上层统一归类失败。
+    """
+    client = connect(host, port, username, password, timeout=connect_timeout)
+    try:
+        sftp = client.open_sftp()
+        try:
+            sftp.put(local_path, remote_path)
+        except Exception as e:
+            raise SshExecutorError(
+                "SFTP 上传失败(%s -> %s@%s:%s): %s"
+                % (local_path, username, host, remote_path, e))
+        finally:
+            try:
+                sftp.close()
+            except Exception:
+                pass
+    finally:
+        client.close()

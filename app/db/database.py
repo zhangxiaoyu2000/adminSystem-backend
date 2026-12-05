@@ -2487,3 +2487,45 @@ def backfill_ai_chat_title(chat_id: int, content: str) -> bool:
     finally:
         if conn:
             conn.close()
+# ---------------- project-cd 部署引擎只读辅助（issue #52） ----------------
+# 设计口径：本节只做按 project_id/hook_id 的只读查询（不改既有分区与写入方法）；
+# 钩子与项目 SSH 配置也可由调用方（#60 路由层）自行查询后以参数传入部署引擎，
+# 两个方法供调用方组装 hook_row 与 ssh_config 使用。password/sudo_password 按
+# 库中存储值原样返回（密文口径与解密属 #55/#60 职责，本层不做解密）。
+def get_cd_hook(hook_id: int) -> Optional[Dict[str, Any]]:
+    """查询单个部署钩子行（部署引擎渲染所需权威字段），不存在返回 None。异常向上抛。"""
+    conn = None
+    try:
+        conn = get_conn()
+        with conn.cursor() as cur:
+            cur.execute(
+                "SELECT id,project_id,name,container_name,registry,tag,"
+                "config_extra,webhook_token,created_at FROM cd_hooks "
+                "WHERE id=%s LIMIT 1",
+                (int(hook_id),),
+            )
+            return cur.fetchone()
+    finally:
+        if conn:
+            conn.close()
+
+
+def get_cd_project_server(project_id: int) -> Optional[Dict[str, Any]]:
+    """查询项目目标服务器连接配置（server_ip/ssh_port/username 与凭据存储值）。
+
+    password/sudo_password 按库中存储值原样返回（可能为密文），调用方负责
+    解密与 ssh_config 组装（见模块注释口径）；项目不存在返回 None。异常向上抛。
+    """
+    conn = None
+    try:
+        conn = get_conn()
+        with conn.cursor() as cur:
+            cur.execute(
+                "SELECT id,server_ip,ssh_port,username,password,sudo_password "
+                "FROM cd_projects WHERE id=%s LIMIT 1",
+                (int(project_id),),
+            )
+            return cur.fetchone()
+    finally:
+        if conn:
+            conn.close()
