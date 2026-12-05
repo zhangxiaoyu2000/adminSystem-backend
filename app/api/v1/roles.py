@@ -8,7 +8,9 @@ from fastapi import APIRouter, Depends, HTTPException, Request
 
 from app.api.deps import check_rate_limit, require_config
 from app.db import database as db
-from app.models.schemas import RoleCreateRequest, RoleItem
+from app.models.schemas import (
+    RoleCreateRequest, RoleItem, RolePermissionsRequest,
+)
 
 router = APIRouter()
 
@@ -131,3 +133,32 @@ async def delete_role(request: Request,
     if result is not True:
         raise HTTPException(status_code=500, detail="角色删除失败，请稍后重试")
     return {"ok": True}
+
+
+@router.put("/roles/{role_id}/permissions", tags=["admin"])
+async def assign_role_permissions(request: Request, role_id: int,
+                                 payload: RolePermissionsRequest,
+                                 user: Dict[str, Any] = Depends(require_config)):
+    """分配角色权限：require_config 鉴权 + 限流，校验权限均存在后覆盖式更新并回读返回。
+
+    permissions 为权限名数组（去重保序）；空数组表示清空该角色全部权限绑定；
+    权限变更后需重新登录生效（JWT 既有机制）；admin 角色的全权限来自代码内规则
+    （app/core/auth.py），本接口仅维护 role_permissions 落库数据。
+    """
+    check_rate_limit(request)
+    # 去重保序（3.6 兼容）
+    perm_names = list(dict.fromkeys(payload.permissions or []))
+    perm_ids = []
+    if perm_names:
+        for name in perm_names:
+            row = await db.async_call(db.get_permission_by_name, name)
+            if not row:
+                raise HTTPException(status_code=400, detail="permissions 含不存在的权限")
+            perm_ids.append(int(row["id"]))
+
+    result = await db.async_call(db.update_role_permissions, int(role_id), perm_ids)
+    if result == "not_found":
+        raise HTTPException(status_code=404, detail="角色不存在")
+    if not isinstance(result, dict):
+        raise HTTPException(status_code=500, detail="分配角色权限失败，请稍后重试")
+    return result
