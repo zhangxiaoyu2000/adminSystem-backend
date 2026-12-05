@@ -141,6 +141,13 @@ async def ai_chat_ws(websocket: WebSocket, chat_id: int,
     except auth.AuthError as exc:
         await _reject(websocket, ERR_AUTH, str(exc))
         return
+    # 1.1) AI 账户 token 版本校验（issue #65）：重置后旧 token 立即失效——
+    # WS ?token= 独立解析入口不经 security.decode_request_token，须同样校验
+    if payload.get("sub") == "ai-agent":
+        ver = await db.async_call(db.get_user_token_version, "ai-agent")
+        if int(payload.get("token_version") or 0) != int(ver or 0):
+            await _reject(websocket, ERR_AUTH, "token 已重置失效")
+            return
     # 2) 会话校验：不存在 → 4002；已关闭 → 4003
     try:
         session = await db.async_call(db.get_ai_chat_session, chat_id)
