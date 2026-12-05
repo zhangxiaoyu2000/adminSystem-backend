@@ -127,15 +127,6 @@ class PermissionUpdateRequest(BaseModel):
     description: Optional[str] = None
 
 
-class RoleItem(BaseModel):
-    # GET /roles 出参契约：permissions 为该角色绑定的权限名数组（无绑定为 []）
-    id: int
-    name: str
-    description: str
-    permissions: List[str]
-    created_at: str
-
-
 class RoleCreateRequest(BaseModel):
     # POST /roles 入参契约：name 必填（3~64 字母/数字/下划线，格式与唯一性由路由层校验）；
     # description 可选（≤255，不传默认 ''）；permissions 可选 string[] 默认 []
