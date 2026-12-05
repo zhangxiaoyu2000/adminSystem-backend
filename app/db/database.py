@@ -118,9 +118,10 @@ def list_users() -> List[Dict[str, Any]]:
 
 # ---------------- 权限管理（只读） ----------------
 def list_permissions() -> List[Dict[str, Any]]:
-    """查询全部权限（只读），返回 [{id,name,description,created_at}]，按 id 升序。
+    """查询全部权限（只读），返回 [{id,name,description,is_menu,is_button,is_api,created_at}]，按 id 升序。
 
-    固定语句、无用户输入参数（安全查询）；ORDER BY id 与 list_users 同口径保证列表稳定；
+    固定语句、无用户输入参数（安全查询）；三列为权限类型布尔列（可多列同置 1，
+    由 #30 迁移建列）；ORDER BY id 与 list_users 同口径保证列表稳定；
     异常向上抛由路由层兜底。
     """
     conn = None
@@ -128,7 +129,8 @@ def list_permissions() -> List[Dict[str, Any]]:
         conn = get_conn()
         with conn.cursor() as cur:
             cur.execute(
-                "SELECT id,name,description,created_at FROM permissions ORDER BY id"
+                "SELECT id,name,description,is_menu,is_button,is_api,created_at "
+                "FROM permissions ORDER BY id"
             )
             return list(cur.fetchall())
     finally:
@@ -137,13 +139,16 @@ def list_permissions() -> List[Dict[str, Any]]:
 
 
 # ---------------- 权限管理写入 ----------------
-def update_permission(permission_id: int, description: str) -> Any:
-    """更新权限描述（permissions.description）并同事务回读，返回更新后权限 dict。
+def update_permission(permission_id: int, description: str,
+                      is_menu: int = 0, is_button: int = 0, is_api: int = 0) -> Any:
+    """更新权限描述与类型三列（is_menu/is_button/is_api）并同事务回读，返回更新后权限 dict。
 
-    权限标识 name 不可改（本函数无 name 入参，仅更新 description 列）；
+    权限标识 name 不可改（本函数无 name 入参，仅更新 description 与三列）；
+    三列为可选扩展参数（默认 0，既有调用方语义不变；未提供的列按 0 处理，
+    不与库中既有值合并，由路由层保证至少一项为 1）；
     值全部走 %s 参数化；权限不存在返回 "not_found"；其他失败返回 None。
     存在性以同事务回读结果为准（与 update_user 一致，不依赖 UPDATE 的 rowcount：
-    描述未变化时 MySQL rowcount 为 0）。
+    描述与三列均未变化时 MySQL rowcount 为 0）。
     """
     conn = None
     try:
@@ -151,12 +156,14 @@ def update_permission(permission_id: int, description: str) -> Any:
         with conn.cursor() as cur:
             conn.begin()
             cur.execute(
-                "UPDATE permissions SET description=%s WHERE id=%s",
-                (str(description or "")[:255], int(permission_id)),
+                "UPDATE permissions SET description=%s, is_menu=%s, is_button=%s, "
+                "is_api=%s WHERE id=%s",
+                (str(description or "")[:255], int(bool(is_menu)), int(bool(is_button)),
+                 int(bool(is_api)), int(permission_id)),
             )
             cur.execute(
-                "SELECT id,name,description,created_at FROM permissions "
-                "WHERE id=%s LIMIT 1",
+                "SELECT id,name,description,is_menu,is_button,is_api,created_at "
+                "FROM permissions WHERE id=%s LIMIT 1",
                 (int(permission_id),),
             )
             row = cur.fetchone()
@@ -166,6 +173,9 @@ def update_permission(permission_id: int, description: str) -> Any:
             return {
                 "id": row["id"], "name": row["name"],
                 "description": row["description"] or "",
+                "is_menu": int(bool(row.get("is_menu"))),
+                "is_button": int(bool(row.get("is_button"))),
+                "is_api": int(bool(row.get("is_api"))),
                 "created_at": row["created_at"],
             }
     except Exception:
@@ -197,11 +207,13 @@ def get_permission_by_name(name: str) -> Optional[Dict[str, Any]]:
             conn.close()
 
 
-def create_permission(name: str, description: str = "") -> Any:
-    """新增权限行并同事务回读，返回新权限 dict（{id,name,description,created_at}）。
+def create_permission(name: str, description: str = "",
+                      is_menu: int = 0, is_button: int = 0, is_api: int = 0) -> Any:
+    """新增权限行并同事务回读，返回新权限 dict（{id,name,description,is_menu,is_button,is_api,created_at}）。
 
     标识唯一冲突返回 "duplicate"（并发竞态由 permissions.name 的 UNIQUE 约束兜底）；
     其他失败返回 None。description 不传默认 ''，与列 DEFAULT '' 一致；
+    三列为可选扩展参数（默认 0，既有调用方语义不变；至少一项为 1 由路由层校验）；
     全部语句 %s 参数化，中途异常整体回滚，不留部分写入。
     """
     conn = None
@@ -210,12 +222,16 @@ def create_permission(name: str, description: str = "") -> Any:
         with conn.cursor() as cur:
             conn.begin()
             cur.execute(
-                "INSERT INTO permissions (name,description,created_at) VALUES (%s,%s,%s)",
-                (name, description, now_str()),
+                "INSERT INTO permissions "
+                "(name,description,is_menu,is_button,is_api,created_at) "
+                "VALUES (%s,%s,%s,%s,%s,%s)",
+                (name, description, int(bool(is_menu)), int(bool(is_button)),
+                 int(bool(is_api)), now_str()),
             )
             new_id = cur.lastrowid
             cur.execute(
-                "SELECT id,name,description,created_at FROM permissions WHERE id=%s",
+                "SELECT id,name,description,is_menu,is_button,is_api,created_at "
+                "FROM permissions WHERE id=%s",
                 (new_id,),
             )
             row = cur.fetchone()
@@ -225,6 +241,9 @@ def create_permission(name: str, description: str = "") -> Any:
             return {
                 "id": row["id"], "name": row["name"],
                 "description": row["description"] or "",
+                "is_menu": int(bool(row.get("is_menu"))),
+                "is_button": int(bool(row.get("is_button"))),
+                "is_api": int(bool(row.get("is_api"))),
                 "created_at": row["created_at"],
             }
     except pymysql.err.IntegrityError as exc:

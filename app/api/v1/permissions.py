@@ -40,6 +40,9 @@ async def list_permissions(request: Request,
             id=int(row.get("id") or 0),
             name=row.get("name") or "",
             description=row.get("description") or "",
+            is_menu=bool(row.get("is_menu")),
+            is_button=bool(row.get("is_button")),
+            is_api=bool(row.get("is_api")),
             created_at=created,
         ))
     return items
@@ -49,10 +52,12 @@ async def list_permissions(request: Request,
 async def update_permission(request: Request, permission_id: int,
                             payload: PermissionUpdateRequest,
                             user: Dict[str, Any] = Depends(require_permission("permission:update"))):
-    """编辑权限：require_config 鉴权 + 限流，仅更新 description 并同事务回读返回。
+    """编辑权限：require_config 鉴权 + 限流，更新 description 与类型三列并同事务回读返回。
 
     权限标识 name 不可改（本接口无 name 入参）；description 可选（≤255，超长 400），
-    未提供时参照 update_user 对空 body 的先例返回 400 提示必须提供 description。
+    未提供时参照 update_user 对空 body 的先例返回 400 提示必须提供 description；
+    三列权限类型布尔可选（未提供的列按 0 处理，不与库中既有值合并），
+    至少一项为 1，全 0 返回 400「权限类型至少选择一项」。
     """
     check_rate_limit(request)
     if payload.description is not None and len(payload.description) > 255:
@@ -60,9 +65,16 @@ async def update_permission(request: Request, permission_id: int,
     if payload.description is None:
         raise HTTPException(status_code=400, detail="请提供 description")
 
-    # 1) 仅更新 description 列（not_found 哨兵模式参照 update_user；异常返回 None 由本层兜底）
+    # 0) 类型三列入参归一（None→0）：至少选择一项，全 0 返回 400
+    is_menu = int(bool(payload.is_menu))
+    is_button = int(bool(payload.is_button))
+    is_api = int(bool(payload.is_api))
+    if not (is_menu or is_button or is_api):
+        raise HTTPException(status_code=400, detail="权限类型至少选择一项")
+
+    # 1) 更新 description 与类型三列（not_found 哨兵模式参照 update_user；异常返回 None 由本层兜底）
     result = await db.async_call(db.update_permission, int(permission_id),
-                                 payload.description)
+                                 payload.description, is_menu, is_button, is_api)
     if result == "not_found":
         raise HTTPException(status_code=404, detail="权限不存在")
     if not isinstance(result, dict):
@@ -78,6 +90,9 @@ async def update_permission(request: Request, permission_id: int,
         "id": int(result.get("id") or 0),
         "name": result.get("name") or "",
         "description": result.get("description") or "",
+        "is_menu": bool(result.get("is_menu")),
+        "is_button": bool(result.get("is_button")),
+        "is_api": bool(result.get("is_api")),
         "created_at": created,
     }
 
@@ -87,6 +102,8 @@ async def create_permission(request: Request, payload: PermissionCreateRequest,
                             user: Dict[str, Any] = Depends(require_permission("permission:create"))):
     """新增权限：require_config 鉴权 + 限流，校验 name 3~64 字母/数字/下划线且唯一后写 permissions。
 
+    类型三列（is_menu/is_button/is_api）可选布尔（None→0），至少一项为 1，
+    全 0 返回 400「权限类型至少选择一项」；
     新权限标识仅用于数据管理：不自动生成前端路由，
     也不自动进入 admin 全权限集合（ALL_PERMISSIONS 为代码内固定集合）。
     """
@@ -98,11 +115,19 @@ async def create_permission(request: Request, payload: PermissionCreateRequest,
     if len(description) > 255:
         raise HTTPException(status_code=400, detail="权限描述不能超过 255 字符")
 
+    # 0) 类型三列入参归一（None→0）：至少选择一项，全 0 返回 400
+    is_menu = int(bool(payload.is_menu))
+    is_button = int(bool(payload.is_button))
+    is_api = int(bool(payload.is_api))
+    if not (is_menu or is_button or is_api):
+        raise HTTPException(status_code=400, detail="权限类型至少选择一项")
+
     # 1) 先查重（与 POST /users 同口径）；并发同 name 竞态由 DB UNIQUE 约束兜底（duplicate）
     existing = await db.async_call(db.get_permission_by_name, name)
     if existing:
         raise HTTPException(status_code=400, detail="权限标识已存在")
-    result = await db.async_call(db.create_permission, name, description)
+    result = await db.async_call(db.create_permission, name, description,
+                                 is_menu, is_button, is_api)
     if result == "duplicate":
         raise HTTPException(status_code=400, detail="权限标识已存在")
     if not isinstance(result, dict):
@@ -118,6 +143,9 @@ async def create_permission(request: Request, payload: PermissionCreateRequest,
         id=int(result.get("id") or 0),
         name=result.get("name") or "",
         description=result.get("description") or "",
+        is_menu=bool(result.get("is_menu")),
+        is_button=bool(result.get("is_button")),
+        is_api=bool(result.get("is_api")),
         created_at=created,
     )
 
