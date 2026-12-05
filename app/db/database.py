@@ -1249,6 +1249,38 @@ def delete_all_notifications(user_id: int) -> int:
             conn.close()
 
 
+def soft_delete_notification(user_id: int, notification_id: int):
+    """幂等逻辑删除单条通知（仅本人）：未删置 is_deleted=1 返回 1；
+
+    重复删除（已删）仍幂等成功返回 1（行保留、无副作用）；
+    不存在/非本人返回 "not_found"（与 create_user 的 "duplicate" 字符串口径一致）。
+    异常向上抛，由路由层兜底。
+    """
+    conn = None
+    try:
+        conn = get_conn()
+        with conn.cursor() as cur:
+            cur.execute(
+                "UPDATE notifications SET is_deleted=1 "
+                "WHERE id=%s AND user_id=%s AND is_deleted=0",
+                (int(notification_id), int(user_id)),
+            )
+            if int(cur.rowcount or 0) >= 1:
+                return 1
+            # 0 行受影响：区分「已删（幂等成功）」与「不存在/非本人」（SELECT 不过滤 is_deleted）
+            cur.execute(
+                "SELECT id FROM notifications "
+                "WHERE id=%s AND user_id=%s LIMIT 1",
+                (int(notification_id), int(user_id)),
+            )
+            if cur.fetchone():
+                return 1
+            return "not_found"
+    finally:
+        if conn:
+            conn.close()
+
+
 def broadcast_notification(source: str, type: str, content: Dict[str, Any]) -> int:
     """向当前拥有 events 权限的启用用户广播一条系统消息通知（一事件每人一行）。
 
