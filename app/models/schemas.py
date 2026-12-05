@@ -144,3 +144,26 @@ class RoleUpdateRequest(BaseModel):
     # 未提供（空 body / None）由路由层返回中文 400（与 update_user /
     # PUT /permissions 先例口径一致）
     description: Optional[str] = None
+
+
+class NotificationItem(BaseModel):
+    # GET /notifications 与 GET /notifications/{notification_id} 出参契约：
+    # 字段与 notifications 行一一对应；content 为 object（JSON 字符串由路由层解析，
+    # 解析失败兜底 {"raw": 原文}）；is_read 转 bool；created_at 统一 %Y-%m-%d %H:%M:%S
+    id: int
+    source: str
+    type: str
+    content: Dict[str, Any]
+    is_read: bool
+    created_at: str
+
+
+class NotificationListResponse(BaseModel):
+    # GET /notifications 出参契约：total 为同过滤条件总数（与 list 同口径），list 时间倒序
+    total: int
+    list: List[NotificationItem]
+
+
+class UnreadCountResponse(BaseModel):
+    # GET /notifications/unread-count 出参契约：count 口径 is_deleted=0 且 is_read=0
+    count: int
