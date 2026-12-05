@@ -101,10 +101,15 @@ class HealthResponse(BaseModel):
 
 
 class PermissionItem(BaseModel):
-    # GET /permissions 出参契约：字段与 permissions 列一一对应（id,name,description,created_at）
+    # GET /permissions 出参契约：字段与 permissions 列一一对应（id,name,description,
+    # is_menu,is_button,is_api,created_at）；三列为权限类型布尔（可多列同置 true，
+    # 由 #30 迁移建列），与 GET 全量返回语义一并保持
     id: int
     name: str
     description: str
+    is_menu: bool
+    is_button: bool
+    is_api: bool
     created_at: str
 
 
@@ -118,13 +123,22 @@ class RoleItem(BaseModel):
 
 class PermissionCreateRequest(BaseModel):
     # POST /permissions 入参契约：name 必填（3~64 字母/数字/下划线，正则校验放路由层以返回中文 400
-    # 而非 FastAPI 422）；description 可选 ≤255，不传默认 ''（与 permissions.description 列 DEFAULT '' 一致）
+    # 而非 FastAPI 422）；description 可选 ≤255，不传默认 ''（与 permissions.description 列 DEFAULT '' 一致）；
+    # 三列权限类型布尔可选（None→0 由路由层归一），至少一项为 1 由路由层校验（全 0 → 400）
     name: str
     description: Optional[str] = None
+    is_menu: Optional[bool] = None
+    is_button: Optional[bool] = None
+    is_api: Optional[bool] = None
 class PermissionUpdateRequest(BaseModel):
-    # PUT /permissions/{permission_id} 入参契约：仅 description 可编辑（可选，≤255），
-    # 权限标识 name 不可改（无 name 入参）；未提供时由路由层参照 update_user 先例返回 400
+    # PUT /permissions/{permission_id} 入参契约：description 可编辑（可选，≤255），
+    # 权限标识 name 不可改（无 name 入参）；三列权限类型布尔可选，
+    # 未提供的列按 0 处理（None→0，不与库中既有值合并，与 description 可选口径一致），
+    # 至少一项为 1 由路由层校验（全 0 → 400）
     description: Optional[str] = None
+    is_menu: Optional[bool] = None
+    is_button: Optional[bool] = None
+    is_api: Optional[bool] = None
 
 
 class RoleCreateRequest(BaseModel):
