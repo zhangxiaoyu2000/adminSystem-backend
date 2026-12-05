@@ -119,3 +119,29 @@ async def create_permission(request: Request, payload: PermissionCreateRequest,
         description=result.get("description") or "",
         created_at=created,
     )
+
+
+@router.delete("/permissions/{permission_id}", tags=["admin"])
+async def delete_permission(request: Request,
+                            permission_id: int,
+                            user: Dict[str, Any] = Depends(require_config)):
+    """删除权限：require_config 鉴权 + 限流；内置权限与仍有角色绑定的权限不可删。"""
+    check_rate_limit(request)
+
+    # 1) 单事务校验 + 删除（同步 DB 函数经 async_call 调用，异常向上抛由本层兜底）
+    try:
+        result = await db.async_call(db.delete_permission, int(permission_id))
+    except Exception as e:
+        raise HTTPException(status_code=500, detail="权限删除失败: %s" % str(e)[:200])
+
+    # 2) 哨兵结果映射为契约错误码（detail 均为中文）
+    if result == "not_found":
+        raise HTTPException(status_code=404, detail="权限不存在")
+    if result == "built_in":
+        raise HTTPException(status_code=400, detail="内置权限（status/analyze/events/config）不可删")
+    if result == "bound":
+        raise HTTPException(status_code=400,
+                            detail="该权限仍被角色绑定，请先在角色管理中解绑后再删除")
+    if result is not True:
+        raise HTTPException(status_code=500, detail="权限删除失败，请稍后重试")
+    return {"ok": True}
