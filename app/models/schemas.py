@@ -441,3 +441,50 @@ class CdProjectUpdateRequest(BaseModel):
     server: Optional[CdServerSpec] = None
 
 
+# ---------------- ai-collab：进度查询与项目聚合（issue #67） ----------------
+class ProgressEventItem(BaseModel):
+    # GET /progress 出参单条契约：字段与 ai_progress_events 行一一对应；
+    # detail 为 object（JSON 字符串由路由层解析，NULL/解析失败兜底不 500）；
+    # created_at 统一 %Y-%m-%d %H:%M:%S（与 notifications 先例一致）
+    id: int
+    project: str
+    skill: str
+    stage: str
+    status: str
+    detail: Dict[str, Any]
+    created_at: str
+
+
+class ProgressListResponse(BaseModel):
+    # GET /progress 出参契约：total 为同过滤条件总数（分页用），items 时间倒序
+    total: int
+    items: List[ProgressEventItem]
+
+
+class ProgressRunningItem(BaseModel):
+    # GET /progress/summary 出参 running[] 单条契约：进行中事件概要
+    # （detail 为 object，解析口径同 ProgressEventItem）
+    skill: str
+    stage: str
+    detail: Dict[str, Any]
+
+
+class ProgressRecentItem(BaseModel):
+    # GET /progress/summary 出参 recent[] 单条契约：最近事件时间线（时间倒序）
+    skill: str
+    stage: str
+    status: str
+    created_at: str
+
+
+class ProgressProjectSummary(BaseModel):
+    # GET /progress/summary 出参单项目契约：
+    # current_stage=该项目最近一条事件 stage；last_event_at=最近事件时间；
+    # running=进行中事件（按 skill 去重保留最近一条，时间倒序）；
+    # recent=最近 5 条事件（时间倒序）
+    project: str
+    current_stage: str
+    last_event_at: str
+    running: List[ProgressRunningItem]
+    recent: List[ProgressRecentItem]
+

@@ -2789,3 +2789,84 @@ def delete_cd_project_cascade(project_id: int) -> Dict[str, int]:
     finally:
         if conn:
             conn.close()
+def list_progress_events(project: str = "", limit: int = 50, offset: int = 0
+                         ) -> Tuple[List[Dict[str, Any]], int]:
+    """分页查询进度事件（issue #67，时间倒序），返回 (items, total)。
+
+    project 非空时按项目名精确过滤（idx_progress_project）；排序口径
+    created_at DESC, id DESC（时间倒序，id 为同刻稳定序，与写入顺序一致）；
+    total 为同过滤条件总数（分页用）。limit/offset 边界由路由层校验
+    （limit 1~200、offset≥0），此处仅做防御性钳制。detail 原样返回
+    （JSON 字符串解析在路由层）。异常向上抛，由路由层兜底。
+    """
+    where = "WHERE 1=1"
+    params: List[Any] = []
+    if project:
+        where += " AND project=%s"
+        params.append(str(project)[:128])
+    conn = None
+    try:
+        conn = get_conn()
+        with conn.cursor() as cur:
+            cur.execute(
+                "SELECT COUNT(*) AS n FROM ai_progress_events " + where,
+                tuple(params),
+            )
+            total = int((cur.fetchone() or {}).get("n") or 0)
+            limit_i = max(1, min(int(limit or 50), 200))
+            offset_i = max(0, int(offset or 0))
+            cur.execute(
+                "SELECT id,project,skill,stage,status,detail,created_at "
+                "FROM ai_progress_events " + where +
+                " ORDER BY created_at DESC, id DESC LIMIT %s OFFSET %s",
+                tuple(params) + (limit_i, offset_i),
+            )
+            return cur.fetchall(), total
+    finally:
+        if conn:
+            conn.close()
+
+
+def progress_summary_raw() -> Tuple[List[Dict[str, Any]], List[Dict[str, Any]],
+                                    List[Dict[str, Any]]]:
+    """按项目聚合进度事件的原始行（issue #67），返回 (projects, runnings, all_rows)。
+
+    三条 SQL 拉齐聚合原料，排序口径统一 created_at DESC, id DESC（时间倒序，
+    id 为同刻稳定序），项目组装与去重（current_stage / running 按 skill 取最近 /
+    recent 最近 5 条）在 Python 侧完成：
+
+    - projects：GROUP BY project，取各项目 MAX(created_at) 作 last_event_at
+      （项目按最近活跃倒序，同刻按项目名升序，出参稳定）
+    - runnings：仅 status='running' 行（含 detail 列），供 Python 侧按
+      (project, skill) 去重保留最近一条
+    - all_rows：全部行的轻量列（不含 detail），供 Python 侧取各项目最近一条
+      （current_stage）与最近 5 条（recent），并保证与列表接口同一时间排序口径
+
+    detail 原样返回（JSON 字符串解析在路由层）。异常向上抛，由路由层兜底。
+    """
+    conn = None
+    try:
+        conn = get_conn()
+        with conn.cursor() as cur:
+            cur.execute(
+                "SELECT project, MAX(created_at) AS last_event_at "
+                "FROM ai_progress_events GROUP BY project "
+                "ORDER BY last_event_at DESC, project"
+            )
+            projects = cur.fetchall()
+            cur.execute(
+                "SELECT id,project,skill,stage,detail,created_at "
+                "FROM ai_progress_events WHERE status='running' "
+                "ORDER BY created_at DESC, id DESC"
+            )
+            runnings = cur.fetchall()
+            cur.execute(
+                "SELECT id,project,skill,stage,status,created_at "
+                "FROM ai_progress_events "
+                "ORDER BY created_at DESC, id DESC"
+            )
+            all_rows = cur.fetchall()
+        return projects, runnings, all_rows
+    finally:
+        if conn:
+            conn.close()
