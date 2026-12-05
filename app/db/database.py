@@ -477,6 +477,56 @@ def update_user_roles(user_id: int, role_ids: Optional[List[int]]) -> Any:
             conn.close()
 
 
+# ---------------- 角色管理写入 ----------------
+def update_role_permissions(role_id: int, permission_ids: Optional[List[int]]) -> Any:
+    """覆盖式更新角色权限绑定（单事务）：DELETE 该角色全部 role_permissions 行 → INSERT 新集合。
+
+    空列表表示清空（只删不插）；成功返回 {"permissions": [更新后实际绑定的权限名数组]}
+    （同事务回读，按权限名排序，与 GET /roles 聚合口径一致）；角色不存在返回 "not_found"；
+    其他失败返回 None。全部语句 %s 参数化；中途异常整体回滚，不留部分绑定。
+    """
+    conn = None
+    try:
+        conn = get_conn()
+        with conn.cursor() as cur:
+            conn.begin()
+            cur.execute(
+                "SELECT id FROM roles WHERE id=%s LIMIT 1",
+                (int(role_id),),
+            )
+            if not cur.fetchone():
+                conn.rollback()
+                return "not_found"
+            cur.execute(
+                "DELETE FROM role_permissions WHERE role_id=%s",
+                (int(role_id),),
+            )
+            for pid in (permission_ids or []):
+                cur.execute(
+                    "INSERT INTO role_permissions (role_id,permission_id) VALUES (%s,%s)",
+                    (int(role_id), int(pid)),
+                )
+            cur.execute(
+                "SELECT p.name AS name FROM permissions p "
+                "JOIN role_permissions rp ON rp.permission_id=p.id "
+                "WHERE rp.role_id=%s ORDER BY p.name",
+                (int(role_id),),
+            )
+            rows = cur.fetchall()
+            conn.commit()
+            return {"permissions": [r["name"] for r in rows]}
+    except Exception:
+        if conn:
+            try:
+                conn.rollback()
+            except Exception:
+                pass
+        return None
+    finally:
+        if conn:
+            conn.close()
+
+
 # ---------------- 角色管理查询 ----------------
 def list_roles() -> List[Dict[str, Any]]:
     """查询全部角色及各自已绑定权限名数组（只读；无入参，语句不含拼接值）。

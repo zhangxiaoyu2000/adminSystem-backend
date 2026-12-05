@@ -134,3 +134,7 @@ class RoleCreateRequest(BaseModel):
     name: str
     description: Optional[str] = None
     permissions: Optional[List[str]] = []
+class RolePermissionsRequest(BaseModel):
+    # PUT /roles/{role_id}/permissions 入参契约：permissions 必填 string[]，
+    # 可传空数组表示清空该角色全部权限绑定（缺失/null 由 FastAPI 422 兜底）
+    permissions: List[str]
