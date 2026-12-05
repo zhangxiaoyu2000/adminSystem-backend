@@ -2020,3 +2020,94 @@ def advance_ai_chat_read(chat_id: int, message_id: int) -> bool:
     finally:
         if conn:
             conn.close()
+
+
+# ---------------- AI 服务账户（issue #65） ----------------
+# AI 服务账户用户名（迁移 migrate_ai_collab.py 种子；鉴权版本校验与账户接口共用）
+AI_ACCOUNT_USERNAME = "ai-agent"
+# AI 账户固定权限点（与 migrate_ai_collab.py 权限种子一致；不继承 admin 全量权限）
+AI_ACCOUNT_PERMS = ("progress:write", "requirement:chat", "project:read")
+
+
+def get_ai_account(username: str = AI_ACCOUNT_USERNAME) -> Optional[Dict[str, Any]]:
+    """查询 AI 服务账户与角色（users + user_roles/roles 联查），不存在返回 None。
+
+    返回 {id,username,display_name,status,token_version,roles}，roles 为
+    GROUP_CONCAT 逗号串（与 list_users 同口径，仅只读展示用）。
+    """
+    conn = None
+    try:
+        conn = get_conn()
+        with conn.cursor() as cur:
+            cur.execute(
+                "SELECT u.id,u.username,u.display_name,u.status,u.token_version,"
+                "GROUP_CONCAT(r.name ORDER BY r.name) AS roles "
+                "FROM users u LEFT JOIN user_roles ur ON ur.user_id=u.id "
+                "LEFT JOIN roles r ON r.id=ur.role_id "
+                "WHERE u.username=%s LIMIT 1",
+                (username,),
+            )
+            return cur.fetchone()
+    except Exception:
+        return None
+    finally:
+        if conn:
+            conn.close()
+
+
+def get_user_token_version(username: str) -> int:
+    """查用户 token 签发版本（鉴权路径校验用）；行不存在/列缺失/查询失败按 0 处理。
+
+    按 0 处理保证迁移未执行时既有行为不变（payload 缺失/为 0 的 token 全部放行）。
+    """
+    conn = None
+    try:
+        conn = get_conn()
+        with conn.cursor() as cur:
+            cur.execute(
+                "SELECT token_version FROM users WHERE username=%s LIMIT 1",
+                (username,),
+            )
+            row = cur.fetchone()
+            return int((row or {}).get("token_version") or 0)
+    except Exception:
+        return 0
+    finally:
+        if conn:
+            conn.close()
+
+
+def increment_ai_token_version(username: str = AI_ACCOUNT_USERNAME) -> Optional[int]:
+    """事务内自增 token_version 并回读，返回新版本号；账户不存在/失败返回 None。
+
+    重置 token 时先自增版本（旧签发 token 立即失效），再以新版本签发长期 JWT；
+    自增与回读同一事务，异常整体回滚不留半写入。
+    """
+    conn = None
+    try:
+        conn = get_conn()
+        with conn.cursor() as cur:
+            conn.begin()
+            cur.execute(
+                "UPDATE users SET token_version=token_version+1 WHERE username=%s",
+                (username,),
+            )
+            cur.execute(
+                "SELECT token_version FROM users WHERE username=%s LIMIT 1",
+                (username,),
+            )
+            row = cur.fetchone()
+            conn.commit()
+            if not row:
+                return None
+            return int(row["token_version"] or 0)
+    except Exception:
+        if conn:
+            try:
+                conn.rollback()
+            except Exception:
+                pass
+        return None
+    finally:
+        if conn:
+            conn.close()
