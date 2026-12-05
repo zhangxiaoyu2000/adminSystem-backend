@@ -2,8 +2,7 @@
 """v1 路由汇总：挂载到 FastAPI 应用"""
 from fastapi import APIRouter
 
-from . import admin, assistant, auth, cd, events, info, notifications, permissions, progress, roles, users, web
-from . import admin, ai_chat_ws, assistant, auth, cd, events, info, notifications, permissions, roles, users, web
+from . import admin, ai_chat_ws, assistant, auth, cd, cd_server, events, info, notifications, permissions, progress, roles, users, web
 
 api_router = APIRouter()
 api_router.include_router(info.router)
@@ -17,5 +16,6 @@ api_router.include_router(events.router)
 api_router.include_router(ai_chat_ws.router)
 api_router.include_router(notifications.router)
 api_router.include_router(cd.router)
+api_router.include_router(cd_server.router)
 api_router.include_router(progress.router)
 api_router.include_router(web.router)
