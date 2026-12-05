@@ -320,3 +320,40 @@ class AiChatPendingItem(BaseModel):
     title: str
     unread_count: int
     last_message_at: Optional[str] = None
+# ---------------- project-cd：执行记录/日志（issue #61） ----------------
+class CdExecutionItem(BaseModel):
+    # GET /cd/projects/{project_id}/executions 出参 items 项：hook_name 经 JOIN
+    # cd_hooks.name；started_at/finished_at 统一 %Y-%m-%d %H:%M:%S
+    # （finished_at null=未结束）
+    id: int
+    hook_id: int
+    hook_name: str
+    status: str
+    trigger: str
+    source_ip: Optional[str] = None
+    image: Optional[str] = None
+    tag: Optional[str] = None
+    started_at: Optional[str] = None
+    finished_at: Optional[str] = None
+
+
+class CdExecutionListResponse(BaseModel):
+    # GET /cd/projects/{project_id}/executions 出参契约：total + items（id 倒序分页）
+    total: int
+    items: List[CdExecutionItem] = []
+
+
+class CdExecutionDetail(CdExecutionItem):
+    # GET /cd/executions/{execution_id} 出参契约：列表项字段基础上补
+    # project_id 与 log_count（子查询日志行数）
+    project_id: int
+    log_count: int
+
+
+class CdExecutionLogItem(BaseModel):
+    # GET /cd/executions/{execution_id}/logs 出参项：单行日志（id 升序，
+    # level 枚举 info|error）
+    id: int
+    line: str
+    level: str
+    created_at: Optional[str] = None

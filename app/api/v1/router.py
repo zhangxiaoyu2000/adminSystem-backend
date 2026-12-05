@@ -20,3 +20,7 @@ api_router.include_router(notifications.router)
 api_router.include_router(cd.router)
 api_router.include_router(progress.router)
 api_router.include_router(web.router)
+
+# issue #61：执行记录/日志查询与 SSE 流（单段追加挂载）
+from . import cd_exec  # noqa: E402
+api_router.include_router(cd_exec.router)
