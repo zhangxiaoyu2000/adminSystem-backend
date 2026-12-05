@@ -59,8 +59,9 @@ async def list_notifications(request: Request,
                              user: Dict[str, Any] = Depends(require_auth)):
     """查询本人通知列表：分页 + 类型/未读过滤，时间倒序，仅未删除（只读，不改状态）。
 
-    入参：limit 1~100（默认 20）、offset ≥0（默认 0）、type ∈ {alert, system}
-    （空串=全部）、unread_only（默认 false）；越界口径为 400 中文 detail
+    入参：limit 1~100（默认 20）、offset ≥0（默认 0）、
+    type ∈ NOTIFICATION_TYPES（alert/system/cd，空串=全部）、
+    unread_only（默认 false）；越界口径为 400 中文 detail
     （与 users.py 手工校验先例一致，不用 FastAPI 422）。
     """
     check_rate_limit(request)
@@ -68,8 +69,11 @@ async def list_notifications(request: Request,
         raise HTTPException(status_code=400, detail="limit 需在 1~100 之间")
     if offset < 0:
         raise HTTPException(status_code=400, detail="offset 不能为负数")
-    if type and type not in ("alert", "system"):
-        raise HTTPException(status_code=400, detail="type 只能是 alert 或 system")
+    # type 枚举引用 database 常量（issue #50 扩展 cd），与写入侧校验同源
+    if type and type not in db.NOTIFICATION_TYPES:
+        raise HTTPException(
+            status_code=400,
+            detail="type 只能是 alert、system 或 cd")
 
     # 1) 只读查询走 #27 落库方法（不改签名），同步 DB 函数经 async_call 调用
     uid = int(user.get("uid") or 0)

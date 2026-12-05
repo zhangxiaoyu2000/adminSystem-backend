@@ -1106,6 +1106,10 @@ def delete_role(role_id: int) -> Any:
 
 
 # ---------------- 系统消息通知（notifications） ----------------
+# 通知 type 枚举：既有 alert/system + issue #50 扩展 cd（部署结果广播）
+NOTIFICATION_TYPES = ("alert", "system", "cd")
+
+
 def list_notifications(user_id: int, limit: int = 20, offset: int = 0,
                        type: str = "", unread_only: bool = False
                        ) -> Tuple[List[Dict[str, Any]], int]:
@@ -1285,9 +1289,14 @@ def broadcast_notification(source: str, type: str, content: Dict[str, Any]) -> i
 
     接收人写表时实时查询（复用既有 RBAC 联查口径：user_roles/role_permissions
     + permissions.name='events'，或 admin 角色天然全权限；users.status=1 启用）。
-    广播查询/写入失败：记错误日志、该条不落库（整体回滚）、返回 -1、
-    不抛出，不影响 SSE 推送本身。成功返回写入行数。
+    type 仅限 NOTIFICATION_TYPES（issue #50 扩展 cd），非法 type 不落库，
+    与广播失败口径一致（返回 -1、不抛出）。广播查询/写入失败：记错误日志、
+    该条不落库（整体回滚）、返回 -1、不抛出，不影响 SSE 推送本身。成功返回写入行数。
     """
+    if type not in NOTIFICATION_TYPES:
+        # type 非法不落库：口径与广播失败路径一致（返回 -1，不抛出）
+        print("[broadcast_notification] 非法通知 type=%r，已拒绝广播" % (type,))
+        return -1
     conn = None
     try:
         conn = get_conn()
@@ -1320,6 +1329,52 @@ def broadcast_notification(source: str, type: str, content: Dict[str, Any]) -> i
     except Exception as e:
         # 广播失败不抛出：记日志、整体回滚不落库，SSE 推送不受影响
         print("[broadcast_notification] 广播通知落库失败: %s" % str(e)[:200])
+        if conn:
+            try:
+                conn.rollback()
+            except Exception:
+                pass
+        return -1
+    finally:
+        if conn:
+            conn.close()
+
+
+def broadcast_cd_notification(success: bool, content: Dict[str, Any]) -> int:
+    """向所有启用用户广播一条部署（project-cd）结果通知（一事件每人一行）。
+
+    接收人口径与既有 broadcast_notification 不同：为全部启用用户
+    （users.status=1），不做 events/admin 权限联查（部署结果需全员可见）。
+    type='cd'、source='system'；content 追加执行结果语义字段
+    result='success'|'failed' 后 JSON 落库；content 非 dict 按既有兜底
+    （{"raw": 原文}）处理。查询/写入失败：记错误日志、整体回滚不落库、
+    返回 -1、不抛出。成功返回写入行数。
+    """
+    conn = None
+    try:
+        conn = get_conn()
+        # content 非法（非 dict）兜底为 {"raw": ...}，再统一追加结果语义字段
+        payload = dict(content) if isinstance(content, dict) else {"raw": str(content)}
+        payload["result"] = "success" if success else "failed"
+        with conn.cursor() as cur:
+            conn.begin()
+            cur.execute("SELECT id FROM users WHERE status=1")
+            receivers = [int(row["id"]) for row in cur.fetchall()]
+            if not receivers:
+                conn.commit()
+                return 0
+            content_text = json.dumps(payload, ensure_ascii=False)[:60000]
+            cur.executemany(
+                "INSERT INTO notifications (user_id,source,type,content,created_at) "
+                "VALUES (%s,%s,%s,%s,%s)",
+                [(uid, "system", "cd", content_text, now_str()) for uid in receivers],
+            )
+            written = int(cur.rowcount or 0)
+            conn.commit()
+            return written
+    except Exception as e:
+        # 部署结果广播失败不抛出：记日志、整体回滚不落库，执行流程不受影响
+        print("[broadcast_cd_notification] 部署结果广播落库失败: %s" % str(e)[:200])
         if conn:
             try:
                 conn.rollback()
