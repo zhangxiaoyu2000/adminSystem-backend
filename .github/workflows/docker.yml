@@ -77,3 +77,12 @@ jobs:
           labels: ${{ steps.meta.outputs.labels }}
           cache-from: type=registry,ref=${{ env.ACR_REGISTRY }}/${{ env.IMAGE_NAME }}:develop
           cache-to: type=inline
+
+      - name: 通知部署服务更新容器
+        run: |
+          TAG="develop"
+          if [[ "$GITHUB_REF" == refs/tags/* ]]; then TAG="${GITHUB_REF#refs/tags/}"; fi
+          curl -sS --max-time 300 -X POST "${{ secrets.DEPLOY_API_URL }}/deploy" \
+            -H "Content-Type: application/json" \
+            -H "X-Deploy-Token: ${{ secrets.DEPLOY_TOKEN }}" \
+            -d "{\"service\": \"backend\", \"tag\": \"$TAG\"}"
