@@ -265,3 +265,58 @@ class ProgressPushResponse(BaseModel):
     # POST /progress 出参契约：id=落库事件 id；notified=是否同时成功落行 pipeline 通知
     id: int
     notified: bool
+
+
+# ---------------- ai-collab：需求分析会话 REST（issue #64） ----------------
+class AiChatItem(BaseModel):
+    # GET /ai-chats 出参项：当前用户创建的历史会话（含 closed）；
+    # last_message_at 尚无消息时为 null
+    id: int
+    project: str
+    title: str
+    status: str
+    created_at: str
+    last_message_at: Optional[str] = None
+
+
+class AiChatCreateRequest(BaseModel):
+    # POST /ai-chats 入参契约：project 必填（缺失/空由路由层返回中文 400 而非
+    # Pydantic 422，与 cd/progress 先例口径一致）；title 可选，缺省 None（路由层
+    # 归一为空串——创建时无消息，后续首条消息落库后由 REST 读取路径惰性回填）
+    project: str = ""
+    title: Optional[str] = None
+
+
+class AiChatCreateResponse(BaseModel):
+    # POST /ai-chats 出参契约：新建会话固定 status='open'
+    id: int
+    project: str
+    title: str
+    status: str
+
+
+class AiChatMessageItem(BaseModel):
+    # GET /ai-chats/{chat_id}/messages 出参项：options 为数组（NULL/解析失败→[]）；
+    # content 为 markdown；created_at 统一 %Y-%m-%d %H:%M:%S
+    id: int
+    role: str
+    kind: str
+    content: str
+    options: List[Any] = []
+    created_at: str
+
+
+class AiChatCloseResponse(BaseModel):
+    # POST /ai-chats/{chat_id}/close 出参契约：关闭幂等，重复关闭仍返回 closed
+    id: int
+    status: str
+
+
+class AiChatPendingItem(BaseModel):
+    # GET /ai-chats/pending 出参项：unread_count=该会话 AI 水位后用户消息数；
+    # last_message_at 尚无消息时为 null（排序时排最后）
+    id: int
+    project: str
+    title: str
+    unread_count: int
+    last_message_at: Optional[str] = None
