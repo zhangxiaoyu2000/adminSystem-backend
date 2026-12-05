@@ -265,3 +265,66 @@ class ProgressPushResponse(BaseModel):
     # POST /progress 出参契约：id=落库事件 id；notified=是否同时成功落行 pipeline 通知
     id: int
     notified: bool
+
+# ---------------- project-cd：项目 CRUD（issue #55） ----------------
+class CdServerSpec(BaseModel):
+    # server 对象（POST 必填项 / PUT 全部可选，提交才改）：ip/ssh_port/username/
+    # password 必填、sudo_password 可选；字段均可选由路由层做「必填 + 取值」
+    # 中文 400 校验（避免 422 英文报文，口径同 CdFolderCreateRequest）；
+    # PUT 中敏感字段 password/sudo_password 提交空值或缺失=不修改（保留原密文）
+    ip: Optional[str] = None
+    ssh_port: Optional[int] = None
+    username: Optional[str] = None
+    password: Optional[str] = None
+    sudo_password: Optional[str] = None
+
+
+class CdServerOut(BaseModel):
+    # 项目出参 server 子对象契约：{ id, ip, ssh_port, username }（id=项目行 id）；
+    # password/sudo_password 为敏感字段，一律不回显
+    id: int
+    ip: str
+    ssh_port: int
+    username: str
+
+
+class CdProjectOut(BaseModel):
+    # POST/PUT /cd/projects 出参契约；repo_secret 落库为密文，出参一律 "******"
+    # 脱敏（未配置密钥时为空串），password/sudo_password 不在出参
+    id: int
+    name: str
+    folder_id: int
+    project_type: str
+    tech_stack: Any = {}
+    repo: Any = {}
+    is_private: bool
+    repo_secret: str = ""
+    server: CdServerOut
+
+
+class CdProjectCreateRequest(BaseModel):
+    # POST /cd/projects 入参契约：name/folder_id/project_type/tech_stack/repo/
+    # is_private/server 必填，repo_secret 仅 is_private=true 时必填；
+    # 字段均可选由路由层经 model_fields_set 做必填校验（中文 400 而非 422）
+    name: Optional[str] = None
+    folder_id: Optional[int] = None
+    project_type: Optional[str] = None
+    tech_stack: Optional[Any] = None
+    repo: Optional[Any] = None
+    is_private: Optional[bool] = None
+    repo_secret: Optional[str] = None
+    server: Optional[CdServerSpec] = None
+
+
+class CdProjectUpdateRequest(BaseModel):
+    # PUT /cd/projects/{project_id} 入参契约：同 POST 全部可选（提交才改，
+    # 经 model_fields_set 区分未提交=保持原值）；敏感字段（repo_secret、
+    # server.password、server.sudo_password）提交空值或缺失=不修改
+    name: Optional[str] = None
+    folder_id: Optional[int] = None
+    project_type: Optional[str] = None
+    tech_stack: Optional[Any] = None
+    repo: Optional[Any] = None
+    is_private: Optional[bool] = None
+    repo_secret: Optional[str] = None
+    server: Optional[CdServerSpec] = None

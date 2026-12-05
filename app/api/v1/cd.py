@@ -1,25 +1,37 @@
 # -*- coding: utf-8 -*-
-"""project-cd 目录树与文件夹接口：GET /cd/tree、POST/PUT/DELETE /cd/folders
+"""project-cd 目录树/文件夹与项目接口：GET /cd/tree、POST/PUT/DELETE /cd/folders、
+POST/PUT/DELETE /cd/projects（#54 目录树 + #55 项目 CRUD）
 
 鉴权口径：cd:manage 权限点守护（require_auth + 权限校验，沿用 #31 重配后的
 require_permission 工厂；admin 角色代码内天然放行），限流统一 check_rate_limit。
-树形嵌套（children 递归）与 summary 组装在本层完成，SQL 只在 app/db/database.py。
+树形嵌套（children 递归）、summary 组装与项目出参脱敏在本层完成，SQL 只在
+app/db/database.py；敏感字段（repo_secret/password/sudo_password）经
+app.core.crypto Fernet 加密后落库，出参一律 "******" 或不回显。
 """
 import json
+import re
 from datetime import datetime
 from typing import Any, Dict, List, Optional
 
 from fastapi import APIRouter, Depends, HTTPException, Request
 
 from app.api.deps import check_rate_limit
+from app.core import crypto
 from app.core.security import require_permission
 from app.db import database as db
 from app.models.schemas import (
     CdDeleteResponse, CdFolderCreateRequest, CdFolderOut, CdFolderUpdateRequest,
-    CdProjectItem, CdTreeResponse,
+    CdProjectCreateRequest, CdProjectItem, CdProjectOut, CdProjectUpdateRequest,
+    CdTreeResponse,
 )
 
 router = APIRouter()
+
+# 项目类型枚举 / 服务器 ip（IPv4 与域名）格式正则（#55 契约口径）
+PROJECT_TYPES = ("mono", "distributed")
+_IPV4_RE = re.compile(r"^(\d{1,3})\.(\d{1,3})\.(\d{1,3})\.(\d{1,3})$")
+_DOMAIN_RE = re.compile(
+    r"^(?!-)[A-Za-z0-9-]{1,63}(?<!-)(\.(?!-)[A-Za-z0-9-]{1,63}(?<!-))+$")
 
 
 def _fmt_time(value: Any) -> Optional[str]:
@@ -236,4 +248,259 @@ async def delete_cd_folder(request: Request, folder_id: int,
     deleted = await db.async_call(db.delete_cd_folder, int(folder_id))
     if not deleted:
         raise HTTPException(status_code=404, detail="文件夹不存在")
+    return {"deleted": True}
+
+
+def _validate_server_ip(ip: Any) -> Optional[str]:
+    """server.ip 格式校验：IPv4（四段 0~255）或合法域名，合法返回 None、非法返回中文错误。
+
+    域名口径：以字母/数字/连字符组成的非空标签（首尾不带连字符、每段 ≤63 字符）
+    以点分隔；含至少一个字母（纯数字串按非法处理，避免与 IPv4 混淆）。
+    """
+    ip = str(ip or "").strip()
+    if not ip:
+        return "server.ip 不能为空"
+    if len(ip) > 253:
+        return "server.ip 长度不得超过 253 个字符"
+    m = _IPV4_RE.match(ip)
+    if m:
+        if all(0 <= int(g) <= 255 for g in m.groups()):
+            return None
+        return "server.ip IPv4 各段须为 0~255 的数字"
+    if _DOMAIN_RE.match(ip) and re.search(r"[A-Za-z]", ip):
+        return None
+    return "server.ip 须为合法 IPv4 地址或域名"
+
+
+def _cd_project_out(row: Dict[str, Any]) -> Dict[str, Any]:
+    """cd_projects 行（含密文列）→ 契约出参。
+
+    脱敏口径：repo_secret 一律 "******"（未配置密钥为空串）；password/
+    sudo_password 为敏感字段不在出参；server.id 取项目行 id（server 信息
+    内嵌于项目行，无独立表）。tech_stack/repo JSON 列解析在 _parse_json_column。
+    """
+    return {
+        "id": int(row["id"]),
+        "name": row.get("name") or "",
+        "folder_id": int(row.get("folder_id") or 0),
+        "project_type": row.get("project_type") or "",
+        "tech_stack": _parse_json_column(row.get("tech_stack")),
+        "repo": _parse_json_column(row.get("repo")),
+        "is_private": bool(row.get("is_private")),
+        "repo_secret": "******" if row.get("repo_secret") else "",
+        "server": {
+            "id": int(row["id"]),
+            "ip": row.get("server_ip") or "",
+            "ssh_port": int(row.get("ssh_port") or 0),
+            "username": row.get("username") or "",
+        },
+    }
+
+
+@router.post("/cd/projects", response_model=CdProjectOut, tags=["cd"])
+async def create_cd_project(request: Request, payload: CdProjectCreateRequest,
+                            user: Dict[str, Any] = Depends(require_permission("cd:manage"))):
+    """新建项目：逐字段校验（中文 400）+ 同父重名 400 + folder 不存在 404。
+
+    敏感字段（repo_secret/password/sudo_password）Fernet 加密后落库；
+    repo_secret 仅 is_private=true 时必填。出参敏感字段一律 "******" 脱敏。
+    """
+    check_rate_limit(request)
+
+    # 1) 必填校验（缺失字段 → 中文 400，而非 Pydantic 422）
+    submitted = set(payload.model_fields_set or [])
+    required = {
+        "name": "项目名称 name", "folder_id": "所属文件夹 folder_id",
+        "project_type": "项目类型 project_type", "tech_stack": "技术栈 tech_stack",
+        "repo": "代码仓库 repo", "is_private": "是否私有 is_private",
+        "server": "目标服务器 server",
+    }
+    for field, label in required.items():
+        if field not in submitted:
+            raise HTTPException(status_code=400, detail="%s 必填" % label)
+
+    # 2) 逐字段取值校验
+    name = (payload.name or "").strip()
+    if not name:
+        raise HTTPException(status_code=400, detail="项目名称不能为空")
+    if len(name) > 64:
+        raise HTTPException(status_code=400, detail="项目名称长度不得超过 64 个字符")
+    folder_id = int(payload.folder_id)
+    folder = await db.async_call(db.get_cd_folder, folder_id)
+    if not folder:
+        raise HTTPException(status_code=404, detail="文件夹不存在")
+    if payload.project_type not in PROJECT_TYPES:
+        raise HTTPException(status_code=400,
+                            detail="项目类型仅支持 mono 或 distributed")
+    if not isinstance(payload.tech_stack, dict):
+        raise HTTPException(status_code=400, detail="tech_stack 必须为 key:value 对象")
+    if not isinstance(payload.repo, dict):
+        raise HTTPException(status_code=400, detail="repo 必须为 key:value 对象")
+    is_private = bool(payload.is_private)
+    repo_secret = payload.repo_secret or ""
+    if is_private and not repo_secret.strip():
+        raise HTTPException(status_code=400,
+                            detail="私有项目必须提供仓库访问密钥 repo_secret")
+
+    # 3) server 对象校验：ip（IPv4/域名）/ssh_port（1~65535）/username/password 必填
+    srv = payload.server
+    ip = str(srv.ip or "").strip()
+    ip_err = _validate_server_ip(ip)
+    if ip_err:
+        raise HTTPException(status_code=400, detail=ip_err)
+    if srv.ssh_port is None:
+        raise HTTPException(status_code=400, detail="server.ssh_port 必填")
+    ssh_port = int(srv.ssh_port)
+    if not 1 <= ssh_port <= 65535:
+        raise HTTPException(status_code=400,
+                            detail="server.ssh_port 须为 1~65535 范围内的整数")
+    username = str(srv.username or "").strip()
+    if not username:
+        raise HTTPException(status_code=400, detail="server.username 不能为空")
+    password = srv.password or ""
+    if not password:
+        raise HTTPException(status_code=400, detail="server.password 必填")
+    sudo_password = srv.sudo_password or ""
+
+    # 4) 同父重名预检（创建函数内同事务再兜底一次）
+    dup = await db.async_call(db.get_cd_project_by_name, name, folder_id)
+    if dup:
+        raise HTTPException(status_code=400, detail="同级已存在同名项目")
+
+    # 5) 敏感字段 Fernet 加密后落库（空值不加密，保持 None/""）
+    try:
+        row = await db.async_call(
+            db.create_cd_project, folder_id, name, str(payload.project_type),
+            json.dumps(payload.tech_stack, ensure_ascii=False),
+            json.dumps(payload.repo, ensure_ascii=False), is_private,
+            crypto.encrypt_text(repo_secret) if repo_secret else None,
+            ip, ssh_port, username,
+            crypto.encrypt_text(password),
+            crypto.encrypt_text(sudo_password) if sudo_password else None)
+    except ValueError as e:
+        raise HTTPException(status_code=400, detail=str(e))
+    except Exception as e:
+        raise HTTPException(status_code=500, detail="创建项目失败: %s" % str(e)[:200])
+    if not isinstance(row, dict):
+        raise HTTPException(status_code=500, detail="创建项目失败，请稍后重试")
+    return _cd_project_out(row)
+
+
+@router.put("/cd/projects/{project_id}", response_model=CdProjectOut, tags=["cd"])
+async def update_cd_project(request: Request, project_id: int,
+                            payload: CdProjectUpdateRequest,
+                            user: Dict[str, Any] = Depends(require_permission("cd:manage"))):
+    """修改项目：全部可选（提交才改，经 model_fields_set 区分未提交=保持原值）。
+
+    敏感字段（repo_secret/server.password/server.sudo_password）提交空值或
+    缺失=不修改（保留原密文）；提交非空值=重新加密覆盖。name/类型/ip/端口等
+    校验同 POST；is_private 最终态为 true 时必须有 repo_secret（存量或提交）。
+    404 项目/文件夹不存在；400 校验/重名。
+    """
+    check_rate_limit(request)
+    submitted = set(payload.model_fields_set or [])
+
+    # 1) 目标项目必须存在（404，后续校验需读原值兜底）
+    row = await db.async_call(db.get_cd_project, int(project_id))
+    if not row:
+        raise HTTPException(status_code=404, detail="项目不存在")
+
+    updates: Dict[str, Any] = {}
+
+    # 2) name：提交才校验并纳入更新（重名校验见第 5 步）
+    if "name" in submitted:
+        name = (payload.name or "").strip()
+        if not name:
+            raise HTTPException(status_code=400, detail="项目名称不能为空")
+        if len(name) > 64:
+            raise HTTPException(status_code=400, detail="项目名称长度不得超过 64 个字符")
+        updates["name"] = name
+
+    # 3) folder_id：提交才校验存在性（404）
+    if "folder_id" in submitted:
+        folder = await db.async_call(db.get_cd_folder, int(payload.folder_id))
+        if not folder:
+            raise HTTPException(status_code=404, detail="文件夹不存在")
+        updates["folder_id"] = int(payload.folder_id)
+
+    # 4) project_type / tech_stack / repo / is_private：提交才校验
+    if "project_type" in submitted and payload.project_type not in PROJECT_TYPES:
+        raise HTTPException(status_code=400,
+                            detail="项目类型仅支持 mono 或 distributed")
+    if "project_type" in submitted:
+        updates["project_type"] = str(payload.project_type)
+    if "tech_stack" in submitted:
+        if not isinstance(payload.tech_stack, dict):
+            raise HTTPException(status_code=400, detail="tech_stack 必须为 key:value 对象")
+        updates["tech_stack"] = json.dumps(payload.tech_stack, ensure_ascii=False)
+    if "repo" in submitted:
+        if not isinstance(payload.repo, dict):
+            raise HTTPException(status_code=400, detail="repo 必须为 key:value 对象")
+        updates["repo"] = json.dumps(payload.repo, ensure_ascii=False)
+    if "is_private" in submitted:
+        updates["is_private"] = bool(payload.is_private)
+
+    # 5) 敏感字段：提交非空才改（空值/缺失=保留原密文），Fernet 重新加密
+    if "repo_secret" in submitted and (payload.repo_secret or ""):
+        updates["repo_secret"] = crypto.encrypt_text(payload.repo_secret)
+    if "server" in submitted and payload.server is not None:
+        ssub = set(payload.server.model_fields_set or [])
+        if "ip" in ssub:
+            ip = str(payload.server.ip or "").strip()
+            ip_err = _validate_server_ip(ip)
+            if ip_err:
+                raise HTTPException(status_code=400, detail=ip_err)
+            updates["server_ip"] = ip
+        if "ssh_port" in ssub:
+            if payload.server.ssh_port is None or not (
+                    1 <= int(payload.server.ssh_port) <= 65535):
+                raise HTTPException(status_code=400,
+                                    detail="server.ssh_port 须为 1~65535 范围内的整数")
+            updates["ssh_port"] = int(payload.server.ssh_port)
+        if "username" in ssub:
+            username = str(payload.server.username or "").strip()
+            if not username:
+                raise HTTPException(status_code=400, detail="server.username 不能为空")
+            updates["username"] = username
+        if "password" in ssub and (payload.server.password or ""):
+            updates["password"] = crypto.encrypt_text(payload.server.password)
+        if "sudo_password" in ssub and (payload.server.sudo_password or ""):
+            updates["sudo_password"] = crypto.encrypt_text(payload.server.sudo_password)
+
+    # 6) 联动校验：最终态 is_private=true 必须有 repo_secret（提交或存量）
+    final_private = updates.get("is_private", bool(row.get("is_private")))
+    final_secret = (updates["repo_secret"] if "repo_secret" in updates
+                    else (row.get("repo_secret") or ""))
+    if final_private and not final_secret:
+        raise HTTPException(status_code=400,
+                            detail="私有项目必须提供仓库访问密钥 repo_secret")
+
+    # 7) 同父重名校验（目标父=提交的 folder_id 或原 folder）
+    if "name" in updates:
+        target_folder = updates.get("folder_id", int(row["folder_id"]))
+        dup = await db.async_call(db.get_cd_project_by_name,
+                                  updates["name"], int(target_folder))
+        if dup and int(dup["id"]) != int(project_id):
+            raise HTTPException(status_code=400, detail="同级已存在同名项目")
+
+    # 8) 更新并同事务回读（未提交字段保持原值，敏感字段空值不覆盖）
+    result = await db.async_call(db.update_cd_project, int(project_id), updates)
+    if result == "not_found":
+        raise HTTPException(status_code=404, detail="项目不存在")
+    if not isinstance(result, dict):
+        raise HTTPException(status_code=500, detail="更新项目失败，请稍后重试")
+    return _cd_project_out(result)
+
+
+@router.delete("/cd/projects/{project_id}", response_model=CdDeleteResponse, tags=["cd"])
+async def delete_cd_project(request: Request, project_id: int,
+                            user: Dict[str, Any] = Depends(require_permission("cd:manage"))):
+    """删除项目：404；单事务级联删除钩子/执行记录/日志行，成功出参 { "deleted": true }。"""
+    check_rate_limit(request)
+
+    # 级联删除（子表在前：logs → deployments → hooks → projects），
+    # 项目不存在时各表 0 行空转，按 404 处理
+    counts = await db.async_call(db.delete_cd_project_cascade, int(project_id))
+    if not counts or int(counts.get("projects", 0)) == 0:
+        raise HTTPException(status_code=404, detail="项目不存在")
     return {"deleted": True}
