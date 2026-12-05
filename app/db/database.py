@@ -1077,6 +1077,200 @@ def delete_role(role_id: int) -> Any:
             conn.close()
 
 
+# ---------------- 系统消息通知（notifications） ----------------
+def list_notifications(user_id: int, limit: int = 20, offset: int = 0,
+                       type: str = "", unread_only: bool = False
+                       ) -> Tuple[List[Dict[str, Any]], int]:
+    """按用户分页查询通知列表（仅未删除），返回 (items, total)。
+
+    items 按 id 倒序（最新在前）；type 非空时按消息类型过滤；
+    unread_only 为 True 时仅返回未读；total 为同条件总数（分页用）。
+    异常向上抛，由路由层兜底。
+    """
+    where = "WHERE user_id=%s AND is_deleted=0"
+    params = [int(user_id)]
+    if type:
+        where += " AND type=%s"
+        params.append(str(type)[:16])
+    if unread_only:
+        where += " AND is_read=0"
+    conn = None
+    try:
+        conn = get_conn()
+        with conn.cursor() as cur:
+            cur.execute(
+                "SELECT COUNT(*) AS n FROM notifications " + where,
+                tuple(params),
+            )
+            total = int((cur.fetchone() or {}).get("n") or 0)
+            limit_i = max(1, min(int(limit or 20), 100))
+            offset_i = max(0, int(offset or 0))
+            cur.execute(
+                "SELECT id,user_id,source,type,content,created_at,is_read "
+                "FROM notifications " + where +
+                " ORDER BY id DESC LIMIT %s OFFSET %s",
+                tuple(params) + (limit_i, offset_i),
+            )
+            return cur.fetchall(), total
+    finally:
+        if conn:
+            conn.close()
+
+
+def count_unread_notifications(user_id: int) -> int:
+    """按用户统计未读通知数（仅未删除），异常向上抛，由路由层兜底。"""
+    conn = None
+    try:
+        conn = get_conn()
+        with conn.cursor() as cur:
+            cur.execute(
+                "SELECT COUNT(*) AS n FROM notifications "
+                "WHERE user_id=%s AND is_deleted=0 AND is_read=0",
+                (int(user_id),),
+            )
+            return int((cur.fetchone() or {}).get("n") or 0)
+    finally:
+        if conn:
+            conn.close()
+
+
+def get_notification(user_id: int, notification_id: int) -> Optional[Dict[str, Any]]:
+    """查询单条通知（仅本人且未删），不存在/非本人返回 None。异常向上抛。"""
+    conn = None
+    try:
+        conn = get_conn()
+        with conn.cursor() as cur:
+            cur.execute(
+                "SELECT id,user_id,source,type,content,created_at,is_read "
+                "FROM notifications "
+                "WHERE id=%s AND user_id=%s AND is_deleted=0 LIMIT 1",
+                (int(notification_id), int(user_id)),
+            )
+            return cur.fetchone()
+    finally:
+        if conn:
+            conn.close()
+
+
+def mark_notification_read(user_id: int, notification_id: int) -> int:
+    """标记单条通知已读（仅本人且未删），返回受影响行数（已读重标为 0，幂等）。异常向上抛。"""
+    conn = None
+    try:
+        conn = get_conn()
+        with conn.cursor() as cur:
+            cur.execute(
+                "UPDATE notifications SET is_read=1 "
+                "WHERE id=%s AND user_id=%s AND is_deleted=0 AND is_read=0",
+                (int(notification_id), int(user_id)),
+            )
+            return int(cur.rowcount or 0)
+    finally:
+        if conn:
+            conn.close()
+
+
+def mark_all_notifications_read(user_id: int) -> int:
+    """标记本人全部未读通知为已读（仅未删），返回受影响行数（仅未读计数）。异常向上抛。"""
+    conn = None
+    try:
+        conn = get_conn()
+        with conn.cursor() as cur:
+            cur.execute(
+                "UPDATE notifications SET is_read=1 "
+                "WHERE user_id=%s AND is_deleted=0 AND is_read=0",
+                (int(user_id),),
+            )
+            return int(cur.rowcount or 0)
+    finally:
+        if conn:
+            conn.close()
+
+
+def delete_notification(user_id: int, notification_id: int) -> int:
+    """逻辑删除单条通知（仅本人且未删，置 is_deleted=1），返回受影响行数。异常向上抛。"""
+    conn = None
+    try:
+        conn = get_conn()
+        with conn.cursor() as cur:
+            cur.execute(
+                "UPDATE notifications SET is_deleted=1 "
+                "WHERE id=%s AND user_id=%s AND is_deleted=0",
+                (int(notification_id), int(user_id)),
+            )
+            return int(cur.rowcount or 0)
+    finally:
+        if conn:
+            conn.close()
+
+
+def delete_all_notifications(user_id: int) -> int:
+    """逻辑删除本人全部通知（仅未删，置 is_deleted=1），返回受影响行数。异常向上抛。"""
+    conn = None
+    try:
+        conn = get_conn()
+        with conn.cursor() as cur:
+            cur.execute(
+                "UPDATE notifications SET is_deleted=1 "
+                "WHERE user_id=%s AND is_deleted=0",
+                (int(user_id),),
+            )
+            return int(cur.rowcount or 0)
+    finally:
+        if conn:
+            conn.close()
+
+
+def broadcast_notification(source: str, type: str, content: Dict[str, Any]) -> int:
+    """向当前拥有 events 权限的启用用户广播一条系统消息通知（一事件每人一行）。
+
+    接收人写表时实时查询（复用既有 RBAC 联查口径：user_roles/role_permissions
+    + permissions.name='events'，或 admin 角色天然全权限；users.status=1 启用）。
+    广播查询/写入失败：记错误日志、该条不落库（整体回滚）、返回 -1、
+    不抛出，不影响 SSE 推送本身。成功返回写入行数。
+    """
+    conn = None
+    try:
+        conn = get_conn()
+        with conn.cursor() as cur:
+            conn.begin()
+            cur.execute(
+                "SELECT DISTINCT u.id FROM users u "
+                "LEFT JOIN user_roles ur ON ur.user_id=u.id "
+                "LEFT JOIN roles r ON r.id=ur.role_id "
+                "LEFT JOIN role_permissions rp ON rp.role_id=r.id "
+                "LEFT JOIN permissions p ON p.id=rp.permission_id "
+                "WHERE u.status=1 AND (p.name=%s OR r.name=%s)",
+                ("events", "admin"),
+            )
+            receivers = [int(row["id"]) for row in cur.fetchall()]
+            if not receivers:
+                conn.commit()
+                return 0
+            content_text = json.dumps(content if isinstance(content, dict) else
+                                      {"raw": str(content)}, ensure_ascii=False)[:60000]
+            cur.executemany(
+                "INSERT INTO notifications (user_id,source,type,content,created_at) "
+                "VALUES (%s,%s,%s,%s,%s)",
+                [(uid, (source or "monitor")[:16], (type or "system")[:16],
+                  content_text, now_str()) for uid in receivers],
+            )
+            written = int(cur.rowcount or 0)
+            conn.commit()
+            return written
+    except Exception as e:
+        # 广播失败不抛出：记日志、整体回滚不落库，SSE 推送不受影响
+        print("[broadcast_notification] 广播通知落库失败: %s" % str(e)[:200])
+        if conn:
+            try:
+                conn.rollback()
+            except Exception:
+                pass
+        return -1
+    finally:
+        if conn:
+            conn.close()
+
+
 # ---------------- 异步包装（避免阻塞事件循环） ----------------
 async def async_call(fn, *args, **kwargs):
     loop = asyncio.get_event_loop()
