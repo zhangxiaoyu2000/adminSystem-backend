@@ -2111,3 +2111,179 @@ def increment_ai_token_version(username: str = AI_ACCOUNT_USERNAME) -> Optional[
     finally:
         if conn:
             conn.close()
+
+
+# ---------------- ai-collab 会话 REST（issue #64） ----------------
+# 需求分析会话 REST（issue #64）所需：用户会话列表、事务内创建、消息增量查询、
+# 关闭（条件 UPDATE）、pending 队列水位查询、title 缺省回填。
+# 只追加不改动上方 #63 既有方法；全部 %s 参数化；列表/查询/关闭异常向上抛
+# 由路由层映射 500，创建失败返回 None，close/backfill 幂等（条件 UPDATE）。
+
+def list_ai_chat_sessions(user_id: int) -> List[Dict[str, Any]]:
+    """查询某用户创建的全部会话（含 closed），供 GET /ai-chats。
+
+    排序口径：last_message_at 倒序（最近活跃在前；DESC 下 NULL 视为最小值
+    天然排最后），同刻按 id 倒序兜底。异常向上抛由路由层映射 500。
+    """
+    conn = None
+    try:
+        conn = get_conn()
+        with conn.cursor() as cur:
+            cur.execute(
+                "SELECT id,project,title,status,created_at,last_message_at "
+                "FROM ai_chat_sessions WHERE user_id=%s "
+                "ORDER BY last_message_at DESC, id DESC",
+                (int(user_id),),
+            )
+            return cur.fetchall()
+    finally:
+        if conn:
+            conn.close()
+
+
+def create_ai_chat_session(user_id: int, project: str,
+                           title: str) -> Optional[Dict[str, Any]]:
+    """事务内创建会话（status 固定 'open'，ai_read_message_id 用列默认 0）并回读完整行。
+
+    title 由路由层决定（用户传入或空串——创建时无消息，缺省口径为空串，
+    后续首条消息落库后由 REST 读取路径经 backfill_ai_chat_title 惰性回填）。
+    成功返回 {id,user_id,project,title,status,ai_read_message_id,created_at,
+    last_message_at}；失败（异常整体回滚）返回 None。
+    """
+    conn = None
+    try:
+        conn = get_conn()
+        with conn.cursor() as cur:
+            conn.begin()
+            cur.execute(
+                "INSERT INTO ai_chat_sessions (user_id,project,title,status) "
+                "VALUES (%s,%s,%s,'open')",
+                (int(user_id), str(project or "")[:128], str(title or "")[:255]),
+            )
+            new_id = cur.lastrowid
+            cur.execute(
+                "SELECT id,user_id,project,title,status,ai_read_message_id,"
+                "created_at,last_message_at FROM ai_chat_sessions "
+                "WHERE id=%s LIMIT 1",
+                (new_id,),
+            )
+            row = cur.fetchone()
+            conn.commit()
+        return row
+    except Exception:
+        if conn:
+            try:
+                conn.rollback()
+            except Exception:
+                pass
+        return None
+
+
+def list_ai_chat_messages(chat_id: int, after_id: int = 0) -> List[Dict[str, Any]]:
+    """查询会话内 id > after_id 的消息（id 升序，after_id 默认 0=全量），供 GET messages。
+
+    options JSON 列解析为数组（NULL/解析失败→[]，与 insert_ai_chat_message
+    回读口径一致）；异常向上抛由路由层映射 500。
+    """
+    conn = None
+    try:
+        conn = get_conn()
+        with conn.cursor() as cur:
+            cur.execute(
+                "SELECT id,chat_id,role,kind,content,options,created_at "
+                "FROM ai_chat_messages WHERE chat_id=%s AND id>%s "
+                "ORDER BY id ASC",
+                (int(chat_id), int(after_id or 0)),
+            )
+            rows = cur.fetchall()
+        for r in rows:
+            opts = r.get("options")
+            if isinstance(opts, (bytes, str)):
+                try:
+                    r["options"] = json.loads(opts)
+                except Exception:
+                    r["options"] = []
+            elif not isinstance(opts, list):
+                r["options"] = []
+        return rows
+    finally:
+        if conn:
+            conn.close()
+
+
+def close_ai_chat_session(chat_id: int) -> bool:
+    """条件 UPDATE 置 status='closed'（幂等：已 closed 零行更新），供 POST close。
+
+    存在性与创建者校验由路由层先经 get_ai_chat_session 完成；返回是否发生
+    状态翻转（仅日志参考，路由层以幂等语义统一返回 closed）。
+    异常向上抛由路由层映射 500。
+    """
+    conn = None
+    try:
+        conn = get_conn()
+        with conn.cursor() as cur:
+            cur.execute(
+                "UPDATE ai_chat_sessions SET status='closed' "
+                "WHERE id=%s AND status<>'closed'",
+                (int(chat_id),),
+            )
+            return int(cur.rowcount or 0) > 0
+    finally:
+        if conn:
+            conn.close()
+
+
+def list_pending_ai_chat_sessions() -> List[Dict[str, Any]]:
+    """查询 AI 端待处理会话队列，供 GET /ai-chats/pending。
+
+    口径：status='open' 且存在 id > ai_read_message_id 的 role='user' 消息
+    （即 AI 水位后仍有未处理用户消息）；unread_count = 该会话水位后用户消息数；
+    排序：last_message_at 升序（队列顺序），NULL last_message_at 排最后
+    （IS NULL 升序置后，MySQL/MariaDB 5.5 兼容），同刻按 id 升序兜底。
+    异常向上抛由路由层映射 500。
+    """
+    conn = None
+    try:
+        conn = get_conn()
+        with conn.cursor() as cur:
+            cur.execute(
+                "SELECT s.id,s.project,s.title,s.last_message_at,"
+                "(SELECT COUNT(*) FROM ai_chat_messages m "
+                " WHERE m.chat_id=s.id AND m.role='user' "
+                " AND m.id>s.ai_read_message_id) AS unread_count "
+                "FROM ai_chat_sessions s "
+                "WHERE s.status='open' AND EXISTS ("
+                " SELECT 1 FROM ai_chat_messages m2"
+                " WHERE m2.chat_id=s.id AND m2.role='user'"
+                " AND m2.id>s.ai_read_message_id) "
+                "ORDER BY (s.last_message_at IS NULL) ASC,"
+                " s.last_message_at ASC, s.id ASC",
+                (),
+            )
+            return cur.fetchall()
+    finally:
+        if conn:
+            conn.close()
+
+
+def backfill_ai_chat_title(chat_id: int, content: str) -> bool:
+    """会话 title 为空时以首条消息内容前 20 字回填（幂等条件 UPDATE）。
+
+    title 缺省口径（issue #64）：创建时无消息落空串；首条消息落库（WS 路径，
+    #63 既有语义不动）后由 REST 消息读取路径惰性调用本方法回填。
+    仅当 title IS NULL 或 '' 时更新（已命名不覆盖）；返回是否实际回填。
+    异常向上抛由路由层兜底忽略（回填失败不影响消息读取）。
+    """
+    conn = None
+    try:
+        conn = get_conn()
+        with conn.cursor() as cur:
+            cur.execute(
+                "UPDATE ai_chat_sessions SET title=%s "
+                "WHERE id=%s AND (title IS NULL OR title='')",
+                (str(content or "")[:20], int(chat_id)),
+            )
+            return int(cur.rowcount or 0) > 0
+    finally:
+        if conn:
+            conn.close()
