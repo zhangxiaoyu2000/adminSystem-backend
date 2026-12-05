@@ -1634,3 +1634,164 @@ def list_cd_projects_with_summary() -> List[Dict[str, Any]]:
     finally:
         if conn:
             conn.close()
+# ---------------- project-cd 执行（cd，issue #51） ----------------
+# cd_deployments.status 枚举（与 migrate_cd.py 列注释一致）
+EXECUTION_STATUSES = ("queued", "running", "success", "failed")
+
+
+def create_execution(project_id: int, hook_id: int, trigger: str,
+                     source_ip: str = "", image: str = "", tag: str = "") -> Optional[int]:
+    """创建一条部署执行记录（status=queued），返回 execution_id（新行主键）。
+
+    trigger 为 MySQL 保留字，SQL 中以 backtick 引用；started_at 取建行时间
+    （受理入队时间），真实执行开始时间由 update_execution_status 置 running
+    时覆盖；finished_at 保持 NULL=未结束。异常向上抛由服务层兜底。
+    """
+    conn = None
+    try:
+        conn = get_conn()
+        with conn.cursor() as cur:
+            cur.execute(
+                "INSERT INTO cd_deployments "
+                "(project_id,hook_id,status,`trigger`,source_ip,image,tag) "
+                "VALUES (%s,%s,%s,%s,%s,%s,%s)",
+                (int(project_id), int(hook_id), "queued", str(trigger),
+                 (source_ip or "")[:64], (image or "")[:255], (tag or "")[:128]),
+            )
+            return cur.lastrowid
+    finally:
+        if conn:
+            conn.close()
+
+
+def update_execution_status(execution_id: int, status: str, finished: bool = False) -> bool:
+    """更新执行状态（queued→running→success|failed 流转），返回是否有行受影响。
+
+    置 running 时同步覆盖 started_at 为真实执行开始时间；置 success|failed 且
+    finished=True 时写入 finished_at（结束时间）。status 不在枚举内抛 ValueError；
+    目标记录不存在返回 False（rowcount=0）。异常向上抛由服务层兜底。
+    """
+    if status not in EXECUTION_STATUSES:
+        raise ValueError("非法执行状态: %r" % (status,))
+    conn = None
+    try:
+        conn = get_conn()
+        with conn.cursor() as cur:
+            if status == "running":
+                cur.execute(
+                    "UPDATE cd_deployments SET status=%s, started_at=%s WHERE id=%s",
+                    (status, now_str(), int(execution_id)),
+                )
+            elif status in ("success", "failed") and finished:
+                cur.execute(
+                    "UPDATE cd_deployments SET status=%s, finished_at=%s WHERE id=%s",
+                    (status, now_str(), int(execution_id)),
+                )
+            else:
+                cur.execute(
+                    "UPDATE cd_deployments SET status=%s WHERE id=%s",
+                    (status, int(execution_id)),
+                )
+            return int(cur.rowcount or 0) > 0
+    finally:
+        if conn:
+            conn.close()
+
+
+def append_execution_log(deployment_id: int, line: str, level: str = "info") -> bool:
+    """追加一行部署执行日志（level 仅限 info|error），返回 True 表示已写入。
+
+    level 非法抛 ValueError；line 超长按 60000 字符截断（TEXT 列上限兜底）。
+    异常向上抛由服务层兜底。
+    """
+    if level not in ("info", "error"):
+        raise ValueError("非法日志级别: %r" % (level,))
+    conn = None
+    try:
+        conn = get_conn()
+        with conn.cursor() as cur:
+            cur.execute(
+                "INSERT INTO cd_deployment_logs (deployment_id,line,level) "
+                "VALUES (%s,%s,%s)",
+                (int(deployment_id), (line or "")[:60000], level),
+            )
+            return True
+    finally:
+        if conn:
+            conn.close()
+
+
+def get_execution(execution_id: int) -> Optional[Dict[str, Any]]:
+    """查询单条执行记录（含触发来源/镜像/起止时间），不存在返回 None。异常向上抛。"""
+    conn = None
+    try:
+        conn = get_conn()
+        with conn.cursor() as cur:
+            cur.execute(
+                "SELECT id,project_id,hook_id,status,`trigger`,source_ip,image,tag,"
+                "started_at,finished_at FROM cd_deployments WHERE id=%s LIMIT 1",
+                (int(execution_id),),
+            )
+            return cur.fetchone()
+    finally:
+        if conn:
+            conn.close()
+
+
+def list_executions(project_id: Optional[int] = None, status: str = "",
+                    limit: int = 20, offset: int = 0
+                    ) -> Tuple[List[Dict[str, Any]], int]:
+    """分页查询执行记录（可按项目/状态过滤），返回 (items, total)，id 倒序（最新在前）。
+
+    status 非法抛 ValueError；total 为同条件总数（分页用）；
+    异常向上抛由路由层兜底。
+    """
+    where = "WHERE 1=1"
+    params: List[Any] = []
+    if project_id is not None:
+        where += " AND project_id=%s"
+        params.append(int(project_id))
+    if status:
+        if status not in EXECUTION_STATUSES:
+            raise ValueError("非法执行状态: %r" % (status,))
+        where += " AND status=%s"
+        params.append(status)
+    conn = None
+    try:
+        conn = get_conn()
+        with conn.cursor() as cur:
+            cur.execute("SELECT COUNT(*) AS n FROM cd_deployments " + where,
+                        tuple(params))
+            total = int((cur.fetchone() or {}).get("n") or 0)
+            limit_i = max(1, min(int(limit or 20), 100))
+            offset_i = max(0, int(offset or 0))
+            cur.execute(
+                "SELECT id,project_id,hook_id,status,`trigger`,source_ip,image,tag,"
+                "started_at,finished_at FROM cd_deployments " + where +
+                " ORDER BY id DESC LIMIT %s OFFSET %s",
+                tuple(params) + (limit_i, offset_i),
+            )
+            return cur.fetchall(), total
+    finally:
+        if conn:
+            conn.close()
+
+
+def list_execution_logs(deployment_id: int, limit: int = 200, offset: int = 0
+                        ) -> List[Dict[str, Any]]:
+    """按执行记录分页查询日志行（id 升序=时间正序），异常向上抛由路由层兜底。"""
+    conn = None
+    try:
+        conn = get_conn()
+        with conn.cursor() as cur:
+            limit_i = max(1, min(int(limit or 200), 1000))
+            offset_i = max(0, int(offset or 0))
+            cur.execute(
+                "SELECT id,deployment_id,line,level,created_at FROM cd_deployment_logs "
+                "WHERE deployment_id=%s ORDER BY id ASC LIMIT %s OFFSET %s",
+                (int(deployment_id), limit_i, offset_i),
+            )
+            return cur.fetchall()
+    finally:
+        if conn:
+            conn.close()
