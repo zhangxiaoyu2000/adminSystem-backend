@@ -3210,6 +3210,69 @@ def get_cd_deploy_context_by_hook(hook_id: int) -> Optional[Dict[str, Any]]:
             conn.close()
 
 
+# ---------------- 平台操作审计（issue #112） ----------------
+# 写入方：app/services/audit.write_audit（已脱敏）；本层只做参数化 SQL。
+# 保留：默认 180 天，cleanup_audit_logs 供运维/定时任务调用。
+
+def insert_audit_log(actor: str, action: str, target_type: str,
+                     target_id: str, result: str = "success", ip: str = "",
+                     detail: Optional[Dict[str, Any]] = None) -> int:
+    """写一条 audit_logs 记录，返回自增 id；异常向上抛由 audit 服务兜底。"""
+    payload = json.dumps(detail, ensure_ascii=False)[:60000] if isinstance(detail, dict) else None
+    conn = None
+    try:
+        conn = get_conn()
+        with conn.cursor() as cur:
+            conn.begin()
+            cur.execute(
+                "INSERT INTO audit_logs "
+                "(actor,action,target_type,target_id,result,ip,detail) "
+                "VALUES (%s,%s,%s,%s,%s,%s,%s)",
+                (str(actor or "")[:128], str(action or "")[:128],
+                 str(target_type or "")[:64], str(target_id or "")[:64],
+                 str(result or "success")[:16], str(ip or "")[:64], payload))
+            audit_id = int(cur.lastrowid)
+            conn.commit()
+            return audit_id
+    except Exception:
+        if conn:
+            try:
+                conn.rollback()
+            except Exception:
+                pass
+        raise
+    finally:
+        if conn:
+            conn.close()
+
+
+def cleanup_audit_logs(days: int = 180) -> int:
+    """删除超过 days 天的审计记录，返回删除行数（默认 180 天）。"""
+    days_i = max(1, int(days or 180))
+    conn = None
+    try:
+        conn = get_conn()
+        with conn.cursor() as cur:
+            conn.begin()
+            cur.execute(
+                "DELETE FROM audit_logs "
+                "WHERE created_at < DATE_SUB(NOW(), INTERVAL %s DAY)",
+                (days_i,))
+            deleted = int(cur.rowcount or 0)
+            conn.commit()
+            return deleted
+    except Exception:
+        if conn:
+            try:
+                conn.rollback()
+            except Exception:
+                pass
+        raise
+    finally:
+        if conn:
+            conn.close()
+
+
 # ---------------- 盒子 manifest（issue #115） ----------------
 # manifest 生成数据来源：project_roles / project_repos；版本与签名历史落 box_manifests。
 
@@ -3286,4 +3349,3 @@ def insert_box_manifest(box_id: str, version: int, manifest_json: str,
     finally:
         if conn:
             conn.close()
-
