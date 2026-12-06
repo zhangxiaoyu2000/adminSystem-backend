@@ -272,7 +272,8 @@ class AiChatItem(BaseModel):
     # GET /ai-chats 出参项：当前用户创建的历史会话（含 closed）；
     # last_message_at 尚无消息时为 null
     id: int
-    project: str
+    project_id: Optional[int] = None
+    project_name: str = ""
     title: str
     status: str
     created_at: str
@@ -283,14 +284,15 @@ class AiChatCreateRequest(BaseModel):
     # POST /ai-chats 入参契约：project 必填（缺失/空由路由层返回中文 400 而非
     # Pydantic 422，与 cd/progress 先例口径一致）；title 可选，缺省 None（路由层
     # 归一为空串——创建时无消息，后续首条消息落库后由 REST 读取路径惰性回填）
-    project: str = ""
+    project_id: Optional[int] = None
     title: Optional[str] = None
 
 
 class AiChatCreateResponse(BaseModel):
     # POST /ai-chats 出参契约：新建会话固定 status='open'
     id: int
-    project: str
+    project_id: Optional[int] = None
+    project_name: str = ""
     title: str
     status: str
 
@@ -316,7 +318,8 @@ class AiChatPendingItem(BaseModel):
     # GET /ai-chats/pending 出参项：unread_count=该会话 AI 水位后用户消息数；
     # last_message_at 尚无消息时为 null（排序时排最后）
     id: int
-    project: str
+    project_id: Optional[int] = None
+    project_name: str = ""
     title: str
     unread_count: int
     last_message_at: Optional[str] = None

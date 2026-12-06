@@ -2132,9 +2132,9 @@ def get_ai_chat_session(chat_id: int) -> Optional[Dict[str, Any]]:
         conn = get_conn()
         with conn.cursor() as cur:
             cur.execute(
-                "SELECT id,user_id,project,title,status,ai_read_message_id,"
-                "created_at,last_message_at FROM ai_chat_sessions "
-                "WHERE id=%s LIMIT 1",
+                "SELECT id,user_id,project_id,project_name,title,status,"
+                "ai_read_message_id,created_at,last_message_at "
+                "FROM ai_chat_sessions WHERE id=%s LIMIT 1",
                 (int(chat_id),),
             )
             return cur.fetchone()
@@ -2332,8 +2332,8 @@ def list_ai_chat_sessions(user_id: int) -> List[Dict[str, Any]]:
         conn = get_conn()
         with conn.cursor() as cur:
             cur.execute(
-                "SELECT id,project,title,status,created_at,last_message_at "
-                "FROM ai_chat_sessions WHERE user_id=%s "
+                "SELECT id,project_id,project_name,title,status,created_at,"
+                "last_message_at FROM ai_chat_sessions WHERE user_id=%s "
                 "ORDER BY last_message_at DESC, id DESC",
                 (int(user_id),),
             )
@@ -2343,7 +2343,7 @@ def list_ai_chat_sessions(user_id: int) -> List[Dict[str, Any]]:
             conn.close()
 
 
-def create_ai_chat_session(user_id: int, project: str,
+def create_ai_chat_session(user_id: int, project_id: int, project_name: str,
                            title: str) -> Optional[Dict[str, Any]]:
     """事务内创建会话（status 固定 'open'，ai_read_message_id 用列默认 0）并回读完整行。
 
@@ -2358,15 +2358,17 @@ def create_ai_chat_session(user_id: int, project: str,
         with conn.cursor() as cur:
             conn.begin()
             cur.execute(
-                "INSERT INTO ai_chat_sessions (user_id,project,title,status) "
-                "VALUES (%s,%s,%s,'open')",
-                (int(user_id), str(project or "")[:128], str(title or "")[:255]),
+                "INSERT INTO ai_chat_sessions "
+                "(user_id,project_id,project_name,title,status) "
+                "VALUES (%s,%s,%s,%s,'open')",
+                (int(user_id), int(project_id), str(project_name or "")[:128],
+                 str(title or "")[:255]),
             )
             new_id = cur.lastrowid
             cur.execute(
-                "SELECT id,user_id,project,title,status,ai_read_message_id,"
-                "created_at,last_message_at FROM ai_chat_sessions "
-                "WHERE id=%s LIMIT 1",
+                "SELECT id,user_id,project_id,project_name,title,status,"
+                "ai_read_message_id,created_at,last_message_at "
+                "FROM ai_chat_sessions WHERE id=%s LIMIT 1",
                 (new_id,),
             )
             row = cur.fetchone()
@@ -2449,7 +2451,8 @@ def list_pending_ai_chat_sessions() -> List[Dict[str, Any]]:
         conn = get_conn()
         with conn.cursor() as cur:
             cur.execute(
-                "SELECT s.id,s.project,s.title,s.last_message_at,"
+                "SELECT s.id,s.project_id,s.project_name,s.title,"
+                "s.last_message_at,"
                 "(SELECT COUNT(*) FROM ai_chat_messages m "
                 " WHERE m.chat_id=s.id AND m.role='user' "
                 " AND m.id>s.ai_read_message_id) AS unread_count "

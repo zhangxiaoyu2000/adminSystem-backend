@@ -73,7 +73,8 @@ async def list_ai_chats(request: Request,
                             detail="会话列表读取失败: %s" % str(e)[:200])
     return [{
         "id": int(r["id"]),
-        "project": r.get("project") or "",
+        "project_id": int(r["project_id"]) if r.get("project_id") is not None else None,
+        "project_name": r.get("project_name") or "",
         "title": r.get("title") or "",
         "status": r.get("status") or "open",
         "created_at": _fmt_time(r.get("created_at")) or "",
@@ -89,14 +90,22 @@ async def create_ai_chat(request: Request, payload: AiChatCreateRequest,
     新会话固定 status='open'、ai_read_message_id=0；title 缺省口径见模块 docstring。
     """
     check_rate_limit(request)
-    project = (payload.project or "").strip()
+    submitted = set(payload.model_fields_set or [])
+    if "project_id" not in submitted or payload.project_id is None:
+        raise HTTPException(status_code=400, detail="project_id 必填")
+    try:
+        project_id = int(payload.project_id)
+    except (TypeError, ValueError):
+        raise HTTPException(status_code=400, detail="project_id 必须为整数")
+    project = await db.async_call(db.get_cd_project, project_id)
     if not project:
-        raise HTTPException(status_code=400, detail="project 必填（项目名不能为空）")
+        raise HTTPException(status_code=404, detail="项目不存在：%s" % project_id)
+    project_name = str(project.get("name") or "")
     title = (payload.title or "").strip()[:255]
     uid = int(user.get("uid") or 0)
     try:
         row = await db.async_call(db.create_ai_chat_session,
-                                  uid, project[:128], title)
+                                  uid, project_id, project_name, title)
     except Exception as e:
         raise HTTPException(status_code=500,
                             detail="会话创建失败: %s" % str(e)[:200])
@@ -104,7 +113,8 @@ async def create_ai_chat(request: Request, payload: AiChatCreateRequest,
         raise HTTPException(status_code=500, detail="会话创建失败")
     return {
         "id": int(row["id"]),
-        "project": row.get("project") or "",
+        "project_id": int(row["project_id"]) if row.get("project_id") is not None else None,
+        "project_name": row.get("project_name") or "",
         "title": row.get("title") or "",
         "status": row.get("status") or "open",
     }
@@ -211,7 +221,8 @@ async def list_pending_ai_chats(request: Request,
                             detail="待处理队列读取失败: %s" % str(e)[:200])
     return [{
         "id": int(r["id"]),
-        "project": r.get("project") or "",
+        "project_id": int(r["project_id"]) if r.get("project_id") is not None else None,
+        "project_name": r.get("project_name") or "",
         "title": r.get("title") or "",
         "unread_count": int(r.get("unread_count") or 0),
         "last_message_at": _fmt_time(r.get("last_message_at")),
