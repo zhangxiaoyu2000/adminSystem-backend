@@ -3465,8 +3465,8 @@ def get_latest_box_manifest_version(box_id: str) -> int:
         conn = get_conn()
         with conn.cursor() as cur:
             cur.execute(
-                "SELECT COALESCE(MAX(version),0) AS v FROM box_manifests "
-                "WHERE box_id=%s", (str(box_id),))
+                "SELECT COALESCE(MAX(CAST(version AS UNSIGNED)),0) AS v "
+                "FROM box_manifests WHERE box_id=%s", (str(box_id),))
             row = cur.fetchone()
             return int((row or {}).get("v") or 0)
     finally:
