@@ -31,9 +31,12 @@ def _candidate_score(host: Dict[str, Any]) -> tuple:
     """最低剩余比例优先：剩余内存比例、CPU 比例、盒子数、host_id 稳定排序。"""
     total_mem = float(host.get("total_memory_mb") or 0)
     used_mem = float(host.get("used_memory_mb") or 0)
-    reserved = float(host.get("reserved_memory_mb") or 0)
+    platform_reserved = float(host.get("reserved_memory_mb") or 0)
+    if platform_reserved <= 0:
+        platform_reserved = float(SAFETY_MEMORY_MB)
     sum_mem = float(host.get("reserved_memory_sum") or 0)
-    mem_ratio = _ratio(total_mem - used_mem - reserved - sum_mem, total_mem)
+    mem_ratio = _ratio(total_mem - used_mem - platform_reserved - sum_mem,
+                       total_mem)
     total_cpu = float(host.get("total_cpu_cores") or 0)
     cpu_ratio = _ratio(total_cpu - float(host.get("used_cpu_cores") or 0)
                        - float(host.get("reserved_cpu_sum") or 0), total_cpu)
@@ -72,9 +75,10 @@ def reserve_host(memory_mb: int = 4096, cpu_cores: float = 2,
             reservation_id = db.try_reserve_host(
                 str(host["host_id"]), memory_mb, cpu_cores, disk_gb,
                 project_id=project_id, safety_mb=SAFETY_MEMORY_MB)
-        except Exception:  # noqa: BLE001 单台失败不影响其余候选
+        except Exception:
+            # 基础设施/DB 异常不能伪装成资源不足，直接上抛由调用方处理
             logger.exception("reserve host failed: %s", host.get("host_id"))
-            reservation_id = None
+            raise
         if reservation_id:
             return {
                 "host_id": host["host_id"],

@@ -3753,9 +3753,10 @@ def try_reserve_host(host_id: str, memory_mb: int, cpu_cores: float,
             sums = cur.fetchone() or {}
             free_mem = (float(host.get("total_memory_mb") or 0)
                         - float(host.get("used_memory_mb") or 0)
-                        - float(host.get("reserved_memory_mb") or 0)
-                        - float(sums.get("m") or 0)
-                        - float(safety_mb or 0))
+                        - (float(host.get("reserved_memory_mb") or 0)
+                           if float(host.get("reserved_memory_mb") or 0) > 0
+                           else float(safety_mb or 0))
+                        - float(sums.get("m") or 0))
             free_cpu = (float(host.get("total_cpu_cores") or 0)
                         - float(host.get("used_cpu_cores") or 0)
                         - float(sums.get("c") or 0))
