@@ -14,9 +14,10 @@
 放行），限流统一 check_rate_limit。
 
 核心口径：
-- webhook_url = "/v1/cd/webhook/{token}"（#58 webhook 端点路径，相对路径与契约
-  一致）；token 为 secrets.token_hex(24)（48 位十六进制随机），重置后旧 token
-  随覆盖失效（唯一键兜底）。
+- webhook_url 为绝对地址 {平台公开地址}/v1/cd/webhook/{token}（issue #99）：
+  平台公开地址取 config.json `app.public_base_url`，未配置回退请求 origin
+  （X-Forwarded-Proto/Host 优先）；token 为 secrets.token_hex(24)（48 位十六进制），
+  重置后旧 token 随覆盖失效（唯一键兜底）。
 - container_name 同一目标服务器维度全局唯一（跨项目校验，server_ip NULL 安全
   比较，冲突 400）；name 项目内唯一（冲突 400）。
 - config_extra 保存时经 cd_deployer.parse_config_extra 校验（与部署渲染同一套
@@ -41,6 +42,7 @@ from fastapi import APIRouter, Depends, HTTPException, Request
 
 from app.api.deps import check_rate_limit
 from app.core import crypto
+from app.core.config import load_config
 from app.core.security import get_client_ip, require_permission
 from app.db import database as db
 from app.models.schemas import (CdDeleteResponse, CdDockerInstallOut,
@@ -70,8 +72,31 @@ def _gen_token() -> str:
     return secrets.token_hex(24)
 
 
-def _webhook_url(token: str) -> str:
-    return _WEBHOOK_PREFIX + token
+def _public_base_url(request: Request) -> str:
+    """平台公开地址：config.json `app.public_base_url` 优先，未配置回退请求 origin。
+
+    - 配置值末尾斜杠归一化（去掉后再拼路径，避免 //v1）；
+    - 回退顺序：X-Forwarded-Proto / X-Forwarded-Host（反代第一跳）→
+      Host 头 + 请求 scheme → request.base_url；
+    - 返回值总是去掉末尾斜杠，供 `_webhook_url` 直接拼接。
+    """
+    cfg = load_config() or {}
+    base = str((cfg.get("app") or {}).get("public_base_url") or "").strip()
+    if not base:
+        proto = (request.headers.get("x-forwarded-proto") or "").split(",")[0].strip()
+        host = (request.headers.get("x-forwarded-host") or "").split(",")[0].strip()
+        if not host:
+            host = (request.headers.get("host") or "").strip()
+        if proto and host:
+            base = "%s://%s" % (proto, host)
+        else:
+            base = str(request.base_url)
+    return base.rstrip("/")
+
+
+def _webhook_url(token: str, request: Request) -> str:
+    """绝对 webhook 地址：{平台公开地址}/v1/cd/webhook/{token}（issue #99）。"""
+    return _public_base_url(request) + _WEBHOOK_PREFIX + token
 
 
 def _fmt_time(value: Any) -> Optional[str]:
@@ -96,8 +121,8 @@ def _parse_last_check(raw: Any) -> Optional[Dict[str, Any]]:
     return None
 
 
-def _hook_out(row: Dict[str, Any]) -> Dict[str, Any]:
-    """cd_hooks 行 → 契约出参（webhook_url 由 webhook_token 组装）。"""
+def _hook_out(row: Dict[str, Any], request: Request) -> Dict[str, Any]:
+    """cd_hooks 行 → 契约出参（webhook_url 为绝对地址，#99）。"""
     return {
         "id": int(row["id"]),
         "name": row.get("name") or "",
@@ -105,7 +130,7 @@ def _hook_out(row: Dict[str, Any]) -> Dict[str, Any]:
         "registry": row.get("registry") or "",
         "tag": row.get("tag") or "",
         "config_extra": row.get("config_extra") or None,
-        "webhook_url": _webhook_url(row.get("webhook_token") or ""),
+        "webhook_url": _webhook_url(row.get("webhook_token") or "", request),
         "created_at": _fmt_time(row.get("created_at")),
         "last_check": _parse_last_check(row.get("last_check")),
     }
@@ -193,7 +218,7 @@ async def list_cd_hooks(project_id: int, request: Request,
     if not project:
         raise HTTPException(status_code=404, detail="项目不存在")
     rows = await db.async_call(db.list_cd_hooks_by_project, project_id)
-    return [_hook_out(r) for r in rows]
+    return [_hook_out(r, request) for r in rows]
 
 
 @router.post("/v1/cd/projects/{project_id}/hooks",
@@ -244,7 +269,7 @@ async def create_cd_hook(project_id: int, payload: CdHookCreateRequest,
         raise HTTPException(status_code=404, detail=str(exc))
     row = await db.async_call(db.get_cd_hook_output_row, hook_id)
     _spawn_env_check(hook_id)
-    return _hook_out(row)
+    return _hook_out(row, request)
 
 
 @router.put("/v1/cd/hooks/{hook_id}", response_model=CdHookOut, tags=["cd"])
@@ -293,7 +318,7 @@ async def update_cd_hook(hook_id: int, payload: CdHookUpdateRequest,
             raise HTTPException(status_code=404, detail=str(exc))
         _spawn_env_check(hook_id)
     row = await db.async_call(db.get_cd_hook_output_row, hook_id)
-    return _hook_out(row)
+    return _hook_out(row, request)
 
 
 @router.delete("/v1/cd/hooks/{hook_id}", response_model=CdDeleteResponse,
@@ -321,7 +346,7 @@ async def reset_webhook(hook_id: int, request: Request,
     ok = await db.async_call(db.reset_cd_hook_webhook_token, hook_id, token)
     if not ok:
         raise HTTPException(status_code=404, detail="钩子不存在")
-    return {"webhook_url": _webhook_url(token)}
+    return {"webhook_url": _webhook_url(token, request)}
 
 
 @router.post("/v1/cd/hooks/{hook_id}/check", response_model=CdEnvCheckOut,
