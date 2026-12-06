@@ -3684,3 +3684,135 @@ def mark_host_offline(host_id: str) -> bool:
         if conn:
             conn.close()
 
+
+# ---------------- 主机调度与资源预占（issue #118） ----------------
+# 候选查询带 active 预占汇总；预占用 GET_LOCK(host) + 复核 + INSERT 原子防超卖。
+
+def list_schedulable_hosts(os_name: str = "", arch: str = ""
+                           ) -> List[Dict[str, Any]]:
+    """在线主机 + 预占汇总（可选 OS/架构精确过滤），按 host_id 稳定排序。"""
+    where = "WHERE h.status='online'"
+    params: List[Any] = []
+    if os_name:
+        where += " AND h.os=%s"
+        params.append(str(os_name))
+    if arch:
+        where += " AND h.arch=%s"
+        params.append(str(arch))
+    conn = None
+    try:
+        conn = get_conn()
+        with conn.cursor() as cur:
+            cur.execute(
+                "SELECT h.host_id,h.host_name,h.os,h.arch,h.status,"
+                "h.total_cpu_cores,h.used_cpu_cores,h.total_memory_mb,"
+                "h.used_memory_mb,h.reserved_memory_mb,h.total_disk_gb,"
+                "h.used_disk_gb,h.box_count,"
+                "COALESCE((SELECT SUM(r.memory_mb) FROM host_reservations r "
+                " WHERE r.host_id=h.host_id AND r.status='reserved'),0) "
+                " AS reserved_memory_sum,"
+                "COALESCE((SELECT SUM(r.cpu_cores) FROM host_reservations r "
+                " WHERE r.host_id=h.host_id AND r.status='reserved'),0) "
+                " AS reserved_cpu_sum,"
+                "COALESCE((SELECT SUM(r.disk_gb) FROM host_reservations r "
+                " WHERE r.host_id=h.host_id AND r.status='reserved'),0) "
+                " AS reserved_disk_sum "
+                "FROM hosts h " + where + " ORDER BY h.host_id",
+                tuple(params))
+            return cur.fetchall()
+    finally:
+        if conn:
+            conn.close()
+
+
+def try_reserve_host(host_id: str, memory_mb: int, cpu_cores: float,
+                     disk_gb: int, project_id: Optional[int] = None,
+                     safety_mb: int = 2048) -> Optional[int]:
+    """原子预占：GET_LOCK(host) → 复核剩余 → INSERT；不满足返回 None。"""
+    conn = None
+    lock_name = "host-res:" + str(host_id)[:48]
+    try:
+        conn = get_conn()
+        with conn.cursor() as cur:
+            cur.execute("SELECT GET_LOCK(%s, 10) AS acquired", (lock_name,))
+            if int((cur.fetchone() or {}).get("acquired") or 0) != 1:
+                return None
+            cur.execute(
+                "SELECT total_cpu_cores,used_cpu_cores,total_memory_mb,"
+                "used_memory_mb,reserved_memory_mb,total_disk_gb,used_disk_gb "
+                "FROM hosts WHERE host_id=%s AND status='online' LIMIT 1",
+                (str(host_id),))
+            host = cur.fetchone()
+            if not host:
+                return None
+            cur.execute(
+                "SELECT COALESCE(SUM(memory_mb),0) AS m,"
+                "COALESCE(SUM(cpu_cores),0) AS c,"
+                "COALESCE(SUM(disk_gb),0) AS d FROM host_reservations "
+                "WHERE host_id=%s AND status='reserved'", (str(host_id),))
+            sums = cur.fetchone() or {}
+            free_mem = (float(host.get("total_memory_mb") or 0)
+                        - float(host.get("used_memory_mb") or 0)
+                        - float(host.get("reserved_memory_mb") or 0)
+                        - float(sums.get("m") or 0)
+                        - float(safety_mb or 0))
+            free_cpu = (float(host.get("total_cpu_cores") or 0)
+                        - float(host.get("used_cpu_cores") or 0)
+                        - float(sums.get("c") or 0))
+            free_disk = (float(host.get("total_disk_gb") or 0)
+                         - float(host.get("used_disk_gb") or 0)
+                         - float(sums.get("d") or 0))
+            if (free_mem < float(memory_mb) or free_cpu < float(cpu_cores)
+                    or free_disk < float(disk_gb)):
+                return None
+            conn.begin()
+            cur.execute(
+                "INSERT INTO host_reservations "
+                "(host_id,project_id,memory_mb,cpu_cores,disk_gb,status) "
+                "VALUES (%s,%s,%s,%s,%s,'reserved')",
+                (str(host_id), int(project_id) if project_id is not None else None,
+                 int(memory_mb), float(cpu_cores), int(disk_gb)))
+            reservation_id = int(cur.lastrowid)
+            conn.commit()
+            return reservation_id
+    except Exception:
+        if conn:
+            try:
+                conn.rollback()
+            except Exception:
+                pass
+        raise
+    finally:
+        if conn:
+            try:
+                with conn.cursor() as cur:
+                    cur.execute("SELECT RELEASE_LOCK(%s)", (lock_name,))
+            except Exception:
+                pass
+            conn.close()
+
+
+def release_host_reservation(reservation_id: int) -> bool:
+    """释放预占（reserved→released），已释放/不存在返回 False。"""
+    conn = None
+    try:
+        conn = get_conn()
+        with conn.cursor() as cur:
+            conn.begin()
+            cur.execute(
+                "UPDATE host_reservations SET status='released',released_at=NOW() "
+                "WHERE id=%s AND status='reserved'", (int(reservation_id),))
+            ok = int(cur.rowcount or 0) > 0
+            conn.commit()
+            return ok
+    except Exception:
+        if conn:
+            try:
+                conn.rollback()
+            except Exception:
+                pass
+        raise
+    finally:
+        if conn:
+            conn.close()
+
