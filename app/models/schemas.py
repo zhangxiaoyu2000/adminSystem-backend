@@ -357,3 +357,23 @@ class CdExecutionLogItem(BaseModel):
     line: str
     level: str
     created_at: Optional[str] = None
+
+# ---------------- project-cd：SSH 测试连接（issue #56） ----------------
+class CdServerTestRequest(BaseModel):
+    # POST /cd/server/test 入参契约：ip/username/password 必填、ssh_port 缺省 22、
+    # sudo_password 可选；字段级校验（ip 格式/端口范围/非空）放路由层，
+    # 缺失/空值走路由层校验返回中文 400（而非 Pydantic 422），与 cd 先例口径一致
+    ip: str = ""
+    ssh_port: Any = None
+    username: str = ""
+    password: str = ""
+    sudo_password: Optional[str] = None
+
+
+class CdServerTestResponse(BaseModel):
+    # POST /cd/server/test 出参契约：连接与执行成功 → {ok:true, message:"连接成功"}；
+    # 业务失败（认证失败/超时/连接失败/sudo 提权失败）同样 200 + {ok:false, message:分类原因}
+    # （不抛 5xx）；仅连接参数非法返回 400
+    ok: bool
+    message: str
+
