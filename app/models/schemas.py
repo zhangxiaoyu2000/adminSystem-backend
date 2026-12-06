@@ -651,3 +651,13 @@ class HostDrainRequest(BaseModel):
     # POST /v1/platform/hosts/{host_id}/drain：drain 必须为布尔（路由层校验）
     drain: Any = True
 
+
+# ---------------- GitHub App 安装记录（issue #125） ----------------
+
+class GithubInstallationRequest(BaseModel):
+    # POST /v1/platform/github/installations：手动登记 installation
+    installation_id: int
+    owner: str
+    repos: Optional[List[str]] = None
+    status: Optional[str] = "active"
+
