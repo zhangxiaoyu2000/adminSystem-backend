@@ -4113,3 +4113,146 @@ def set_host_status(host_id: str, status: str) -> bool:
         if conn:
             conn.close()
 
+
+# ---------------- 盒子通道与状态（issue #124 / 05 §2~§5） ----------------
+
+def update_box_heartbeat(box_id: str, payload: Dict[str, Any]) -> bool:
+    """刷新盒子最后心跳时间（payload 由服务层校验后传入）。"""
+    conn = None
+    try:
+        conn = get_conn()
+        with conn.cursor() as cur:
+            conn.begin()
+            cur.execute("UPDATE boxes SET last_heartbeat_at=NOW() WHERE box_id=%s",
+                        (str(box_id),))
+            ok = int(cur.rowcount or 0) > 0
+            conn.commit()
+            return ok
+    finally:
+        if conn:
+            conn.close()
+
+
+def get_latest_box_manifest(box_id: str) -> Optional[Dict[str, Any]]:
+    """盒子最新一条 manifest（按 id 倒序，含 signature）。"""
+    conn = None
+    try:
+        conn = get_conn()
+        with conn.cursor() as cur:
+            cur.execute(
+                "SELECT version,manifest,signature,created_at FROM box_manifests "
+                "WHERE box_id=%s ORDER BY id DESC LIMIT 1", (str(box_id),))
+            return cur.fetchone()
+    finally:
+        if conn:
+            conn.close()
+
+
+def upsert_agent_state(project_id: int, role: str, repo_id: Any,
+                       session_id: str, state: str, issue: Any, pr: Any,
+                       message: str) -> int:
+    """按 (project_id, role, repo_id, session_id) 更新或插入 agent_states，返回行 id。"""
+    conn = None
+    try:
+        conn = get_conn()
+        with conn.cursor() as cur:
+            conn.begin()
+            cur.execute(
+                "SELECT id FROM agent_states WHERE project_id=%s AND role=%s "
+                "AND COALESCE(repo_id,'')=%s AND COALESCE(session_id,'')=%s "
+                "ORDER BY id DESC LIMIT 1",
+                (int(project_id), str(role)[:64],
+                 "" if repo_id is None else str(repo_id),
+                 str(session_id or "")[:64]))
+            row = cur.fetchone()
+            repo_text = None if repo_id is None else str(repo_id)[:64]
+            issue_text = None if issue is None else str(issue)[:32]
+            pr_text = None if pr is None else str(pr)[:32]
+            if row:
+                state_id = int(row["id"])
+                cur.execute(
+                    "UPDATE agent_states SET state=%s,issue=%s,pr=%s,message=%s,"
+                    "session_id=%s WHERE id=%s",
+                    (str(state)[:32], issue_text, pr_text, str(message or ""),
+                     str(session_id or "")[:64], state_id))
+            else:
+                cur.execute(
+                    "INSERT INTO agent_states (project_id,role,repo_id,"
+                    "session_id,state,issue,pr,message) VALUES (%s,%s,%s,%s,%s,%s,%s,%s)",
+                    (int(project_id), str(role)[:64], repo_text,
+                     str(session_id or "")[:64], str(state)[:32],
+                     issue_text, pr_text, str(message or "")))
+                state_id = int(cur.lastrowid)
+            conn.commit()
+            return state_id
+    except Exception:
+        if conn:
+            try:
+                conn.rollback()
+            except Exception:
+                pass
+        raise
+    finally:
+        if conn:
+            conn.close()
+
+
+def list_agent_states(project_id: int) -> List[Dict[str, Any]]:
+    """项目全部角色状态（role 升序），供 agent-states 查询接口。"""
+    conn = None
+    try:
+        conn = get_conn()
+        with conn.cursor() as cur:
+            cur.execute(
+                "SELECT role,repo_id,session_id,state,issue,pr,message,updated_at "
+                "FROM agent_states WHERE project_id=%s ORDER BY role, id",
+                (int(project_id),))
+            return cur.fetchall()
+    finally:
+        if conn:
+            conn.close()
+
+
+def insert_box_progress_event(project_id: int, role: str, repo_id: Any,
+                              stage: str, status_val: str, issue: Any,
+                              pr: Any, message: str,
+                              detail: Optional[Dict[str, Any]] = None) -> int:
+    """progress.report 入库（source='box'，含 role/repo/issue/pr 扩展列）。"""
+    project = get_cd_project(int(project_id)) or {}
+    project_name = str(project.get("name") or "")[:128]
+    payload = dict(detail or {})
+    if message:
+        payload["message"] = str(message)
+    conn = None
+    try:
+        conn = get_conn()
+        with conn.cursor() as cur:
+            conn.begin()
+            cur.execute(
+                "DELETE FROM ai_progress_events "
+                "WHERE created_at < DATE_SUB(NOW(), INTERVAL 90 DAY)")
+            cur.execute(
+                "INSERT INTO ai_progress_events (project_id,project_name,skill,"
+                "stage,status,detail,source,role,repo_id,issue,pr,created_at) "
+                "VALUES (%s,%s,%s,%s,%s,%s,'box',%s,%s,%s,%s,NOW())",
+                (int(project_id), project_name, str(role)[:64],
+                 str(stage)[:32], str(status_val)[:32],
+                 json.dumps(payload, ensure_ascii=False)[:60000],
+                 str(role)[:64],
+                 None if repo_id is None else str(repo_id)[:64],
+                 None if issue is None else str(issue)[:32],
+                 None if pr is None else str(pr)[:32]))
+            event_id = int(cur.lastrowid)
+            conn.commit()
+            return event_id
+    except Exception:
+        if conn:
+            try:
+                conn.rollback()
+            except Exception:
+                pass
+        raise
+    finally:
+        if conn:
+            conn.close()
+
