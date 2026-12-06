@@ -254,7 +254,7 @@ class ProgressPushRequest(BaseModel):
     # 让「缺失/空值」走路由层校验返回中文 400（而非 Pydantic 422），
     # 枚举与非空校验同在路由层（与 cd 先例口径一致）；
     # detail 可选自由键值对象，类型校验放路由层（非法 object 返回中文 400）
-    project: str = ""
+    project_id: Optional[int] = None
     skill: str = ""
     stage: str = ""
     status: str = ""
@@ -447,7 +447,8 @@ class ProgressEventItem(BaseModel):
     # detail 为 object（JSON 字符串由路由层解析，NULL/解析失败兜底不 500）；
     # created_at 统一 %Y-%m-%d %H:%M:%S（与 notifications 先例一致）
     id: int
-    project: str
+    project_id: Optional[int] = None
+    project_name: str = ""
     skill: str
     stage: str
     status: str
@@ -482,7 +483,8 @@ class ProgressProjectSummary(BaseModel):
     # current_stage=该项目最近一条事件 stage；last_event_at=最近事件时间；
     # running=进行中事件（按 skill 去重保留最近一条，时间倒序）；
     # recent=最近 5 条事件（时间倒序）
-    project: str
+    project_id: Optional[int] = None
+    project_name: str = ""
     current_stage: str
     last_event_at: str
     running: List[ProgressRunningItem]
