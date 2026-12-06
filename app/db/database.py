@@ -3589,3 +3589,98 @@ def revoke_host_certificates_by_host(host_id: str, reason: str = "") -> int:
     finally:
         if conn:
             conn.close()
+
+
+# ---------------- host-agent 通道（issue #117） ----------------
+# 心跳更新 hosts 资源（04 §3.1 字段），45s 无心跳由 Hub 判离线写 status=offline。
+
+_HEARTBEAT_INT_FIELDS = ("total_memory_mb", "used_memory_mb",
+                         "total_disk_gb", "used_disk_gb", "box_count",
+                         "reserved_memory_mb", "available_memory_mb",
+                         "available_disk_gb")
+_HEARTBEAT_NUM_FIELDS = ("total_cpu_cores", "used_cpu_cores")
+_HEARTBEAT_STR_FIELDS = ("docker_version", "agent_version", "arch", "os")
+
+
+def get_host(host_id: str) -> Optional[Dict[str, Any]]:
+    """按 host_id 查询主机，不存在返回 None。"""
+    conn = None
+    try:
+        conn = get_conn()
+        with conn.cursor() as cur:
+            cur.execute(
+                "SELECT host_id,host_name,os,arch,status,agent_version,"
+                "docker_version,total_cpu_cores,used_cpu_cores,"
+                "total_memory_mb,used_memory_mb,total_disk_gb,used_disk_gb,"
+                "box_count,last_heartbeat_at FROM hosts WHERE host_id=%s LIMIT 1",
+                (str(host_id),))
+            return cur.fetchone()
+    finally:
+        if conn:
+            conn.close()
+
+
+def update_host_heartbeat(host_id: str, payload: Dict[str, Any]) -> bool:
+    """心跳落库：更新提供的资源字段 + status=online + last_heartbeat_at。"""
+    payload = payload or {}
+    status = str(payload.get("status") or "online")
+    if status not in ("online", "offline", "draining", "maintenance"):
+        status = "online"
+    sets = ["status=%s", "last_heartbeat_at=NOW()"]
+    params: List[Any] = [status]
+    for name in _HEARTBEAT_INT_FIELDS:
+        if name in payload:
+            try:
+                sets.append("%s=%%s" % name)
+                params.append(int(payload[name]))
+            except (TypeError, ValueError):
+                pass
+    for name in _HEARTBEAT_NUM_FIELDS:
+        if name in payload:
+            try:
+                sets.append("%s=%%s" % name)
+                params.append(float(payload[name]))
+            except (TypeError, ValueError):
+                pass
+    for name in _HEARTBEAT_STR_FIELDS:
+        if name in payload:
+            sets.append("%s=%%s" % name)
+            params.append(str(payload[name])[:64])
+    conn = None
+    try:
+        conn = get_conn()
+        with conn.cursor() as cur:
+            conn.begin()
+            cur.execute("UPDATE hosts SET " + ",".join(sets) + " WHERE host_id=%s",
+                        tuple(params) + (str(host_id),))
+            ok = int(cur.rowcount or 0) > 0
+            conn.commit()
+            return ok
+    except Exception:
+        if conn:
+            try:
+                conn.rollback()
+            except Exception:
+                pass
+        raise
+    finally:
+        if conn:
+            conn.close()
+
+
+def mark_host_offline(host_id: str) -> bool:
+    """判离线：status=offline（幂等）。"""
+    conn = None
+    try:
+        conn = get_conn()
+        with conn.cursor() as cur:
+            conn.begin()
+            cur.execute("UPDATE hosts SET status='offline' WHERE host_id=%s",
+                        (str(host_id),))
+            ok = int(cur.rowcount or 0) > 0
+            conn.commit()
+            return ok
+    finally:
+        if conn:
+            conn.close()
+
