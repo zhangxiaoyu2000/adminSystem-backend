@@ -1,4 +1,4 @@
-# -*- coding: utf-8 -*-
+﻿# -*- coding: utf-8 -*-
 """v1 路由汇总：挂载到 FastAPI 应用"""
 from fastapi import APIRouter
 
@@ -54,3 +54,9 @@ from . import platform_hosts  # noqa: E402
 
 api_router.include_router(platform_hosts.router)
 
+
+# issue #124：盒子通道与 agent-states（追加挂载）
+from . import box_agent, platform_agents  # noqa: E402
+
+api_router.include_router(box_agent.router)
+api_router.include_router(platform_agents.router)
