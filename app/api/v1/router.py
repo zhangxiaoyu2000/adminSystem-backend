@@ -36,3 +36,9 @@ from . import cd_webhook  # noqa: E402
 
 api_router.include_router(cd_webhook.router)
 
+
+# issue #116：host-agent 注册（追加挂载）
+from . import host_agent  # noqa: E402
+
+api_router.include_router(host_agent.router)
+

@@ -14,8 +14,8 @@ from cryptography.x509.oid import NameOID
 from app.services import host_ca
 
 
-def build_csr(cn):
-    key = rsa.generate_private_key(public_exponent=65537, key_size=2048)
+def build_csr(cn, key_size=2048):
+    key = rsa.generate_private_key(public_exponent=65537, key_size=key_size)
     csr = (x509.CertificateSigningRequestBuilder()
            .subject_name(x509.Name([x509.NameAttribute(NameOID.COMMON_NAME, cn)]))
            .sign(key, hashes.SHA256()))
@@ -90,6 +90,12 @@ class HostCaTest(unittest.TestCase):
         with self.assertRaises(ValueError):
             host_ca.verify_client_certificate(result["cert_pem"], "host_1")
         self.assertTrue(host_ca.revoke_certificate(result["serial"], "rotate"))
+
+    def test_weak_rsa_csr_rejected(self):
+        with self.assertRaises(ValueError):
+            host_ca.validate_csr(build_csr("host_1", key_size=1024))
+        with self.assertRaises(ValueError):
+            host_ca.sign_csr(build_csr("host_1", key_size=1024), "host_1")
 
     def test_bootstrap_token_flow(self):
         seen = {}

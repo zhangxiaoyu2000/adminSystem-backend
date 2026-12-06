@@ -20,7 +20,7 @@ from datetime import datetime, timedelta, timezone
 
 from cryptography import x509
 from cryptography.hazmat.primitives import hashes, serialization
-from cryptography.hazmat.primitives.asymmetric import padding, rsa
+from cryptography.hazmat.primitives.asymmetric import ec, padding, rsa
 from cryptography.x509.oid import ExtendedKeyUsageOID, NameOID
 
 from app.core.config import BASE_DIR
@@ -145,7 +145,33 @@ def consume_bootstrap_token(token: str) -> bool:
 
 
 # ---------------- 客户端证书签发/校验/吊销 ----------------
-def sign_csr(csr_pem: str, host_id: str, days: int = DEFAULT_CERT_DAYS):
+def validate_csr(csr_pem: str):
+    """校验 CSR 格式、签名与公钥强度，返回 CSR 对象；无效抛 ValueError。
+
+    公钥强度：RSA ≥ 2048-bit；EC 仅 SECP256R1/SECP384R1；其它算法拒绝。
+    """
+    if not isinstance(csr_pem, str) or "BEGIN CERTIFICATE REQUEST" not in csr_pem:
+        raise ValueError("CSR 格式无效")
+    try:
+        csr = x509.load_pem_x509_csr(csr_pem.encode("utf-8"))
+    except Exception as exc:
+        raise ValueError("CSR 解析失败: %s" % exc)
+    if not csr.is_signature_valid:
+        raise ValueError("CSR 签名无效")
+    public_key = csr.public_key()
+    if isinstance(public_key, rsa.RSAPublicKey):
+        if public_key.key_size < 2048:
+            raise ValueError("CSR 公钥强度不足：RSA 需 ≥ 2048-bit")
+    elif isinstance(public_key, ec.EllipticCurvePublicKey):
+        if not isinstance(public_key.curve, (ec.SECP256R1, ec.SECP384R1)):
+            raise ValueError("CSR EC 曲线不受支持（仅 P-256/P-384）")
+    else:
+        raise ValueError("不支持的 CSR 公钥算法")
+    return csr
+
+
+def sign_csr(csr_pem: str, host_id: str, days: int = DEFAULT_CERT_DAYS,
+             enforce_csr_cn: bool = True):
     """校验 CSR 并签发 CN=host_id 的客户端证书，落库并返回证书信息。"""
     host_id = str(host_id or "").strip()
     if not host_id or len(host_id) > 64:
@@ -154,14 +180,9 @@ def sign_csr(csr_pem: str, host_id: str, days: int = DEFAULT_CERT_DAYS):
     if not isinstance(csr_pem, str) or "BEGIN CERTIFICATE REQUEST" not in csr_pem:
         raise ValueError("CSR 格式无效")
     ca_key, ca_cert = ensure_ca()
-    try:
-        csr = x509.load_pem_x509_csr(csr_pem.encode("utf-8"))
-    except Exception as exc:
-        raise ValueError("CSR 解析失败: %s" % exc)
-    if not csr.is_signature_valid:
-        raise ValueError("CSR 签名无效")
+    csr = validate_csr(csr_pem)
     cn_attrs = csr.subject.get_attributes_for_oid(NameOID.COMMON_NAME)
-    if cn_attrs and str(cn_attrs[0].value) != host_id:
+    if enforce_csr_cn and cn_attrs and str(cn_attrs[0].value) != host_id:
         raise ValueError("CSR CN 与 host_id 不一致")
 
     now = _utcnow()

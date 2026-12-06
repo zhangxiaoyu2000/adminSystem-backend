@@ -3499,3 +3499,93 @@ def insert_box_manifest(box_id: str, version: int, manifest_json: str,
     finally:
         if conn:
             conn.close()
+
+
+# ---------------- host-agent 注册（issue #116） ----------------
+# 同名 host_name 复用 host_id；重注册吊销旧证书；资源字段严格 04 §3.1 单位。
+
+def get_host_by_name(host_name: str) -> Optional[Dict[str, Any]]:
+    """按 host_name 查询主机（注册复用 host_id/吊销旧证书用）。"""
+    conn = None
+    try:
+        conn = get_conn()
+        with conn.cursor() as cur:
+            cur.execute(
+                "SELECT host_id,host_name,status FROM hosts "
+                "WHERE host_name=%s ORDER BY created_at LIMIT 1",
+                (str(host_name),))
+            return cur.fetchone()
+    finally:
+        if conn:
+            conn.close()
+
+
+def upsert_host(host_id: str, host_name: str, os_name: str, arch: str,
+                agent_version: str, docker_version: str, total_cpu_cores: float,
+                total_memory_mb: int, total_disk_gb: int) -> str:
+    """注册落库：存在则更新并置 online，否则插入；返回 host_id。"""
+    conn = None
+    try:
+        conn = get_conn()
+        with conn.cursor() as cur:
+            conn.begin()
+            cur.execute("SELECT host_id FROM hosts WHERE host_id=%s",
+                        (str(host_id),))
+            if cur.fetchone():
+                cur.execute(
+                    "UPDATE hosts SET host_name=%s,os=%s,arch=%s,"
+                    "agent_version=%s,docker_version=%s,total_cpu_cores=%s,"
+                    "total_memory_mb=%s,total_disk_gb=%s,status='online',"
+                    "last_heartbeat_at=NOW() WHERE host_id=%s",
+                    (str(host_name)[:128], str(os_name)[:64], str(arch)[:32],
+                     str(agent_version)[:32], str(docker_version)[:32],
+                     float(total_cpu_cores), int(total_memory_mb),
+                     int(total_disk_gb), str(host_id)))
+            else:
+                cur.execute(
+                    "INSERT INTO hosts (host_id,host_name,os,arch,agent_version,"
+                    "docker_version,total_cpu_cores,total_memory_mb,"
+                    "total_disk_gb,status,last_heartbeat_at) "
+                    "VALUES (%s,%s,%s,%s,%s,%s,%s,%s,%s,'online',NOW())",
+                    (str(host_id), str(host_name)[:128], str(os_name)[:64],
+                     str(arch)[:32], str(agent_version)[:32],
+                     str(docker_version)[:32], float(total_cpu_cores),
+                     int(total_memory_mb), int(total_disk_gb)))
+            conn.commit()
+            return str(host_id)
+    except Exception:
+        if conn:
+            try:
+                conn.rollback()
+            except Exception:
+                pass
+        raise
+    finally:
+        if conn:
+            conn.close()
+
+
+def revoke_host_certificates_by_host(host_id: str, reason: str = "") -> int:
+    """吊销某主机全部未吊销证书（重注册时调用），返回吊销行数。"""
+    conn = None
+    try:
+        conn = get_conn()
+        with conn.cursor() as cur:
+            conn.begin()
+            cur.execute(
+                "UPDATE host_certificates SET revoked_at=NOW(),revoke_reason=%s "
+                "WHERE host_id=%s AND revoked_at IS NULL",
+                (str(reason or "")[:255], str(host_id)))
+            affected = int(cur.rowcount or 0)
+            conn.commit()
+            return affected
+    except Exception:
+        if conn:
+            try:
+                conn.rollback()
+            except Exception:
+                pass
+        raise
+    finally:
+        if conn:
+            conn.close()
