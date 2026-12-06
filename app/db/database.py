@@ -1,4 +1,4 @@
-# -*- coding: utf-8 -*-
+﻿# -*- coding: utf-8 -*-
 """数据库访问层：MariaDB/MySQL 连接池 + RBAC + 三类记录 + IP 限流"""
 import asyncio
 import json
@@ -4708,6 +4708,89 @@ def revoke_deploy_key(repo_pk: int) -> bool:
             ok = int(cur.rowcount or 0) > 0
             conn.commit()
             return ok
+    except Exception:
+        if conn:
+            try:
+                conn.rollback()
+            except Exception:
+                pass
+        raise
+    finally:
+        if conn:
+            conn.close()
+
+
+# ---------------- GitHub webhook 快照（issue #126） ----------------
+
+def find_project_repo_by_full_name(full_name: str) -> Optional[Dict[str, Any]]:
+    """按 owner/repo 查已登记仓库（含整数主键与字符串 repo_id）。"""
+    conn = None
+    try:
+        conn = get_conn()
+        with conn.cursor() as cur:
+            cur.execute(
+                "SELECT id,repo_id,project_id,full_name,default_branch "
+                "FROM project_repos WHERE full_name=%s ORDER BY id LIMIT 1",
+                (str(full_name),))
+            return cur.fetchone()
+    finally:
+        if conn:
+            conn.close()
+
+
+def upsert_issue_snapshot(repo_key: str, number: int, title: str, state: str,
+                          labels_json: str, assignees_json: str,
+                          updated_at, raw_json: str) -> None:
+    conn = None
+    try:
+        conn = get_conn()
+        with conn.cursor() as cur:
+            conn.begin()
+            cur.execute(
+                "INSERT INTO issue_snapshots (repo_id,number,title,state,labels,"
+                "assignees,updated_at,raw) VALUES (%s,%s,%s,%s,%s,%s,%s,%s) "
+                "ON DUPLICATE KEY UPDATE title=VALUES(title),state=VALUES(state),"
+                "labels=VALUES(labels),assignees=VALUES(assignees),"
+                "updated_at=VALUES(updated_at),raw=VALUES(raw),"
+                "fetched_at=CURRENT_TIMESTAMP",
+                (str(repo_key), int(number), str(title)[:512], str(state)[:16],
+                 labels_json, assignees_json, updated_at, raw_json))
+            conn.commit()
+    except Exception:
+        if conn:
+            try:
+                conn.rollback()
+            except Exception:
+                pass
+        raise
+    finally:
+        if conn:
+            conn.close()
+
+
+def upsert_pr_snapshot(repo_key: str, number: int, title: str, state: str,
+                       head_sha: str, mergeable, labels_json: str,
+                       assignees_json: str, checks_json: str,
+                       updated_at, raw_json: str) -> None:
+    conn = None
+    try:
+        conn = get_conn()
+        with conn.cursor() as cur:
+            conn.begin()
+            cur.execute(
+                "INSERT INTO pr_snapshots (repo_id,number,title,state,head_sha,"
+                "mergeable,labels,assignees,checks,updated_at,raw) VALUES "
+                "(%s,%s,%s,%s,%s,%s,%s,%s,%s,%s,%s) "
+                "ON DUPLICATE KEY UPDATE title=VALUES(title),state=VALUES(state),"
+                "head_sha=VALUES(head_sha),mergeable=VALUES(mergeable),"
+                "labels=VALUES(labels),assignees=VALUES(assignees),"
+                "checks=VALUES(checks),updated_at=VALUES(updated_at),"
+                "raw=VALUES(raw),fetched_at=CURRENT_TIMESTAMP",
+                (str(repo_key), int(number), str(title)[:512], str(state)[:16],
+                 str(head_sha or "")[:64],
+                 None if mergeable is None else ('true' if mergeable is True else ('false' if mergeable is False else str(mergeable)[:16])),
+                 labels_json, assignees_json, checks_json, updated_at, raw_json))
+            conn.commit()
     except Exception:
         if conn:
             try:
