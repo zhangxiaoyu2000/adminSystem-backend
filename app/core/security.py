@@ -212,9 +212,18 @@ def _extract_token(request: Request, authorization: Optional[str] = Header(None)
 def decode_request_token(request: Request, authorization: Optional[str] = Header(None)) -> Dict[str, Any]:
     token = _extract_token(request, authorization)
     try:
-        return auth.decode_token(token)
+        payload = auth.decode_token(token)
     except auth.AuthError as e:
         raise HTTPException(status_code=401, detail=str(e))
+    # AI 服务账户 token 签发版本校验（issue #65）：仅 username='ai-agent' 时
+    # 查库比对 payload.token_version 与 users.token_version，不一致 401；
+    # 普通用户不走该校验（版本恒 0，不查库），既有/SSE ?token= 路径零影响——
+    # 本函数是全部 HTTP 鉴权（Bearer 与 ?token=）唯一 token 解析入口，天然全覆盖
+    if payload.get("sub") == db.AI_ACCOUNT_USERNAME:
+        if int(payload.get("token_version") or 0) != db.get_user_token_version(
+                db.AI_ACCOUNT_USERNAME):
+            raise HTTPException(status_code=401, detail="token 已重置失效")
+    return payload
 
 
 require_auth = decode_request_token
@@ -226,6 +235,10 @@ def require_permission(permission: str):
         authorization: Optional[str] = Header(None),
     ) -> Dict[str, Any]:
         payload = decode_request_token(request, authorization)
+        # admin 角色直接放行：替代固定 ALL_PERMISSIONS 集合依赖，数据库
+        # 新增权限点（含 #30 的 11 个动作点）无需改代码即被 admin 天然覆盖
+        if "admin" in (payload.get("roles") or []):
+            return payload
         perms = auth.token_permissions(payload)
         if permission not in perms:
             raise HTTPException(status_code=403, detail="角色无权访问 %s" % permission)

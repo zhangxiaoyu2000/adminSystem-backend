@@ -11,13 +11,12 @@ import pymysql
 from pymysql.cursors import DictCursor
 
 from app.core import auth
-from app.core.config import CONFIG_PATH
+from app.core.config import CONFIG_PATH, load_config
 
 
 def _load_db_cfg() -> Dict[str, Any]:
-    with open(CONFIG_PATH, encoding="utf-8") as f:
-        cfg = json.load(f)
-    return cfg.get("database", {
+    # 统一走 config.load_config()（含环境变量覆盖，容器化部署必需）
+    return load_config().get("database", {
         "host": "127.0.0.1", "port": 3306, "user": "smapp",
         "password": "SmApp_2026_7qW2rT", "database": "server_monitor",
         "charset": "utf8mb4",
@@ -111,6 +110,553 @@ def list_users() -> List[Dict[str, Any]]:
                 "LEFT JOIN roles r ON r.id=ur.role_id GROUP BY u.id ORDER BY u.id"
             )
             return cur.fetchall()
+    finally:
+        if conn:
+            conn.close()
+
+
+# ---------------- 权限管理（只读） ----------------
+def list_permissions() -> List[Dict[str, Any]]:
+    """查询全部权限（只读），返回 [{id,name,description,is_menu,is_button,is_api,created_at}]，按 id 升序。
+
+    固定语句、无用户输入参数（安全查询）；三列为权限类型布尔列（可多列同置 1，
+    由 #30 迁移建列）；ORDER BY id 与 list_users 同口径保证列表稳定；
+    异常向上抛由路由层兜底。
+    """
+    conn = None
+    try:
+        conn = get_conn()
+        with conn.cursor() as cur:
+            cur.execute(
+                "SELECT id,name,description,is_menu,is_button,is_api,created_at "
+                "FROM permissions ORDER BY id"
+            )
+            return list(cur.fetchall())
+    finally:
+        if conn:
+            conn.close()
+
+
+# ---------------- 权限管理写入 ----------------
+def update_permission(permission_id: int, description: str,
+                      is_menu: int = 0, is_button: int = 0, is_api: int = 0) -> Any:
+    """更新权限描述与类型三列（is_menu/is_button/is_api）并同事务回读，返回更新后权限 dict。
+
+    权限标识 name 不可改（本函数无 name 入参，仅更新 description 与三列）；
+    三列为可选扩展参数（默认 0，既有调用方语义不变；未提供的列按 0 处理，
+    不与库中既有值合并，由路由层保证至少一项为 1）；
+    值全部走 %s 参数化；权限不存在返回 "not_found"；其他失败返回 None。
+    存在性以同事务回读结果为准（与 update_user 一致，不依赖 UPDATE 的 rowcount：
+    描述与三列均未变化时 MySQL rowcount 为 0）。
+    """
+    conn = None
+    try:
+        conn = get_conn()
+        with conn.cursor() as cur:
+            conn.begin()
+            cur.execute(
+                "UPDATE permissions SET description=%s, is_menu=%s, is_button=%s, "
+                "is_api=%s WHERE id=%s",
+                (str(description or "")[:255], int(bool(is_menu)), int(bool(is_button)),
+                 int(bool(is_api)), int(permission_id)),
+            )
+            cur.execute(
+                "SELECT id,name,description,is_menu,is_button,is_api,created_at "
+                "FROM permissions WHERE id=%s LIMIT 1",
+                (int(permission_id),),
+            )
+            row = cur.fetchone()
+            conn.commit()
+            if not row:
+                return "not_found"
+            return {
+                "id": row["id"], "name": row["name"],
+                "description": row["description"] or "",
+                "is_menu": int(bool(row.get("is_menu"))),
+                "is_button": int(bool(row.get("is_button"))),
+                "is_api": int(bool(row.get("is_api"))),
+                "created_at": row["created_at"],
+            }
+    except Exception:
+        if conn:
+            try:
+                conn.rollback()
+            except Exception:
+                pass
+        return None
+    finally:
+        if conn:
+            conn.close()
+
+
+# ---------------- 权限管理（写入） ----------------
+def get_permission_by_name(name: str) -> Optional[Dict[str, Any]]:
+    """按权限标识查询权限行，存在返回 {id,name,description,created_at}，不存在返回 None。"""
+    conn = None
+    try:
+        conn = get_conn()
+        with conn.cursor() as cur:
+            cur.execute(
+                "SELECT id,name,description,created_at FROM permissions WHERE name=%s LIMIT 1",
+                (name,),
+            )
+            return cur.fetchone()
+    finally:
+        if conn:
+            conn.close()
+
+
+def create_permission(name: str, description: str = "",
+                      is_menu: int = 0, is_button: int = 0, is_api: int = 0) -> Any:
+    """新增权限行并同事务回读，返回新权限 dict（{id,name,description,is_menu,is_button,is_api,created_at}）。
+
+    标识唯一冲突返回 "duplicate"（并发竞态由 permissions.name 的 UNIQUE 约束兜底）；
+    其他失败返回 None。description 不传默认 ''，与列 DEFAULT '' 一致；
+    三列为可选扩展参数（默认 0，既有调用方语义不变；至少一项为 1 由路由层校验）；
+    全部语句 %s 参数化，中途异常整体回滚，不留部分写入。
+    """
+    conn = None
+    try:
+        conn = get_conn()
+        with conn.cursor() as cur:
+            conn.begin()
+            cur.execute(
+                "INSERT INTO permissions "
+                "(name,description,is_menu,is_button,is_api,created_at) "
+                "VALUES (%s,%s,%s,%s,%s,%s)",
+                (name, description, int(bool(is_menu)), int(bool(is_button)),
+                 int(bool(is_api)), now_str()),
+            )
+            new_id = cur.lastrowid
+            cur.execute(
+                "SELECT id,name,description,is_menu,is_button,is_api,created_at "
+                "FROM permissions WHERE id=%s",
+                (new_id,),
+            )
+            row = cur.fetchone()
+            conn.commit()
+            if not row:
+                return None
+            return {
+                "id": row["id"], "name": row["name"],
+                "description": row["description"] or "",
+                "is_menu": int(bool(row.get("is_menu"))),
+                "is_button": int(bool(row.get("is_button"))),
+                "is_api": int(bool(row.get("is_api"))),
+                "created_at": row["created_at"],
+            }
+    except pymysql.err.IntegrityError as exc:
+        if conn:
+            try:
+                conn.rollback()
+            except Exception:
+                pass
+        if exc.args and exc.args[0] == 1062:
+            return "duplicate"
+        return None
+    except Exception:
+        if conn:
+            try:
+                conn.rollback()
+            except Exception:
+                pass
+        return None
+    finally:
+        if conn:
+            conn.close()
+
+
+# ---------------- 用户管理写入 ----------------
+def get_roles_by_names(names: List[str]) -> List[Dict[str, Any]]:
+    """按角色名列表查询角色，返回 [{id,name}]；异常向上抛由路由层兜底。
+
+    占位符结构按长度拼接（值仍全部走 %s 参数，不拼接用户数据）。
+    """
+    conn = None
+    try:
+        conn = get_conn()
+        with conn.cursor() as cur:
+            placeholders = ",".join(["%s"] * len(names))
+            cur.execute(
+                "SELECT id,name FROM roles WHERE name IN (" + placeholders + ")",
+                tuple(names),
+            )
+            return list(cur.fetchall())
+    finally:
+        if conn:
+            conn.close()
+
+
+def create_user(username: str, password_hash: str, display_name: str = "",
+                email: str = "",
+                role_ids: Optional[List[int]] = None) -> Any:
+    """创建用户并绑定角色（单事务原子）。
+
+    成功返回新用户 dict（roles 为角色名数组）；用户名唯一冲突返回 "duplicate"
+    （并发竞态由 UNIQUE 约束兜底）；其他失败返回 None。
+    """
+    conn = None
+    try:
+        conn = get_conn()
+        with conn.cursor() as cur:
+            conn.begin()
+            cur.execute(
+                "INSERT INTO users (username,password_hash,display_name,email,status,created_at) "
+                "VALUES (%s,%s,%s,%s,1,%s)",
+                (username, password_hash, display_name[:128], email[:128], now_str()),
+            )
+            new_id = cur.lastrowid
+            for rid in (role_ids or []):
+                cur.execute(
+                    "INSERT INTO user_roles (user_id,role_id) VALUES (%s,%s)",
+                    (new_id, int(rid)),
+                )
+            cur.execute(
+                "SELECT u.id,u.username,u.display_name,u.email,u.status,u.created_at,"
+                "GROUP_CONCAT(r.name ORDER BY r.name) AS roles_str "
+                "FROM users u LEFT JOIN user_roles ur ON ur.user_id=u.id "
+                "LEFT JOIN roles r ON r.id=ur.role_id "
+                "WHERE u.id=%s GROUP BY u.id",
+                (new_id,),
+            )
+            row = cur.fetchone()
+            conn.commit()
+            if not row:
+                return None
+            roles = [r for r in (row.get("roles_str") or "").split(",") if r]
+            return {
+                "id": row["id"], "username": row["username"],
+                "display_name": row["display_name"] or "",
+                "email": row["email"] or "",
+                "roles": roles, "status": row["status"],
+                "created_at": row["created_at"],
+            }
+    except pymysql.err.IntegrityError as exc:
+        if conn:
+            try:
+                conn.rollback()
+            except Exception:
+                pass
+        if exc.args and exc.args[0] == 1062:
+            return "duplicate"
+        return None
+    except Exception:
+        if conn:
+            try:
+                conn.rollback()
+            except Exception:
+                pass
+        return None
+    finally:
+        if conn:
+            conn.close()
+
+
+def update_user(user_id: int, updates: Dict[str, Any]) -> Any:
+    """按列部分更新用户并同事务回读，返回更新后用户 dict（roles 为角色名数组）。
+
+    仅更新 updates 提供的列（列名取自代码内白名单，值全部走 %s 参数化）；
+    用户不存在返回 "not_found"；其他失败返回 None。
+    不依赖 UPDATE 的 rowcount 判断存在性：值未变化时 MySQL rowcount 为 0，以回读结果为准。
+    """
+    conn = None
+    try:
+        conn = get_conn()
+        with conn.cursor() as cur:
+            allowed = ("display_name", "email", "status")
+            cols = [c for c in allowed if c in (updates or {})]
+            if not cols:
+                return None
+            # 列名来自白名单（非用户数据），值一律 %s 参数化
+            set_clause = ",".join([c + "=%s" for c in cols])
+            values = []
+            for c in cols:
+                v = updates.get(c)
+                values.append(int(v) if c == "status" else str(v or "")[:128])
+            conn.begin()
+            cur.execute(
+                "UPDATE users SET " + set_clause + " WHERE id=%s",
+                tuple(values) + (int(user_id),),
+            )
+            cur.execute(
+                "SELECT u.id,u.username,u.display_name,u.email,u.status,u.created_at,"
+                "GROUP_CONCAT(r.name ORDER BY r.name) AS roles_str "
+                "FROM users u LEFT JOIN user_roles ur ON ur.user_id=u.id "
+                "LEFT JOIN roles r ON r.id=ur.role_id "
+                "WHERE u.id=%s GROUP BY u.id",
+                (int(user_id),),
+            )
+            row = cur.fetchone()
+            conn.commit()
+            if not row:
+                return "not_found"
+            roles = [r for r in (row.get("roles_str") or "").split(",") if r]
+            return {
+                "id": row["id"], "username": row["username"],
+                "display_name": row["display_name"] or "",
+                "email": row["email"] or "",
+                "roles": roles, "status": row["status"],
+                "created_at": row["created_at"],
+            }
+    except Exception:
+        if conn:
+            try:
+                conn.rollback()
+            except Exception:
+                pass
+        return None
+    finally:
+        if conn:
+            conn.close()
+
+
+def update_user_password(user_id: int, password_hash: str) -> Any:
+    """重置用户密码：仅更新 users.password_hash 为新 PBKDF2 哈希。
+
+    成功返回 True；用户不存在返回 "not_found"；其他失败返回 None。
+    存在性以同事务回读结果为准（与 update_user 一致，不依赖 UPDATE rowcount）。
+    """
+    conn = None
+    try:
+        conn = get_conn()
+        with conn.cursor() as cur:
+            conn.begin()
+            cur.execute(
+                "UPDATE users SET password_hash=%s WHERE id=%s",
+                (password_hash, int(user_id)),
+            )
+            cur.execute(
+                "SELECT id FROM users WHERE id=%s LIMIT 1",
+                (int(user_id),),
+            )
+            row = cur.fetchone()
+            conn.commit()
+            if not row:
+                return "not_found"
+            return True
+    except Exception:
+        if conn:
+            try:
+                conn.rollback()
+            except Exception:
+                pass
+        return None
+    finally:
+        if conn:
+            conn.close()
+
+
+def update_user_roles(user_id: int, role_ids: Optional[List[int]]) -> Any:
+    """覆盖式更新用户角色绑定（单事务）：DELETE 该用户全部 user_roles 行 → INSERT 新集合。
+
+    空列表表示清空（只删不插）；成功返回 {"roles": [更新后实际绑定的角色名数组]}
+    （同事务回读，按角色名排序）；用户不存在返回 "not_found"；其他失败返回 None。
+    全部语句 %s 参数化；中途异常整体回滚，不留部分绑定。
+    """
+    conn = None
+    try:
+        conn = get_conn()
+        with conn.cursor() as cur:
+            conn.begin()
+            cur.execute(
+                "SELECT id FROM users WHERE id=%s LIMIT 1",
+                (int(user_id),),
+            )
+            if not cur.fetchone():
+                conn.rollback()
+                return "not_found"
+            cur.execute(
+                "DELETE FROM user_roles WHERE user_id=%s",
+                (int(user_id),),
+            )
+            for rid in (role_ids or []):
+                cur.execute(
+                    "INSERT INTO user_roles (user_id,role_id) VALUES (%s,%s)",
+                    (int(user_id), int(rid)),
+                )
+            cur.execute(
+                "SELECT r.name AS name FROM roles r "
+                "JOIN user_roles ur ON ur.role_id=r.id "
+                "WHERE ur.user_id=%s ORDER BY r.name",
+                (int(user_id),),
+            )
+            rows = cur.fetchall()
+            conn.commit()
+            return {"roles": [r["name"] for r in rows]}
+    except Exception:
+        if conn:
+            try:
+                conn.rollback()
+            except Exception:
+                pass
+        return None
+    finally:
+        if conn:
+            conn.close()
+
+
+# ---------------- 角色管理写入 ----------------
+def update_role_permissions(role_id: int, permission_ids: Optional[List[int]]) -> Any:
+    """覆盖式更新角色权限绑定（单事务）：DELETE 该角色全部 role_permissions 行 → INSERT 新集合。
+
+    空列表表示清空（只删不插）；成功返回 {"permissions": [更新后实际绑定的权限名数组]}
+    （同事务回读，按权限名排序，与 GET /roles 聚合口径一致）；角色不存在返回 "not_found"；
+    其他失败返回 None。全部语句 %s 参数化；中途异常整体回滚，不留部分绑定。
+    """
+    conn = None
+    try:
+        conn = get_conn()
+        with conn.cursor() as cur:
+            conn.begin()
+            cur.execute(
+                "SELECT id FROM roles WHERE id=%s LIMIT 1",
+                (int(role_id),),
+            )
+            if not cur.fetchone():
+                conn.rollback()
+                return "not_found"
+            cur.execute(
+                "DELETE FROM role_permissions WHERE role_id=%s",
+                (int(role_id),),
+            )
+            for pid in (permission_ids or []):
+                cur.execute(
+                    "INSERT INTO role_permissions (role_id,permission_id) VALUES (%s,%s)",
+                    (int(role_id), int(pid)),
+                )
+            cur.execute(
+                "SELECT p.name AS name FROM permissions p "
+                "JOIN role_permissions rp ON rp.permission_id=p.id "
+                "WHERE rp.role_id=%s ORDER BY p.name",
+                (int(role_id),),
+            )
+            rows = cur.fetchall()
+            conn.commit()
+            return {"permissions": [r["name"] for r in rows]}
+    except Exception:
+        if conn:
+            try:
+                conn.rollback()
+            except Exception:
+                pass
+        return None
+    finally:
+        if conn:
+            conn.close()
+
+
+# ---------------- 角色管理查询 ----------------
+def list_roles() -> List[Dict[str, Any]]:
+    """查询全部角色及各自已绑定权限名数组（只读；无入参，语句不含拼接值）。
+
+    permissions 经 role_permissions JOIN permissions 后 GROUP_CONCAT 聚合
+    （组内按权限名排序，保证出参稳定），在 DB 层拆分为数组；
+    角色按 id 升序返回（排序口径）；无绑定时 permissions 为 []；
+    异常向上抛由路由层兜底。
+    """
+    conn = None
+    try:
+        conn = get_conn()
+        with conn.cursor() as cur:
+            cur.execute(
+                "SELECT r.id,r.name,r.description,r.created_at,"
+                "GROUP_CONCAT(p.name ORDER BY p.name) AS perms_str "
+                "FROM roles r LEFT JOIN role_permissions rp ON rp.role_id=r.id "
+                "LEFT JOIN permissions p ON p.id=rp.permission_id "
+                "GROUP BY r.id ORDER BY r.id"
+            )
+            rows = cur.fetchall()
+    finally:
+        if conn:
+            conn.close()
+    result = []
+    for row in rows or []:
+        perms = [x for x in (row.get("perms_str") or "").split(",") if x]
+        result.append({
+            "id": row["id"],
+            "name": row["name"] or "",
+            "description": row["description"] or "",
+            "permissions": perms,
+            "created_at": row["created_at"],
+        })
+    return result
+
+
+# ---------------- 角色管理（写入） ----------------
+def get_role_by_name(name: str) -> Optional[Dict[str, Any]]:
+    """按角色名查询角色行，存在返回 {id,name,description,created_at}，不存在返回 None。"""
+    conn = None
+    try:
+        conn = get_conn()
+        with conn.cursor() as cur:
+            cur.execute(
+                "SELECT id,name,description,created_at FROM roles WHERE name=%s LIMIT 1",
+                (name,),
+            )
+            return cur.fetchone()
+    finally:
+        if conn:
+            conn.close()
+
+
+def create_role(name: str, description: str = "",
+                permission_ids: Optional[List[int]] = None) -> Any:
+    """创建角色并绑定权限（单事务原子）：INSERT roles 行 → INSERT role_permissions 绑定 → commit。
+
+    成功返回新角色 dict（permissions 为同事务回读的权限名数组，GROUP_CONCAT
+    ORDER BY p.name 排序，与 GET /roles 口径一致）；角色名唯一冲突返回
+    "duplicate"（并发竞态由 roles.name UNIQUE 约束兜底）；其他失败返回 None
+    （异常整体回滚，不留部分绑定）。全部语句 %s 参数化。
+    """
+    conn = None
+    try:
+        conn = get_conn()
+        with conn.cursor() as cur:
+            conn.begin()
+            cur.execute(
+                "INSERT INTO roles (name,description,created_at) VALUES (%s,%s,%s)",
+                (name, description[:255], now_str()),
+            )
+            new_id = cur.lastrowid
+            for pid in (permission_ids or []):
+                cur.execute(
+                    "INSERT INTO role_permissions (role_id,permission_id) VALUES (%s,%s)",
+                    (new_id, int(pid)),
+                )
+            cur.execute(
+                "SELECT r.id,r.name,r.description,r.created_at,"
+                "GROUP_CONCAT(p.name ORDER BY p.name) AS perms_str "
+                "FROM roles r LEFT JOIN role_permissions rp ON rp.role_id=r.id "
+                "LEFT JOIN permissions p ON p.id=rp.permission_id "
+                "WHERE r.id=%s GROUP BY r.id",
+                (new_id,),
+            )
+            row = cur.fetchone()
+            conn.commit()
+            if not row:
+                return None
+            perms = [x for x in (row.get("perms_str") or "").split(",") if x]
+            return {
+                "id": row["id"], "name": row["name"] or "",
+                "description": row["description"] or "",
+                "permissions": perms, "created_at": row["created_at"],
+            }
+    except pymysql.err.IntegrityError as exc:
+        if conn:
+            try:
+                conn.rollback()
+            except Exception:
+                pass
+        if exc.args and exc.args[0] == 1062:
+            return "duplicate"
+        return None
+    except Exception:
+        if conn:
+            try:
+                conn.rollback()
+            except Exception:
+                pass
+        return None
     finally:
         if conn:
             conn.close()
@@ -373,7 +919,2286 @@ def db_health() -> Dict[str, Any]:
             conn.close()
 
 
+# ---------------- 助手问答暂存（chat_messages） ----------------
+def insert_chat_message(user_id: int, question: str, summary: str = "",
+                        health_level: str = "", answer_json: str = "",
+                        collect_id: Optional[int] = None,
+                        analysis_id: Optional[int] = None) -> Optional[int]:
+    """插入一条助手问答暂存记录，返回新记录 id（失败返回 None）。"""
+    conn = None
+    try:
+        conn = get_conn()
+        with conn.cursor() as cur:
+            cur.execute(
+                "INSERT INTO chat_messages "
+                "(user_id,question,summary,health_level,answer_json,collect_id,analysis_id,created_at) "
+                "VALUES (%s,%s,%s,%s,%s,%s,%s,%s)",
+                (
+                    int(user_id), (question or "")[:500], summary or "",
+                    (health_level or "")[:32], answer_json or "",
+                    collect_id, analysis_id, now_str(),
+                ),
+            )
+            return cur.lastrowid
+    except Exception:
+        return None
+    finally:
+        if conn:
+            conn.close()
+
+
+def list_chat_messages(user_id: int) -> List[Dict[str, Any]]:
+    """按用户查询问答暂存（时间正序，仅本人）。异常向上抛，由路由层兜底。"""
+    conn = None
+    try:
+        conn = get_conn()
+        with conn.cursor() as cur:
+            cur.execute(
+                "SELECT id,user_id,question,summary,health_level,answer_json,"
+                "collect_id,analysis_id,created_at "
+                "FROM chat_messages WHERE user_id=%s ORDER BY id ASC",
+                (int(user_id),),
+            )
+            return cur.fetchall()
+    finally:
+        if conn:
+            conn.close()
+
+
+def clear_chat_messages(user_id: int) -> Optional[int]:
+    """按用户清空问答暂存（关闭对话窗即清除），返回删除条数（失败返回 None）。"""
+    conn = None
+    try:
+        conn = get_conn()
+        with conn.cursor() as cur:
+            cur.execute("DELETE FROM chat_messages WHERE user_id=%s", (int(user_id),))
+            return int(cur.rowcount or 0)
+    except Exception:
+        return None
+    finally:
+        if conn:
+            conn.close()
+
+
+# ---------------- 权限管理写入 ----------------
+# 内置权限保护清单（delete_permission 按 name 判定，命中不可删）：
+# 4 个存量权限 + settings + 11 个动作权限点，共 16 项（#30 权限点重梳理扩展）
+BUILT_IN_PERMISSIONS = (
+    "status", "analyze", "events", "config", "settings",
+    "user:create", "user:update", "user:reset_password", "user:assign_roles",
+    "role:create", "role:update", "role:delete", "role:assign_permissions",
+    "permission:create", "permission:update", "permission:delete",
+)
+
+
+def delete_permission(permission_id: int) -> Any:
+    """按 id 删除权限（单事务）：存在性 → 内置判定 → 绑定判定 → DELETE → commit。
+
+    内置权限（name ∈ status/analyze/events/config）返回 "built_in"；
+    仍有 role_permissions 角色绑定时返回 "bound"（不删除，提示先解绑）；
+    权限不存在返回 "not_found"；成功返回 True（删除前防御性清理该权限的
+    role_permissions 残留，正常路径该句删 0 行）；其他失败返回 None。
+    全部语句 %s 参数化；中途异常整体回滚，不留部分删除。
+    """
+    conn = None
+    try:
+        conn = get_conn()
+        with conn.cursor() as cur:
+            conn.begin()
+            cur.execute(
+                "SELECT name FROM permissions WHERE id=%s LIMIT 1",
+                (int(permission_id),),
+            )
+            row = cur.fetchone()
+            if not row:
+                conn.rollback()
+                return "not_found"
+            if (row.get("name") or "") in BUILT_IN_PERMISSIONS:
+                conn.rollback()
+                return "built_in"
+            cur.execute(
+                "SELECT COUNT(*) AS n FROM role_permissions WHERE permission_id=%s",
+                (int(permission_id),),
+            )
+            n_bound = int((cur.fetchone() or {}).get("n") or 0)
+            if n_bound > 0:
+                conn.rollback()
+                return "bound"
+            # 防御性清理绑定残留（此时应无绑定，正常删 0 行），再删除权限本体
+            cur.execute(
+                "DELETE FROM role_permissions WHERE permission_id=%s",
+                (int(permission_id),),
+            )
+            cur.execute(
+                "DELETE FROM permissions WHERE id=%s",
+                (int(permission_id),),
+            )
+            conn.commit()
+            return True
+    except Exception:
+        if conn:
+            try:
+                conn.rollback()
+            except Exception:
+                pass
+        return None
+    finally:
+        if conn:
+            conn.close()
+
+
+# ---------------- 角色管理写入 ----------------
+def delete_role(role_id: int) -> Any:
+    """按 id 删除角色（单事务）：存在性 → admin 判定 → 绑定判定 → DELETE → commit。
+
+    内置角色 admin（按 name 判定，与 #14 delete_permission 内置权限按 name
+    判定的先例一致）返回 "built_in"；仍有 user_roles 用户绑定时返回 "bound"
+    （不删除，提示先在用户管理解绑）；角色不存在返回 "not_found"；成功返回
+    True（删除前防御性清理该角色的 role_permissions 残留——该角色已无用户
+    绑定，正常路径该句删 0 行）；其他失败返回 None。
+    全部语句 %s 参数化；中途异常整体回滚，不留部分删除。
+    """
+    conn = None
+    try:
+        conn = get_conn()
+        with conn.cursor() as cur:
+            conn.begin()
+            cur.execute(
+                "SELECT name FROM roles WHERE id=%s LIMIT 1",
+                (int(role_id),),
+            )
+            row = cur.fetchone()
+            if not row:
+                conn.rollback()
+                return "not_found"
+            if (row.get("name") or "") == "admin":
+                conn.rollback()
+                return "built_in"
+            cur.execute(
+                "SELECT COUNT(*) AS n FROM user_roles WHERE role_id=%s",
+                (int(role_id),),
+            )
+            n_bound = int((cur.fetchone() or {}).get("n") or 0)
+            if n_bound > 0:
+                conn.rollback()
+                return "bound"
+            # 防御性清理权限绑定残留（此时应无 user_roles 绑定，正常删 0 行），再删除角色本体
+            cur.execute(
+                "DELETE FROM role_permissions WHERE role_id=%s",
+                (int(role_id),),
+            )
+            cur.execute(
+                "DELETE FROM roles WHERE id=%s",
+                (int(role_id),),
+            )
+            conn.commit()
+            return True
+    except Exception:
+        if conn:
+            try:
+                conn.rollback()
+            except Exception:
+                pass
+        return None
+    finally:
+        if conn:
+            conn.close()
+
+
+# ---------------- 系统消息通知（notifications） ----------------
+# 通知 type 枚举：既有 alert/system + issue #50 扩展 cd（部署结果广播）
+NOTIFICATION_TYPES = ("alert", "system", "cd", "pipeline")
+
+
+def list_notifications(user_id: int, limit: int = 20, offset: int = 0,
+                       type: str = "", unread_only: bool = False
+                       ) -> Tuple[List[Dict[str, Any]], int]:
+    """按用户分页查询通知列表（仅未删除），返回 (items, total)。
+
+    items 按 id 倒序（最新在前）；type 非空时按消息类型过滤；
+    unread_only 为 True 时仅返回未读；total 为同条件总数（分页用）。
+    异常向上抛，由路由层兜底。
+    """
+    where = "WHERE user_id=%s AND is_deleted=0"
+    params = [int(user_id)]
+    if type:
+        where += " AND type=%s"
+        params.append(str(type)[:16])
+    if unread_only:
+        where += " AND is_read=0"
+    conn = None
+    try:
+        conn = get_conn()
+        with conn.cursor() as cur:
+            cur.execute(
+                "SELECT COUNT(*) AS n FROM notifications " + where,
+                tuple(params),
+            )
+            total = int((cur.fetchone() or {}).get("n") or 0)
+            limit_i = max(1, min(int(limit or 20), 100))
+            offset_i = max(0, int(offset or 0))
+            cur.execute(
+                "SELECT id,user_id,source,type,content,created_at,is_read "
+                "FROM notifications " + where +
+                " ORDER BY id DESC LIMIT %s OFFSET %s",
+                tuple(params) + (limit_i, offset_i),
+            )
+            return cur.fetchall(), total
+    finally:
+        if conn:
+            conn.close()
+
+
+def count_unread_notifications(user_id: int) -> int:
+    """按用户统计未读通知数（仅未删除），异常向上抛，由路由层兜底。"""
+    conn = None
+    try:
+        conn = get_conn()
+        with conn.cursor() as cur:
+            cur.execute(
+                "SELECT COUNT(*) AS n FROM notifications "
+                "WHERE user_id=%s AND is_deleted=0 AND is_read=0",
+                (int(user_id),),
+            )
+            return int((cur.fetchone() or {}).get("n") or 0)
+    finally:
+        if conn:
+            conn.close()
+
+
+def get_notification(user_id: int, notification_id: int) -> Optional[Dict[str, Any]]:
+    """查询单条通知（仅本人且未删），不存在/非本人返回 None。异常向上抛。"""
+    conn = None
+    try:
+        conn = get_conn()
+        with conn.cursor() as cur:
+            cur.execute(
+                "SELECT id,user_id,source,type,content,created_at,is_read "
+                "FROM notifications "
+                "WHERE id=%s AND user_id=%s AND is_deleted=0 LIMIT 1",
+                (int(notification_id), int(user_id)),
+            )
+            return cur.fetchone()
+    finally:
+        if conn:
+            conn.close()
+
+
+def mark_notification_read(user_id: int, notification_id: int) -> int:
+    """标记单条通知已读（仅本人且未删），返回受影响行数（已读重标为 0，幂等）。异常向上抛。"""
+    conn = None
+    try:
+        conn = get_conn()
+        with conn.cursor() as cur:
+            cur.execute(
+                "UPDATE notifications SET is_read=1 "
+                "WHERE id=%s AND user_id=%s AND is_deleted=0 AND is_read=0",
+                (int(notification_id), int(user_id)),
+            )
+            return int(cur.rowcount or 0)
+    finally:
+        if conn:
+            conn.close()
+
+
+def mark_all_notifications_read(user_id: int) -> int:
+    """标记本人全部未读通知为已读（仅未删），返回受影响行数（仅未读计数）。异常向上抛。"""
+    conn = None
+    try:
+        conn = get_conn()
+        with conn.cursor() as cur:
+            cur.execute(
+                "UPDATE notifications SET is_read=1 "
+                "WHERE user_id=%s AND is_deleted=0 AND is_read=0",
+                (int(user_id),),
+            )
+            return int(cur.rowcount or 0)
+    finally:
+        if conn:
+            conn.close()
+
+
+def delete_notification(user_id: int, notification_id: int) -> int:
+    """逻辑删除单条通知（仅本人且未删，置 is_deleted=1），返回受影响行数。异常向上抛。"""
+    conn = None
+    try:
+        conn = get_conn()
+        with conn.cursor() as cur:
+            cur.execute(
+                "UPDATE notifications SET is_deleted=1 "
+                "WHERE id=%s AND user_id=%s AND is_deleted=0",
+                (int(notification_id), int(user_id)),
+            )
+            return int(cur.rowcount or 0)
+    finally:
+        if conn:
+            conn.close()
+
+
+def delete_all_notifications(user_id: int) -> int:
+    """逻辑删除本人全部通知（仅未删，置 is_deleted=1），返回受影响行数。异常向上抛。"""
+    conn = None
+    try:
+        conn = get_conn()
+        with conn.cursor() as cur:
+            cur.execute(
+                "UPDATE notifications SET is_deleted=1 "
+                "WHERE user_id=%s AND is_deleted=0",
+                (int(user_id),),
+            )
+            return int(cur.rowcount or 0)
+    finally:
+        if conn:
+            conn.close()
+
+
+def soft_delete_notification(user_id: int, notification_id: int):
+    """幂等逻辑删除单条通知（仅本人）：未删置 is_deleted=1 返回 1；
+
+    重复删除（已删）仍幂等成功返回 1（行保留、无副作用）；
+    不存在/非本人返回 "not_found"（与 create_user 的 "duplicate" 字符串口径一致）。
+    异常向上抛，由路由层兜底。
+    """
+    conn = None
+    try:
+        conn = get_conn()
+        with conn.cursor() as cur:
+            cur.execute(
+                "UPDATE notifications SET is_deleted=1 "
+                "WHERE id=%s AND user_id=%s AND is_deleted=0",
+                (int(notification_id), int(user_id)),
+            )
+            if int(cur.rowcount or 0) >= 1:
+                return 1
+            # 0 行受影响：区分「已删（幂等成功）」与「不存在/非本人」（SELECT 不过滤 is_deleted）
+            cur.execute(
+                "SELECT id FROM notifications "
+                "WHERE id=%s AND user_id=%s LIMIT 1",
+                (int(notification_id), int(user_id)),
+            )
+            if cur.fetchone():
+                return 1
+            return "not_found"
+    finally:
+        if conn:
+            conn.close()
+
+
+def broadcast_notification(source: str, type: str, content: Dict[str, Any]) -> int:
+    """向当前拥有 events 权限的启用用户广播一条系统消息通知（一事件每人一行）。
+
+    接收人写表时实时查询（复用既有 RBAC 联查口径：user_roles/role_permissions
+    + permissions.name='events'，或 admin 角色天然全权限；users.status=1 启用）。
+    type 仅限 NOTIFICATION_TYPES（issue #50 扩展 cd），非法 type 不落库，
+    与广播失败口径一致（返回 -1、不抛出）。广播查询/写入失败：记错误日志、
+    该条不落库（整体回滚）、返回 -1、不抛出，不影响 SSE 推送本身。成功返回写入行数。
+    """
+    if type not in NOTIFICATION_TYPES:
+        # type 非法不落库：口径与广播失败路径一致（返回 -1，不抛出）
+        print("[broadcast_notification] 非法通知 type=%r，已拒绝广播" % (type,))
+        return -1
+    conn = None
+    try:
+        conn = get_conn()
+        with conn.cursor() as cur:
+            conn.begin()
+            cur.execute(
+                "SELECT DISTINCT u.id FROM users u "
+                "LEFT JOIN user_roles ur ON ur.user_id=u.id "
+                "LEFT JOIN roles r ON r.id=ur.role_id "
+                "LEFT JOIN role_permissions rp ON rp.role_id=r.id "
+                "LEFT JOIN permissions p ON p.id=rp.permission_id "
+                "WHERE u.status=1 AND (p.name=%s OR r.name=%s)",
+                ("events", "admin"),
+            )
+            receivers = [int(row["id"]) for row in cur.fetchall()]
+            if not receivers:
+                conn.commit()
+                return 0
+            content_text = json.dumps(content if isinstance(content, dict) else
+                                      {"raw": str(content)}, ensure_ascii=False)[:60000]
+            cur.executemany(
+                "INSERT INTO notifications (user_id,source,type,content,created_at) "
+                "VALUES (%s,%s,%s,%s,%s)",
+                [(uid, (source or "monitor")[:16], (type or "system")[:16],
+                  content_text, now_str()) for uid in receivers],
+            )
+            written = int(cur.rowcount or 0)
+            conn.commit()
+            return written
+    except Exception as e:
+        # 广播失败不抛出：记日志、整体回滚不落库，SSE 推送不受影响
+        print("[broadcast_notification] 广播通知落库失败: %s" % str(e)[:200])
+        if conn:
+            try:
+                conn.rollback()
+            except Exception:
+                pass
+        return -1
+    finally:
+        if conn:
+            conn.close()
+
+
+def broadcast_cd_notification(success: bool, content: Dict[str, Any]) -> int:
+    """向所有启用用户广播一条部署（project-cd）结果通知（一事件每人一行）。
+
+    接收人口径与既有 broadcast_notification 不同：为全部启用用户
+    （users.status=1），不做 events/admin 权限联查（部署结果需全员可见）。
+    type='cd'、source='system'；content 追加执行结果语义字段
+    result='success'|'failed' 后 JSON 落库；content 非 dict 按既有兜底
+    （{"raw": 原文}）处理。查询/写入失败：记错误日志、整体回滚不落库、
+    返回 -1、不抛出。成功返回写入行数。
+    """
+    conn = None
+    try:
+        conn = get_conn()
+        # content 非法（非 dict）兜底为 {"raw": ...}，再统一追加结果语义字段
+        payload = dict(content) if isinstance(content, dict) else {"raw": str(content)}
+        payload["result"] = "success" if success else "failed"
+        with conn.cursor() as cur:
+            conn.begin()
+            cur.execute("SELECT id FROM users WHERE status=1")
+            receivers = [int(row["id"]) for row in cur.fetchall()]
+            if not receivers:
+                conn.commit()
+                return 0
+            content_text = json.dumps(payload, ensure_ascii=False)[:60000]
+            cur.executemany(
+                "INSERT INTO notifications (user_id,source,type,content,created_at) "
+                "VALUES (%s,%s,%s,%s,%s)",
+                [(uid, "system", "cd", content_text, now_str()) for uid in receivers],
+            )
+            written = int(cur.rowcount or 0)
+            conn.commit()
+            return written
+    except Exception as e:
+        # 部署结果广播失败不抛出：记日志、整体回滚不落库，执行流程不受影响
+        print("[broadcast_cd_notification] 部署结果广播落库失败: %s" % str(e)[:200])
+        if conn:
+            try:
+                conn.rollback()
+            except Exception:
+                pass
+        return -1
+    finally:
+        if conn:
+            conn.close()
+
+
+def broadcast_notification_to_all(source: str, type: str, content: Dict[str, Any]) -> int:
+    """泛化全员广播：向全部启用用户（users.status=1）广播一条通知（一事件每人一行）。
+
+    issue #66 新增：与 broadcast_cd_notification 完全一致的失败口径
+    （查询/写入失败：记错误日志、整体回滚不落库、返回 -1、不抛出），
+    但 source/type/content 均由调用方传入（type 仅限 NOTIFICATION_TYPES，
+    非法 type 不落库、返回 -1、不抛出，与 broadcast_notification 口径一致）。
+    content 非 dict 按既有兜底（{"raw": 原文}）处理。成功返回写入行数。
+    不改动既有 broadcast_notification / broadcast_cd_notification 行为。
+    """
+    if type not in NOTIFICATION_TYPES:
+        # type 非法不落库：口径与广播失败路径一致（返回 -1，不抛出）
+        print("[broadcast_notification_to_all] 非法通知 type=%r，已拒绝广播" % (type,))
+        return -1
+    conn = None
+    try:
+        conn = get_conn()
+        payload = content if isinstance(content, dict) else {"raw": str(content)}
+        with conn.cursor() as cur:
+            conn.begin()
+            cur.execute("SELECT id FROM users WHERE status=1")
+            receivers = [int(row["id"]) for row in cur.fetchall()]
+            if not receivers:
+                conn.commit()
+                return 0
+            content_text = json.dumps(payload, ensure_ascii=False)[:60000]
+            cur.executemany(
+                "INSERT INTO notifications (user_id,source,type,content,created_at) "
+                "VALUES (%s,%s,%s,%s,%s)",
+                [(uid, (source or "system")[:16], (type or "system")[:16],
+                  content_text, now_str()) for uid in receivers],
+            )
+            written = int(cur.rowcount or 0)
+            conn.commit()
+            return written
+    except Exception as e:
+        # 广播失败不抛出：记日志、整体回滚不落库，推送与写入主流程不受影响
+        print("[broadcast_notification_to_all] 广播通知落库失败: %s" % str(e)[:200])
+        if conn:
+            try:
+                conn.rollback()
+            except Exception:
+                pass
+        return -1
+    finally:
+        if conn:
+            conn.close()
+
+
 # ---------------- 异步包装（避免阻塞事件循环） ----------------
 async def async_call(fn, *args, **kwargs):
     loop = asyncio.get_event_loop()
     return await loop.run_in_executor(None, lambda: fn(*args, **kwargs))
+
+# ---------------- 角色管理：编辑（issue #8） ----------------
+def update_role(role_id: int, description: str) -> Any:
+    """更新角色描述（roles.description）并同事务回读，返回更新后角色 dict。
+
+    角色标识 name 不可改（避免破坏 JWT 与关联关系），仅更新 description 列；
+    角色不存在返回 "not_found"；其他失败返回 None。
+    不依赖 UPDATE 的 rowcount 判断存在性：值未变化时 MySQL rowcount 为 0，
+    以同事务回读结果为准（与 update_user 一致）；permissions 经
+    role_permissions JOIN permissions 后 GROUP_CONCAT 聚合（组内按权限名排序，
+    与 list_roles 口径一致），在 DB 层拆分为数组；中途异常整体回滚。
+    """
+    conn = None
+    try:
+        conn = get_conn()
+        with conn.cursor() as cur:
+            conn.begin()
+            cur.execute(
+                "UPDATE roles SET description=%s WHERE id=%s",
+                (str(description or "")[:255], int(role_id)),
+            )
+            cur.execute(
+                "SELECT r.id,r.name,r.description,r.created_at,"
+                "GROUP_CONCAT(p.name ORDER BY p.name) AS perms_str "
+                "FROM roles r LEFT JOIN role_permissions rp ON rp.role_id=r.id "
+                "LEFT JOIN permissions p ON p.id=rp.permission_id "
+                "WHERE r.id=%s GROUP BY r.id",
+                (int(role_id),),
+            )
+            row = cur.fetchone()
+            conn.commit()
+            if not row:
+                return "not_found"
+            perms = [x for x in (row.get("perms_str") or "").split(",") if x]
+            return {
+                "id": row["id"], "name": row["name"] or "",
+                "description": row["description"] or "",
+                "permissions": perms, "created_at": row["created_at"],
+            }
+    except Exception:
+        if conn:
+            try:
+                conn.rollback()
+            except Exception:
+                pass
+        return None
+    finally:
+        if conn:
+            conn.close()
+
+
+# ---------------- project-cd 文件夹/树（cd folders） ----------------
+# issue #54：目录树与文件夹 CRUD。写入 cd_folders；cd_projects/cd_hooks/cd_deployments
+# 仅只读聚合（summary 组装在路由层）。全部 %s 参数化，异常向上抛由路由层兜底。
+
+
+def get_cd_folder(folder_id: int) -> Optional[Dict[str, Any]]:
+    """按 id 查询单个文件夹（cd_folders），不存在返回 None。异常向上抛。"""
+    conn = None
+    try:
+        conn = get_conn()
+        with conn.cursor() as cur:
+            cur.execute(
+                "SELECT id,name,parent_id,created_at FROM cd_folders "
+                "WHERE id=%s LIMIT 1",
+                (int(folder_id),),
+            )
+            return cur.fetchone()
+    finally:
+        if conn:
+            conn.close()
+
+
+def get_cd_folder_by_name(name: str, parent_id: Optional[int]) -> Optional[Dict[str, Any]]:
+    """同父重名查询：parent_id None 表示根层级（匹配 parent_id IS NULL），否则精确匹配父 id。"""
+    conn = None
+    try:
+        conn = get_conn()
+        with conn.cursor() as cur:
+            if parent_id is None:
+                cur.execute(
+                    "SELECT id,name,parent_id,created_at FROM cd_folders "
+                    "WHERE name=%s AND parent_id IS NULL LIMIT 1",
+                    (str(name),),
+                )
+            else:
+                cur.execute(
+                    "SELECT id,name,parent_id,created_at FROM cd_folders "
+                    "WHERE name=%s AND parent_id=%s LIMIT 1",
+                    (str(name), int(parent_id)),
+                )
+            return cur.fetchone()
+    finally:
+        if conn:
+            conn.close()
+
+
+def list_cd_folders() -> List[Dict[str, Any]]:
+    """查询全部文件夹（平铺，按 id 升序），树形嵌套由路由层组装。异常向上抛。"""
+    conn = None
+    try:
+        conn = get_conn()
+        with conn.cursor() as cur:
+            cur.execute(
+                "SELECT id,name,parent_id,created_at FROM cd_folders ORDER BY id"
+            )
+            return cur.fetchall()
+    finally:
+        if conn:
+            conn.close()
+
+
+def count_cd_folders_by_parent(parent_id: int) -> int:
+    """统计某文件夹下的直接子文件夹数（非空删除校验用）。异常向上抛。"""
+    conn = None
+    try:
+        conn = get_conn()
+        with conn.cursor() as cur:
+            cur.execute(
+                "SELECT COUNT(*) AS n FROM cd_folders WHERE parent_id=%s",
+                (int(parent_id),),
+            )
+            return int((cur.fetchone() or {}).get("n") or 0)
+    finally:
+        if conn:
+            conn.close()
+
+
+def create_cd_folder(name: str, parent_id: Optional[int]) -> Dict[str, Any]:
+    """新建文件夹并回读，返回完整行（id/name/parent_id/created_at）。异常向上抛。"""
+    conn = None
+    try:
+        conn = get_conn()
+        with conn.cursor() as cur:
+            cur.execute(
+                "INSERT INTO cd_folders (name, parent_id) VALUES (%s, %s)",
+                (str(name), int(parent_id) if parent_id is not None else None),
+            )
+            cur.execute(
+                "SELECT id,name,parent_id,created_at FROM cd_folders "
+                "WHERE id=%s LIMIT 1",
+                (int(cur.lastrowid),),
+            )
+            return cur.fetchone()
+    finally:
+        if conn:
+            conn.close()
+
+
+def update_cd_folder(folder_id: int, name: str,
+                     parent_id: Optional[int]) -> Any:
+    """更新文件夹 name/parent_id 并同事务回读，返回更新后行。
+
+    不依赖 UPDATE 的 rowcount 判断存在性（值未变化时 rowcount 为 0）：
+    以同事务回读结果为准（update_role 先例）；不存在返回 "not_found" 哨兵。
+    """
+    conn = None
+    try:
+        conn = get_conn()
+        with conn.cursor() as cur:
+            conn.begin()
+            cur.execute(
+                "UPDATE cd_folders SET name=%s, parent_id=%s WHERE id=%s",
+                (str(name), int(parent_id) if parent_id is not None else None,
+                 int(folder_id)),
+            )
+            cur.execute(
+                "SELECT id,name,parent_id,created_at FROM cd_folders "
+                "WHERE id=%s LIMIT 1",
+                (int(folder_id),),
+            )
+            row = cur.fetchone()
+            conn.commit()
+            if not row:
+                return "not_found"
+            return row
+    except Exception:
+        if conn:
+            try:
+                conn.rollback()
+            except Exception:
+                pass
+        return None
+    finally:
+        if conn:
+            conn.close()
+
+
+def delete_cd_folder(folder_id: int) -> bool:
+    """删除文件夹（物理 DELETE），返回是否有行被删除（0 行=False，由路由层映射 404）。"""
+    conn = None
+    try:
+        conn = get_conn()
+        with conn.cursor() as cur:
+            cur.execute("DELETE FROM cd_folders WHERE id=%s", (int(folder_id),))
+            return int(cur.rowcount or 0) > 0
+    finally:
+        if conn:
+            conn.close()
+
+
+def count_cd_projects_in_folder(folder_id: int) -> int:
+    """统计某文件夹下的项目数（非空删除校验用）。异常向上抛。"""
+    conn = None
+    try:
+        conn = get_conn()
+        with conn.cursor() as cur:
+            cur.execute(
+                "SELECT COUNT(*) AS n FROM cd_projects WHERE folder_id=%s",
+                (int(folder_id),),
+            )
+            return int((cur.fetchone() or {}).get("n") or 0)
+    finally:
+        if conn:
+            conn.close()
+
+
+def list_cd_projects_with_summary() -> List[Dict[str, Any]]:
+    """查询全部项目并聚合 summary（tree 出参用，按 id 升序）。
+
+    hooks_count = cd_hooks 中该项目钩子数；
+    last_deploy_status/last_deploy_at = cd_deployments 中该项目最近一次部署
+    （ORDER BY started_at DESC, id DESC 取第一条；无部署为 NULL）。
+    tech_stack/repo 为 JSON 列（pymysql 原样回传字符串），解析在路由层。
+    异常向上抛。
+    """
+    conn = None
+    try:
+        conn = get_conn()
+        with conn.cursor() as cur:
+            cur.execute(
+                "SELECT p.id,p.folder_id,p.name,p.project_type,p.tech_stack,p.repo,"
+                "p.is_private,"
+                "(SELECT COUNT(*) FROM cd_hooks h WHERE h.project_id=p.id) AS hooks_count,"
+                "(SELECT d.status FROM cd_deployments d WHERE d.project_id=p.id "
+                "ORDER BY d.started_at DESC, d.id DESC LIMIT 1) AS last_deploy_status,"
+                "(SELECT d.started_at FROM cd_deployments d WHERE d.project_id=p.id "
+                "ORDER BY d.started_at DESC, d.id DESC LIMIT 1) AS last_deploy_at "
+                "FROM cd_projects p ORDER BY p.id"
+            )
+            return cur.fetchall()
+    finally:
+        if conn:
+            conn.close()
+# ---------------- project-cd 执行（cd，issue #51） ----------------
+# cd_deployments.status 枚举（与 migrate_cd.py 列注释一致）
+EXECUTION_STATUSES = ("queued", "running", "success", "failed")
+
+
+def create_execution(project_id: int, hook_id: int, trigger: str,
+                     source_ip: str = "", image: str = "", tag: str = "") -> Optional[int]:
+    """创建一条部署执行记录（status=queued），返回 execution_id（新行主键）。
+
+    trigger 为 MySQL 保留字，SQL 中以 backtick 引用；started_at 取建行时间
+    （受理入队时间），真实执行开始时间由 update_execution_status 置 running
+    时覆盖；finished_at 保持 NULL=未结束。异常向上抛由服务层兜底。
+    """
+    conn = None
+    try:
+        conn = get_conn()
+        with conn.cursor() as cur:
+            cur.execute(
+                "INSERT INTO cd_deployments "
+                "(project_id,hook_id,status,`trigger`,source_ip,image,tag) "
+                "VALUES (%s,%s,%s,%s,%s,%s,%s)",
+                (int(project_id), int(hook_id), "queued", str(trigger),
+                 (source_ip or "")[:64], (image or "")[:255], (tag or "")[:128]),
+            )
+            return cur.lastrowid
+    finally:
+        if conn:
+            conn.close()
+
+
+def update_execution_status(execution_id: int, status: str, finished: bool = False) -> bool:
+    """更新执行状态（queued→running→success|failed 流转），返回是否有行受影响。
+
+    置 running 时同步覆盖 started_at 为真实执行开始时间；置 success|failed 且
+    finished=True 时写入 finished_at（结束时间）。status 不在枚举内抛 ValueError；
+    目标记录不存在返回 False（rowcount=0）。异常向上抛由服务层兜底。
+    """
+    if status not in EXECUTION_STATUSES:
+        raise ValueError("非法执行状态: %r" % (status,))
+    conn = None
+    try:
+        conn = get_conn()
+        with conn.cursor() as cur:
+            if status == "running":
+                cur.execute(
+                    "UPDATE cd_deployments SET status=%s, started_at=%s WHERE id=%s",
+                    (status, now_str(), int(execution_id)),
+                )
+            elif status in ("success", "failed") and finished:
+                cur.execute(
+                    "UPDATE cd_deployments SET status=%s, finished_at=%s WHERE id=%s",
+                    (status, now_str(), int(execution_id)),
+                )
+            else:
+                cur.execute(
+                    "UPDATE cd_deployments SET status=%s WHERE id=%s",
+                    (status, int(execution_id)),
+                )
+            return int(cur.rowcount or 0) > 0
+    finally:
+        if conn:
+            conn.close()
+
+
+def append_execution_log(deployment_id: int, line: str, level: str = "info") -> bool:
+    """追加一行部署执行日志（level 仅限 info|error），返回 True 表示已写入。
+
+    level 非法抛 ValueError；line 超长按 60000 字符截断（TEXT 列上限兜底）。
+    异常向上抛由服务层兜底。
+    """
+    if level not in ("info", "error"):
+        raise ValueError("非法日志级别: %r" % (level,))
+    conn = None
+    try:
+        conn = get_conn()
+        with conn.cursor() as cur:
+            cur.execute(
+                "INSERT INTO cd_deployment_logs (deployment_id,line,level) "
+                "VALUES (%s,%s,%s)",
+                (int(deployment_id), (line or "")[:60000], level),
+            )
+            return True
+    finally:
+        if conn:
+            conn.close()
+
+
+def get_execution(execution_id: int) -> Optional[Dict[str, Any]]:
+    """查询单条执行记录（含触发来源/镜像/起止时间），不存在返回 None。异常向上抛。"""
+    conn = None
+    try:
+        conn = get_conn()
+        with conn.cursor() as cur:
+            cur.execute(
+                "SELECT id,project_id,hook_id,status,`trigger`,source_ip,image,tag,"
+                "started_at,finished_at FROM cd_deployments WHERE id=%s LIMIT 1",
+                (int(execution_id),),
+            )
+            return cur.fetchone()
+    finally:
+        if conn:
+            conn.close()
+
+
+def list_executions(project_id: Optional[int] = None, status: str = "",
+                    limit: int = 20, offset: int = 0
+                    ) -> Tuple[List[Dict[str, Any]], int]:
+    """分页查询执行记录（可按项目/状态过滤），返回 (items, total)，id 倒序（最新在前）。
+
+    status 非法抛 ValueError；total 为同条件总数（分页用）；
+    异常向上抛由路由层兜底。
+    """
+    where = "WHERE 1=1"
+    params: List[Any] = []
+    if project_id is not None:
+        where += " AND project_id=%s"
+        params.append(int(project_id))
+    if status:
+        if status not in EXECUTION_STATUSES:
+            raise ValueError("非法执行状态: %r" % (status,))
+        where += " AND status=%s"
+        params.append(status)
+    conn = None
+    try:
+        conn = get_conn()
+        with conn.cursor() as cur:
+            cur.execute("SELECT COUNT(*) AS n FROM cd_deployments " + where,
+                        tuple(params))
+            total = int((cur.fetchone() or {}).get("n") or 0)
+            limit_i = max(1, min(int(limit or 20), 100))
+            offset_i = max(0, int(offset or 0))
+            cur.execute(
+                "SELECT id,project_id,hook_id,status,`trigger`,source_ip,image,tag,"
+                "started_at,finished_at FROM cd_deployments " + where +
+                " ORDER BY id DESC LIMIT %s OFFSET %s",
+                tuple(params) + (limit_i, offset_i),
+            )
+            return cur.fetchall(), total
+    finally:
+        if conn:
+            conn.close()
+
+
+def list_execution_logs(deployment_id: int, limit: int = 200, offset: int = 0
+                        ) -> List[Dict[str, Any]]:
+    """按执行记录分页查询日志行（id 升序=时间正序），异常向上抛由路由层兜底。"""
+    conn = None
+    try:
+        conn = get_conn()
+        with conn.cursor() as cur:
+            limit_i = max(1, min(int(limit or 200), 1000))
+            offset_i = max(0, int(offset or 0))
+            cur.execute(
+                "SELECT id,deployment_id,line,level,created_at FROM cd_deployment_logs "
+                "WHERE deployment_id=%s ORDER BY id ASC LIMIT %s OFFSET %s",
+                (int(deployment_id), limit_i, offset_i),
+            )
+            return cur.fetchall()
+    finally:
+        if conn:
+            conn.close()
+
+
+# ---------------- project-cd 执行查询/保留清理（issue #61，本段纯追加） ----------------
+# 契约：列表/详情/日志查询 + SSE 轮询数据源 + 保留清理（90 天 & 每项目 500 条）。
+# 仅追加查询与清理方法，不改动上方既有分区方法；全部 %s 参数化。
+
+def get_cd_project(project_id: int) -> Optional[Dict[str, Any]]:
+    """按 id 查询单个项目（存在性判定用，#61 执行列表 404 依据），不存在返回 None。异常向上抛。"""
+    conn = None
+    try:
+        conn = get_conn()
+        with conn.cursor() as cur:
+            cur.execute(
+                "SELECT id,folder_id,name,project_type,is_private FROM cd_projects "
+                "WHERE id=%s LIMIT 1",
+                (int(project_id),),
+            )
+            return cur.fetchone()
+    finally:
+        if conn:
+            conn.close()
+
+
+def list_executions_page(project_id: int, hook_id: Optional[int] = None,
+                         status: str = "", limit: int = 20, offset: int = 0
+                         ) -> Tuple[List[Dict[str, Any]], int]:
+    """分页查询项目执行记录（hook_id/status 可选过滤），返回 (items, total)，id 倒序。
+
+    hook_name 经 LEFT JOIN cd_hooks 取 name（钩子被删时 COALESCE 兜底空串，
+    不让历史执行记录因 JOIN 内连接而丢失）；status 非法抛 ValueError（路由层
+    已先行校验转 400，此处为直接调用方的防御）；limit ∈ [1,100]、offset ≥ 0
+    按 list_executions 先例钳制；total 为同条件总数。异常向上抛由路由层兜底。
+    """
+    if status and status not in EXECUTION_STATUSES:
+        raise ValueError("非法执行状态: %r" % (status,))
+    where = "WHERE d.project_id=%s"
+    params: List[Any] = [int(project_id)]
+    if hook_id is not None:
+        where += " AND d.hook_id=%s"
+        params.append(int(hook_id))
+    if status:
+        where += " AND d.status=%s"
+        params.append(status)
+    conn = None
+    try:
+        conn = get_conn()
+        with conn.cursor() as cur:
+            cur.execute(
+                "SELECT COUNT(*) AS n FROM cd_deployments d " + where,
+                tuple(params),
+            )
+            total = int((cur.fetchone() or {}).get("n") or 0)
+            limit_i = max(1, min(int(limit or 20), 100))
+            offset_i = max(0, int(offset or 0))
+            cur.execute(
+                "SELECT d.id,d.hook_id,COALESCE(h.name,'') AS hook_name,"
+                "d.status,d.`trigger`,d.source_ip,d.image,d.tag,"
+                "d.started_at,d.finished_at "
+                "FROM cd_deployments d LEFT JOIN cd_hooks h ON h.id=d.hook_id "
+                + where + " ORDER BY d.id DESC LIMIT %s OFFSET %s",
+                tuple(params) + (limit_i, offset_i),
+            )
+            return cur.fetchall(), total
+    finally:
+        if conn:
+            conn.close()
+
+
+def get_execution_detail(execution_id: int) -> Optional[Dict[str, Any]]:
+    """查询执行详情：含 hook_name（LEFT JOIN cd_hooks）与 log_count（子查询日志行数）。
+
+    不存在返回 None（路由层映射 404）；异常向上抛由路由层兜底。
+    """
+    conn = None
+    try:
+        conn = get_conn()
+        with conn.cursor() as cur:
+            cur.execute(
+                "SELECT d.id,d.project_id,d.hook_id,COALESCE(h.name,'') AS hook_name,"
+                "d.status,d.`trigger`,d.source_ip,d.image,d.tag,"
+                "d.started_at,d.finished_at,"
+                "(SELECT COUNT(*) FROM cd_deployment_logs l "
+                "WHERE l.deployment_id=d.id) AS log_count "
+                "FROM cd_deployments d LEFT JOIN cd_hooks h ON h.id=d.hook_id "
+                "WHERE d.id=%s LIMIT 1",
+                (int(execution_id),),
+            )
+            return cur.fetchone()
+    finally:
+        if conn:
+            conn.close()
+
+
+def list_execution_logs_after(deployment_id: int, after_id: int = 0,
+                              limit: int = 200) -> List[Dict[str, Any]]:
+    """查询执行日志增量（id > after_id，id 升序），SSE 轮询与 after_id 兜底拉取共用。
+
+    limit ∈ [1,1000] 按 list_execution_logs 先例钳制；异常向上抛由路由层兜底。
+    """
+    conn = None
+    try:
+        conn = get_conn()
+        with conn.cursor() as cur:
+            limit_i = max(1, min(int(limit or 200), 1000))
+            cur.execute(
+                "SELECT id,deployment_id,line,level,created_at FROM cd_deployment_logs "
+                "WHERE deployment_id=%s AND id>%s ORDER BY id ASC LIMIT %s",
+                (int(deployment_id), int(after_id or 0), limit_i),
+            )
+            return cur.fetchall()
+    finally:
+        if conn:
+            conn.close()
+
+
+def cleanup_executions(retain_days: int = 90, max_per_project: int = 500
+                       ) -> Dict[str, int]:
+    """执行记录保留清理（单事务），返回清理统计。
+
+    规则（契约口径）：
+    - 删除 started_at 早于 NOW()-retain_days 天的执行记录（保留最近 90 天），
+      级联删除其 cd_deployment_logs 日志行（以 started_at 为时间锚：该列
+      NOT NULL DEFAULT CURRENT_TIMESTAMP 恒有值，finished_at 可为 NULL）；
+    - 每项目最多保留 max_per_project 条：超出部分删最旧（id 最小者先删），
+      同样级联删除日志行。
+    全程 conn.begin()/commit 单事务，异常整体回滚向上抛；
+    重复执行幂等（无过期/超限时统计全 0、零数据变化）。
+    """
+    conn = None
+    try:
+        conn = get_conn()
+        with conn.cursor() as cur:
+            conn.begin()
+            # 1) 过期删除：先删日志行（子查询定位待删执行的日志）再删执行记录
+            cur.execute(
+                "DELETE FROM cd_deployment_logs WHERE deployment_id IN "
+                "(SELECT id FROM cd_deployments "
+                "WHERE started_at < DATE_SUB(NOW(), INTERVAL %s DAY))",
+                (int(retain_days),),
+            )
+            expired_logs = int(cur.rowcount or 0)
+            cur.execute(
+                "DELETE FROM cd_deployments "
+                "WHERE started_at < DATE_SUB(NOW(), INTERVAL %s DAY)",
+                (int(retain_days),),
+            )
+            expired_executions = int(cur.rowcount or 0)
+            # 2) 每项目裁剪：超出 max_per_project 的项目删最旧（id 升序最先删）
+            cur.execute(
+                "SELECT project_id, COUNT(*) AS n FROM cd_deployments "
+                "GROUP BY project_id HAVING n > %s",
+                (int(max_per_project),),
+            )
+            over_projects = cur.fetchall()
+            trimmed_projects = 0
+            trimmed_executions = 0
+            trimmed_logs = 0
+            for row in over_projects or []:
+                pid = int(row["project_id"])
+                # 截断锚点：按 id 倒序第 max_per_project 条的 id，比它小的全删
+                cur.execute(
+                    "SELECT id FROM cd_deployments WHERE project_id=%s "
+                    "ORDER BY id DESC LIMIT 1 OFFSET %s",
+                    (pid, int(max_per_project) - 1),
+                )
+                anchor = cur.fetchone()
+                if not anchor:
+                    continue
+                cutoff_id = int(anchor["id"])
+                cur.execute(
+                    "DELETE FROM cd_deployment_logs WHERE deployment_id IN "
+                    "(SELECT id FROM cd_deployments "
+                    "WHERE project_id=%s AND id<%s)",
+                    (pid, cutoff_id),
+                )
+                trimmed_logs += int(cur.rowcount or 0)
+                cur.execute(
+                    "DELETE FROM cd_deployments WHERE project_id=%s AND id<%s",
+                    (pid, cutoff_id),
+                )
+                trimmed_executions += int(cur.rowcount or 0)
+                trimmed_projects += 1
+            conn.commit()
+            return {
+                "expired_executions": expired_executions,
+                "expired_logs": expired_logs,
+                "trimmed_projects": trimmed_projects,
+                "trimmed_executions": trimmed_executions,
+                "trimmed_logs": trimmed_logs,
+            }
+    except Exception:
+        if conn:
+            try:
+                conn.rollback()
+            except Exception:
+                pass
+        raise
+    finally:
+        if conn:
+            conn.close()
+
+
+# ---------------- AI 进度事件（issue #66） ----------------
+def insert_progress_event(project: str, skill: str, stage: str, status: str,
+                          detail: Optional[Dict[str, Any]] = None,
+                          created_at: Optional[str] = None) -> int:
+    """写入一条 AI 进度事件，返回自增 id。
+
+    同一连接事务内顺带执行 90 天过期清理（DELETE created_at <
+    NOW()-90 天）：本表是 ai_progress_events 的唯一写入方，写入时清理
+    可保证每次写入后表中不存在过期行，无需后台任务（表注释约定口径）。
+    project 不与 cd_projects 校验存在性（聚合在查询侧，原样保存）；
+    detail 仅在为 dict 时 JSON 落库，其余（None/非 dict）落 NULL。
+    created_at 由调用方传入以保证落库时间与 SSE payload 一致，缺省用 now_str()。
+    异常向上抛，由路由层兜底。
+    """
+    conn = None
+    try:
+        conn = get_conn()
+        with conn.cursor() as cur:
+            conn.begin()
+            # 90 天过期清理（本表唯一写入方，写入时顺带清理，避免后台任务）
+            cur.execute(
+                "DELETE FROM ai_progress_events "
+                "WHERE created_at < DATE_SUB(NOW(), INTERVAL 90 DAY)"
+            )
+            detail_text = (json.dumps(detail, ensure_ascii=False)[:60000]
+                           if isinstance(detail, dict) else None)
+            cur.execute(
+                "INSERT INTO ai_progress_events "
+                "(project,skill,stage,status,detail,created_at) "
+                "VALUES (%s,%s,%s,%s,%s,%s)",
+                (str(project)[:128], str(skill)[:64], str(stage)[:32],
+                 str(status)[:32], detail_text, created_at or now_str()),
+            )
+            event_id = int(cur.lastrowid)
+            conn.commit()
+            return event_id
+    except Exception:
+        if conn:
+            try:
+                conn.rollback()
+            except Exception:
+                pass
+        raise
+    finally:
+        if conn:
+            conn.close()
+
+
+def get_progress_event(event_id: int) -> Optional[Dict[str, Any]]:
+    """按 id 查询单条进度事件（写入回读用；#67 查询分区另行扩展）。异常向上抛。"""
+    conn = None
+    try:
+        conn = get_conn()
+        with conn.cursor() as cur:
+            cur.execute(
+                "SELECT id,project,skill,stage,status,detail,created_at "
+                "FROM ai_progress_events WHERE id=%s LIMIT 1",
+                (int(event_id),),
+            )
+            return cur.fetchone()
+    finally:
+        if conn:
+            conn.close()
+
+
+# ---------------- ai-collab 会话与消息（issue #63） ----------------
+# 需求分析 WebSocket 中转（issue #63）所需：会话存在性/参与者校验读、消息插入
+# （同事务推进会话 last_message_at）、AI 处理水位单调推进。写入
+# ai_chat_sessions / ai_chat_messages（migrate_ai_collab.py 建表）。
+# 全部 %s 参数化；get_ai_chat_session / advance_ai_chat_read 异常向上抛由
+# WS 层兜底；insert_ai_chat_message 失败返回 None（WS 层据此不转发）。
+
+
+def get_ai_chat_session(chat_id: int) -> Optional[Dict[str, Any]]:
+    """按 id 查询会话（含状态与 AI 处理水位），供 WS 认证后的会话/状态校验。
+
+    返回 {id,user_id,project,title,status,ai_read_message_id,created_at,
+    last_message_at}；不存在返回 None。异常向上抛由 WS 层兜底。
+    """
+    conn = None
+    try:
+        conn = get_conn()
+        with conn.cursor() as cur:
+            cur.execute(
+                "SELECT id,user_id,project,title,status,ai_read_message_id,"
+                "created_at,last_message_at FROM ai_chat_sessions "
+                "WHERE id=%s LIMIT 1",
+                (int(chat_id),),
+            )
+            return cur.fetchone()
+    finally:
+        if conn:
+            conn.close()
+
+
+def insert_ai_chat_message(chat_id: int, role: str, kind: str, content: str,
+                           options: Optional[List[Any]] = None
+                           ) -> Optional[Dict[str, Any]]:
+    """插入一条会话消息并同事务推进会话 last_message_at，回读返回完整消息行。
+
+    单事务：INSERT ai_chat_messages（role=user|ai，kind=message|question|summary，
+    options 数组 JSON 序列化落列、空数组与缺省落 NULL）→ UPDATE
+    ai_chat_sessions.last_message_at=消息 created_at → 同事务回读消息行 → commit。
+    成功返回 {id,chat_id,role,kind,content,options(已解析数组),created_at}；
+    失败（异常整体回滚）返回 None，WS 层据此不转发该帧（保证 REST 补拉完整）。
+    全部语句 %s 参数化。
+    """
+    conn = None
+    try:
+        created = now_str()
+        options_json = (json.dumps([str(o) for o in options], ensure_ascii=False)
+                        if options else None)
+        conn = get_conn()
+        with conn.cursor() as cur:
+            conn.begin()
+            cur.execute(
+                "INSERT INTO ai_chat_messages "
+                "(chat_id,role,kind,content,options,created_at) "
+                "VALUES (%s,%s,%s,%s,%s,%s)",
+                (int(chat_id), str(role)[:16], str(kind)[:16],
+                 str(content or ""), options_json, created),
+            )
+            new_id = cur.lastrowid
+            cur.execute(
+                "UPDATE ai_chat_sessions SET last_message_at=%s WHERE id=%s",
+                (created, int(chat_id)),
+            )
+            cur.execute(
+                "SELECT id,chat_id,role,kind,content,options,created_at "
+                "FROM ai_chat_messages WHERE id=%s LIMIT 1",
+                (new_id,),
+            )
+            row = cur.fetchone()
+            conn.commit()
+        if not row:
+            return None
+        opts = row.get("options")
+        if isinstance(opts, (bytes, str)):
+            try:
+                row["options"] = json.loads(opts)
+            except Exception:
+                row["options"] = []
+        elif opts is None:
+            row["options"] = []
+        return row
+    except Exception:
+        if conn:
+            try:
+                conn.rollback()
+            except Exception:
+                pass
+        return None
+
+
+def advance_ai_chat_read(chat_id: int, message_id: int) -> bool:
+    """单调推进 AI 处理水位 ai_read_message_id 到 message_id（只进不退）。
+
+    WHERE 附带 ai_read_message_id < %s 保证并发/乱序推进时不回退；
+    实际推进返回 True，水位已领先（0 行更新）或会话不存在返回 False。
+    异常向上抛由 WS 层兜底。
+    """
+    conn = None
+    try:
+        conn = get_conn()
+        with conn.cursor() as cur:
+            cur.execute(
+                "UPDATE ai_chat_sessions SET ai_read_message_id=%s "
+                "WHERE id=%s AND ai_read_message_id < %s",
+                (int(message_id), int(chat_id), int(message_id)),
+            )
+            return int(cur.rowcount or 0) > 0
+    finally:
+        if conn:
+            conn.close()
+
+
+# ---------------- AI 服务账户（issue #65） ----------------
+# AI 服务账户用户名（迁移 migrate_ai_collab.py 种子；鉴权版本校验与账户接口共用）
+AI_ACCOUNT_USERNAME = "ai-agent"
+# AI 账户固定权限点（与 migrate_ai_collab.py 权限种子一致；不继承 admin 全量权限）
+AI_ACCOUNT_PERMS = ("progress:write", "requirement:chat", "project:read")
+
+
+def get_ai_account(username: str = AI_ACCOUNT_USERNAME) -> Optional[Dict[str, Any]]:
+    """查询 AI 服务账户与角色（users + user_roles/roles 联查），不存在返回 None。
+
+    返回 {id,username,display_name,status,token_version,roles}，roles 为
+    GROUP_CONCAT 逗号串（与 list_users 同口径，仅只读展示用）。
+    """
+    conn = None
+    try:
+        conn = get_conn()
+        with conn.cursor() as cur:
+            cur.execute(
+                "SELECT u.id,u.username,u.display_name,u.status,u.token_version,"
+                "GROUP_CONCAT(r.name ORDER BY r.name) AS roles "
+                "FROM users u LEFT JOIN user_roles ur ON ur.user_id=u.id "
+                "LEFT JOIN roles r ON r.id=ur.role_id "
+                "WHERE u.username=%s LIMIT 1",
+                (username,),
+            )
+            return cur.fetchone()
+    except Exception:
+        return None
+    finally:
+        if conn:
+            conn.close()
+
+
+def get_user_token_version(username: str) -> int:
+    """查用户 token 签发版本（鉴权路径校验用）；行不存在/列缺失/查询失败按 0 处理。
+
+    按 0 处理保证迁移未执行时既有行为不变（payload 缺失/为 0 的 token 全部放行）。
+    """
+    conn = None
+    try:
+        conn = get_conn()
+        with conn.cursor() as cur:
+            cur.execute(
+                "SELECT token_version FROM users WHERE username=%s LIMIT 1",
+                (username,),
+            )
+            row = cur.fetchone()
+            return int((row or {}).get("token_version") or 0)
+    except Exception:
+        return 0
+    finally:
+        if conn:
+            conn.close()
+
+
+def increment_ai_token_version(username: str = AI_ACCOUNT_USERNAME) -> Optional[int]:
+    """事务内自增 token_version 并回读，返回新版本号；账户不存在/失败返回 None。
+
+    重置 token 时先自增版本（旧签发 token 立即失效），再以新版本签发长期 JWT；
+    自增与回读同一事务，异常整体回滚不留半写入。
+    """
+    conn = None
+    try:
+        conn = get_conn()
+        with conn.cursor() as cur:
+            conn.begin()
+            cur.execute(
+                "UPDATE users SET token_version=token_version+1 WHERE username=%s",
+                (username,),
+            )
+            cur.execute(
+                "SELECT token_version FROM users WHERE username=%s LIMIT 1",
+                (username,),
+            )
+            row = cur.fetchone()
+            conn.commit()
+            if not row:
+                return None
+            return int(row["token_version"] or 0)
+    except Exception:
+        if conn:
+            try:
+                conn.rollback()
+            except Exception:
+                pass
+        return None
+    finally:
+        if conn:
+            conn.close()
+
+
+# ---------------- ai-collab 会话 REST（issue #64） ----------------
+# 需求分析会话 REST（issue #64）所需：用户会话列表、事务内创建、消息增量查询、
+# 关闭（条件 UPDATE）、pending 队列水位查询、title 缺省回填。
+# 只追加不改动上方 #63 既有方法；全部 %s 参数化；列表/查询/关闭异常向上抛
+# 由路由层映射 500，创建失败返回 None，close/backfill 幂等（条件 UPDATE）。
+
+def list_ai_chat_sessions(user_id: int) -> List[Dict[str, Any]]:
+    """查询某用户创建的全部会话（含 closed），供 GET /ai-chats。
+
+    排序口径：last_message_at 倒序（最近活跃在前；DESC 下 NULL 视为最小值
+    天然排最后），同刻按 id 倒序兜底。异常向上抛由路由层映射 500。
+    """
+    conn = None
+    try:
+        conn = get_conn()
+        with conn.cursor() as cur:
+            cur.execute(
+                "SELECT id,project,title,status,created_at,last_message_at "
+                "FROM ai_chat_sessions WHERE user_id=%s "
+                "ORDER BY last_message_at DESC, id DESC",
+                (int(user_id),),
+            )
+            return cur.fetchall()
+    finally:
+        if conn:
+            conn.close()
+
+
+def create_ai_chat_session(user_id: int, project: str,
+                           title: str) -> Optional[Dict[str, Any]]:
+    """事务内创建会话（status 固定 'open'，ai_read_message_id 用列默认 0）并回读完整行。
+
+    title 由路由层决定（用户传入或空串——创建时无消息，缺省口径为空串，
+    后续首条消息落库后由 REST 读取路径经 backfill_ai_chat_title 惰性回填）。
+    成功返回 {id,user_id,project,title,status,ai_read_message_id,created_at,
+    last_message_at}；失败（异常整体回滚）返回 None。
+    """
+    conn = None
+    try:
+        conn = get_conn()
+        with conn.cursor() as cur:
+            conn.begin()
+            cur.execute(
+                "INSERT INTO ai_chat_sessions (user_id,project,title,status) "
+                "VALUES (%s,%s,%s,'open')",
+                (int(user_id), str(project or "")[:128], str(title or "")[:255]),
+            )
+            new_id = cur.lastrowid
+            cur.execute(
+                "SELECT id,user_id,project,title,status,ai_read_message_id,"
+                "created_at,last_message_at FROM ai_chat_sessions "
+                "WHERE id=%s LIMIT 1",
+                (new_id,),
+            )
+            row = cur.fetchone()
+            conn.commit()
+        return row
+    except Exception:
+        if conn:
+            try:
+                conn.rollback()
+            except Exception:
+                pass
+        return None
+
+
+def list_ai_chat_messages(chat_id: int, after_id: int = 0) -> List[Dict[str, Any]]:
+    """查询会话内 id > after_id 的消息（id 升序，after_id 默认 0=全量），供 GET messages。
+
+    options JSON 列解析为数组（NULL/解析失败→[]，与 insert_ai_chat_message
+    回读口径一致）；异常向上抛由路由层映射 500。
+    """
+    conn = None
+    try:
+        conn = get_conn()
+        with conn.cursor() as cur:
+            cur.execute(
+                "SELECT id,chat_id,role,kind,content,options,created_at "
+                "FROM ai_chat_messages WHERE chat_id=%s AND id>%s "
+                "ORDER BY id ASC",
+                (int(chat_id), int(after_id or 0)),
+            )
+            rows = cur.fetchall()
+        for r in rows:
+            opts = r.get("options")
+            if isinstance(opts, (bytes, str)):
+                try:
+                    r["options"] = json.loads(opts)
+                except Exception:
+                    r["options"] = []
+            elif not isinstance(opts, list):
+                r["options"] = []
+        return rows
+    finally:
+        if conn:
+            conn.close()
+
+
+def close_ai_chat_session(chat_id: int) -> bool:
+    """条件 UPDATE 置 status='closed'（幂等：已 closed 零行更新），供 POST close。
+
+    存在性与创建者校验由路由层先经 get_ai_chat_session 完成；返回是否发生
+    状态翻转（仅日志参考，路由层以幂等语义统一返回 closed）。
+    异常向上抛由路由层映射 500。
+    """
+    conn = None
+    try:
+        conn = get_conn()
+        with conn.cursor() as cur:
+            cur.execute(
+                "UPDATE ai_chat_sessions SET status='closed' "
+                "WHERE id=%s AND status<>'closed'",
+                (int(chat_id),),
+            )
+            return int(cur.rowcount or 0) > 0
+    finally:
+        if conn:
+            conn.close()
+
+
+def list_pending_ai_chat_sessions() -> List[Dict[str, Any]]:
+    """查询 AI 端待处理会话队列，供 GET /ai-chats/pending。
+
+    口径：status='open' 且存在 id > ai_read_message_id 的 role='user' 消息
+    （即 AI 水位后仍有未处理用户消息）；unread_count = 该会话水位后用户消息数；
+    排序：last_message_at 升序（队列顺序），NULL last_message_at 排最后
+    （IS NULL 升序置后，MySQL/MariaDB 5.5 兼容），同刻按 id 升序兜底。
+    异常向上抛由路由层映射 500。
+    """
+    conn = None
+    try:
+        conn = get_conn()
+        with conn.cursor() as cur:
+            cur.execute(
+                "SELECT s.id,s.project,s.title,s.last_message_at,"
+                "(SELECT COUNT(*) FROM ai_chat_messages m "
+                " WHERE m.chat_id=s.id AND m.role='user' "
+                " AND m.id>s.ai_read_message_id) AS unread_count "
+                "FROM ai_chat_sessions s "
+                "WHERE s.status='open' AND EXISTS ("
+                " SELECT 1 FROM ai_chat_messages m2"
+                " WHERE m2.chat_id=s.id AND m2.role='user'"
+                " AND m2.id>s.ai_read_message_id) "
+                "ORDER BY (s.last_message_at IS NULL) ASC,"
+                " s.last_message_at ASC, s.id ASC",
+                (),
+            )
+            return cur.fetchall()
+    finally:
+        if conn:
+            conn.close()
+
+
+def backfill_ai_chat_title(chat_id: int, content: str) -> bool:
+    """会话 title 为空时以首条消息内容前 20 字回填（幂等条件 UPDATE）。
+
+    title 缺省口径（issue #64）：创建时无消息落空串；首条消息落库（WS 路径，
+    #63 既有语义不动）后由 REST 消息读取路径惰性调用本方法回填。
+    仅当 title IS NULL 或 '' 时更新（已命名不覆盖）；返回是否实际回填。
+    异常向上抛由路由层兜底忽略（回填失败不影响消息读取）。
+    """
+    conn = None
+    try:
+        conn = get_conn()
+        with conn.cursor() as cur:
+            cur.execute(
+                "UPDATE ai_chat_sessions SET title=%s "
+                "WHERE id=%s AND (title IS NULL OR title='')",
+                (str(content or "")[:20], int(chat_id)),
+            )
+            return int(cur.rowcount or 0) > 0
+    finally:
+        if conn:
+            conn.close()
+# ---------------- project-cd 部署引擎只读辅助（issue #52） ----------------
+# 设计口径：本节只做按 project_id/hook_id 的只读查询（不改既有分区与写入方法）；
+# 钩子与项目 SSH 配置也可由调用方（#60 路由层）自行查询后以参数传入部署引擎，
+# 两个方法供调用方组装 hook_row 与 ssh_config 使用。password/sudo_password 按
+# 库中存储值原样返回（密文口径与解密属 #55/#60 职责，本层不做解密）。
+def get_cd_hook(hook_id: int) -> Optional[Dict[str, Any]]:
+    """查询单个部署钩子行（部署引擎渲染所需权威字段），不存在返回 None。异常向上抛。"""
+    conn = None
+    try:
+        conn = get_conn()
+        with conn.cursor() as cur:
+            cur.execute(
+                "SELECT id,project_id,name,container_name,registry,tag,"
+                "config_extra,webhook_token,created_at FROM cd_hooks "
+                "WHERE id=%s LIMIT 1",
+                (int(hook_id),),
+            )
+            return cur.fetchone()
+    finally:
+        if conn:
+            conn.close()
+
+
+def get_cd_project_server(project_id: int) -> Optional[Dict[str, Any]]:
+    """查询项目目标服务器连接配置（server_ip/ssh_port/username 与凭据存储值）。
+
+    password/sudo_password 按库中存储值原样返回（可能为密文），调用方负责
+    解密与 ssh_config 组装（见模块注释口径）；项目不存在返回 None。异常向上抛。
+    """
+    conn = None
+    try:
+        conn = get_conn()
+        with conn.cursor() as cur:
+            cur.execute(
+                "SELECT id,server_ip,ssh_port,username,password,sudo_password "
+                "FROM cd_projects WHERE id=%s LIMIT 1",
+                (int(project_id),),
+            )
+            return cur.fetchone()
+    finally:
+        if conn:
+            conn.close()
+# ---------------- cd 环境检查（issue #53） ----------------
+# 环境检查执行器（app/services/cd_env_check.py）专用：钩子 + 项目 SSH 配置联查、
+# last_check JSON 回写。只追加不改动上方既有分区；全部 %s 参数化；
+# 密码列按现库原样返回（若存储侧后续落地密文，解密由调用方/存储侧扩展，
+# 本层不做加解密）。
+
+def get_cd_hook_with_project(hook_id: int) -> Optional[Dict[str, Any]]:
+    """联查钩子与其所属项目的目标服务器配置（环境检查执行输入），不存在返回 None。
+
+    返回 {id,project_id,name,container_name,registry,tag,
+          server_ip,ssh_port,username,password,sudo_password}；
+    cd_projects 无对应行（脏数据）同样返回 None（JOIN 不出即视为不存在）。
+    异常向上抛由调用方兜底。
+    """
+    conn = None
+    try:
+        conn = get_conn()
+        with conn.cursor() as cur:
+            cur.execute(
+                "SELECT h.id,h.project_id,h.name,h.container_name,h.registry,h.tag,"
+                "p.server_ip,p.ssh_port,p.username,"
+                "p.password,p.password_enc,p.sudo_password,p.sudo_password_enc "
+                "FROM cd_hooks h JOIN cd_projects p ON p.id=h.project_id "
+                "WHERE h.id=%s LIMIT 1",
+                (int(hook_id),),
+            )
+            return cur.fetchone()
+    finally:
+        if conn:
+            conn.close()
+
+
+def update_cd_hook_last_check(hook_id: int, last_check: Dict[str, Any]) -> bool:
+    """事务内整体覆盖回写钩子 last_check（JSON 列，按钩子 id），返回是否有行受影响。
+
+    last_check 为 dict 时 JSON 序列化（ensure_ascii=False）落库；非 dict 抛
+    ValueError（不落非 JSON 结构）。单事务 UPDATE，异常整体回滚不留半写入；
+    钩子不存在返回 False（rowcount=0）。异常向上抛由服务层兜底。
+    """
+    if not isinstance(last_check, dict):
+        raise ValueError("last_check 必须为 dict（JSON 序列化落库）")
+    payload = json.dumps(last_check, ensure_ascii=False)
+    conn = None
+    try:
+        conn = get_conn()
+        with conn.cursor() as cur:
+            conn.begin()
+            cur.execute(
+                "UPDATE cd_hooks SET last_check=%s WHERE id=%s",
+                (payload, int(hook_id)),
+            )
+            affected = int(cur.rowcount or 0) > 0
+            conn.commit()
+            return affected
+    except Exception:
+        if conn:
+            try:
+                conn.rollback()
+            except Exception:
+                pass
+        raise
+    finally:
+        if conn:
+            conn.close()
+# ---------------- project-cd 项目（issue #55） ----------------
+# 项目 CRUD 数据访问：敏感字段（repo_secret/password/sudo_password）在路由层
+# 经 app.core.crypto Fernet 加密后以密文传入，本层只负责落库/回读/级联删除；
+# name 同父唯一无 DB UNIQUE 约束（迁移口径），由应用层同事务校验兜底。
+# 出参组装与脱敏在路由层完成（本层回传原始行，含密文列）。
+
+_CD_PROJECT_COLUMNS = (
+    "id,folder_id,name,project_type,tech_stack,repo,is_private,"
+    "repo_secret,repo_secret_enc,server_ip,ssh_port,username,"
+    "password,password_enc,sudo_password,sudo_password_enc"
+)
+
+
+
+def get_cd_project_full(project_id: int) -> Optional[Dict[str, Any]]:
+    """按 id 查询单个项目（含密文列与 server 三列），不存在返回 None。异常向上抛。"""
+    conn = None
+    try:
+        conn = get_conn()
+        with conn.cursor() as cur:
+            cur.execute(
+                "SELECT " + _CD_PROJECT_COLUMNS + " FROM cd_projects "
+                "WHERE id=%s LIMIT 1",
+                (int(project_id),),
+            )
+            return cur.fetchone()
+    finally:
+        if conn:
+            conn.close()
+
+
+
+def get_cd_project_by_name(name: str, folder_id: int) -> Optional[Dict[str, Any]]:
+    """同父文件夹重名查询（name + folder_id 精确匹配），存在返回该行。异常向上抛。"""
+    conn = None
+    try:
+        conn = get_conn()
+        with conn.cursor() as cur:
+            cur.execute(
+                "SELECT " + _CD_PROJECT_COLUMNS + " FROM cd_projects "
+                "WHERE name=%s AND folder_id=%s LIMIT 1",
+                (str(name), int(folder_id)),
+            )
+            return cur.fetchone()
+    finally:
+        if conn:
+            conn.close()
+
+
+def create_cd_project(folder_id: int, name: str, project_type: str,
+                      tech_stack: str, repo: str, is_private: bool,
+                      repo_secret: Optional[str], server_ip: str, ssh_port: int,
+                      username: str, password: Optional[str],
+                      sudo_password: Optional[str]) -> Dict[str, Any]:
+    """新建项目：同事务重名检查 + INSERT + 回读，返回完整行（含密文列）。
+
+    重名检查与写入同一事务（InnoDB 默认 REPEATABLE READ，应用层兜底口径与
+    #54 文件夹一致）；tech_stack/repo 以 json.dumps 字符串落 JSON 列；
+    敏感字段为路由层已加密的密文（可空=None）。重名抛 ValueError 由路由层
+    映射 400。异常向上抛。
+    """
+    conn = None
+    try:
+        conn = get_conn()
+        with conn.cursor() as cur:
+            conn.begin()
+            cur.execute(
+                "SELECT id FROM cd_projects WHERE name=%s AND folder_id=%s LIMIT 1",
+                (str(name), int(folder_id)),
+            )
+            if cur.fetchone():
+                conn.rollback()
+                raise ValueError("同级已存在同名项目")
+            # 非空敏感值由路由层 crypto.encrypt_text 加密后传入，故非空即密文（_enc=1）；
+            # 空值落 NULL/空串且标记 0（#57 凭据标记口径）。
+            cur.execute(
+                "INSERT INTO cd_projects "
+                "(folder_id,name,project_type,tech_stack,repo,is_private,"
+                "repo_secret,repo_secret_enc,server_ip,ssh_port,username,"
+                "password,password_enc,sudo_password,sudo_password_enc) "
+                "VALUES (%s,%s,%s,%s,%s,%s,%s,%s,%s,%s,%s,%s,%s,%s,%s)",
+                (int(folder_id), str(name), str(project_type), str(tech_stack),
+                 str(repo), bool(is_private), repo_secret,
+                 1 if repo_secret else 0, (server_ip or "")[:64],
+                 int(ssh_port), (username or "")[:64], password,
+                 1 if password else 0, sudo_password,
+                 1 if sudo_password else 0),
+            )
+            cur.execute(
+                "SELECT " + _CD_PROJECT_COLUMNS + " FROM cd_projects "
+                "WHERE id=%s LIMIT 1",
+                (int(cur.lastrowid),),
+            )
+            row = cur.fetchone()
+            conn.commit()
+            return row
+    except ValueError:
+        if conn:
+            try:
+                conn.rollback()
+            except Exception:
+                pass
+        raise
+    finally:
+        if conn:
+            conn.close()
+
+
+def _lock_cd_hook_uniqueness(cur):
+    """跨进程序列化钩子唯一性写入和项目服务器变更。连接关闭时释放锁。"""
+    cur.execute("SELECT GET_LOCK(CONCAT('cd-hooks:', LEFT(SHA2(DATABASE(), 256), 48)), 30) AS acquired")
+    if (cur.fetchone() or {}).get("acquired") != 1:
+        raise RuntimeError("无法取得钩子唯一性锁")
+
+
+def _check_cd_hook_uniqueness(cur, project_id, name, container_name, exclude=0):
+    cur.execute("SELECT id FROM cd_hooks WHERE project_id=%s AND name=%s AND id<>%s LIMIT 1",
+                (project_id, name, exclude))
+    if cur.fetchone():
+        raise ValueError("钩子名称 name 在项目内已存在")
+    cur.execute(
+        "SELECT h.id FROM cd_hooks h JOIN cd_projects p ON p.id=h.project_id "
+        "JOIN cd_projects t ON t.id=%s WHERE h.container_name=%s AND h.id<>%s "
+        "AND p.server_ip <=> t.server_ip LIMIT 1",
+        (project_id, container_name, exclude))
+    if cur.fetchone():
+        raise ValueError("容器名称 container_name 与同服务器既有钩子冲突")
+
+
+def update_cd_project(project_id: int, updates: Dict[str, Any]) -> Any:
+    """按提交字段增量更新项目并同事务回读（update_role 先例），返回更新后行。
+
+    updates 为「最终值」字典（未提交字段=回读原值，敏感字段空值=回读原密文，
+    组装在路由层完成），可含键：name/folder_id/project_type/tech_stack/repo/
+    is_private/repo_secret/server_ip/ssh_port/username/password/sudo_password；
+    空字典=仅回读。不依赖 UPDATE rowcount 判断存在性（值未变化时为 0），
+    以同事务回读为准；不存在返回 "not_found" 哨兵。异常向上抛。
+    """
+    allowed = {
+        "name": lambda v: str(v),
+        "folder_id": lambda v: int(v),
+        "project_type": lambda v: str(v),
+        "tech_stack": lambda v: str(v),
+        "repo": lambda v: str(v),
+        "is_private": lambda v: bool(v),
+        "repo_secret": lambda v: v,
+        "repo_secret_enc": lambda v: int(v),
+        "server_ip": lambda v: (str(v) or "")[:64],
+        "ssh_port": lambda v: int(v),
+        "username": lambda v: (str(v) or "")[:64],
+        "password": lambda v: v,
+        "password_enc": lambda v: int(v),
+        "sudo_password": lambda v: v,
+        "sudo_password_enc": lambda v: int(v),
+    }
+    sets: List[str] = []
+    params: List[Any] = []
+    for key, value in (updates or {}).items():
+        if key not in allowed:
+            continue
+        sets.append("%s=%%s" % key)
+        params.append(allowed[key](value))
+    conn = None
+    try:
+        conn = get_conn()
+        with conn.cursor() as cur:
+            if "server_ip" in updates:
+                _lock_cd_hook_uniqueness(cur)
+            conn.begin()
+            if "server_ip" in updates:
+                cur.execute(
+                    "SELECT h.id FROM cd_hooks h JOIN cd_hooks other "
+                    "ON other.container_name=h.container_name AND other.id<>h.id "
+                    "JOIN cd_projects p ON p.id=other.project_id "
+                    "WHERE h.project_id=%s AND (p.server_ip <=> %s OR other.project_id=%s) LIMIT 1",
+                    (int(project_id), updates["server_ip"], int(project_id)))
+                if cur.fetchone():
+                    raise ValueError("目标服务器存在同名容器")
+            if sets:
+                cur.execute(
+                    "UPDATE cd_projects SET " + ",".join(sets) + " WHERE id=%s",
+                    tuple(params) + (int(project_id),),
+                )
+            cur.execute(
+                "SELECT " + _CD_PROJECT_COLUMNS + " FROM cd_projects "
+                "WHERE id=%s LIMIT 1",
+                (int(project_id),),
+            )
+            row = cur.fetchone()
+            conn.commit()
+            if not row:
+                return "not_found"
+            return row
+    except ValueError:
+        if conn:
+            conn.rollback()
+        raise
+    except Exception:
+        if conn:
+            try:
+                conn.rollback()
+            except Exception:
+                pass
+        return None
+    finally:
+        if conn:
+            conn.close()
+
+
+def delete_cd_project_cascade(project_id: int) -> Dict[str, int]:
+    """级联删除项目及其钩子/执行记录/日志行（单事务，子表在前），返回逐表删除行数。
+
+    顺序：cd_deployment_logs（经 cd_deployments 关联 project_id）→ cd_deployments
+    → cd_hooks → cd_projects；日志先于执行记录删（依赖 deployment_id 外联），
+    执行记录先于项目删（依赖 project_id/hook_id）。全部同一事务，任一步失败
+    整体回滚。项目不存在时各表均为 0 行、整体空转提交，counts.projects=0
+    由路由层映射 404。异常向上抛。
+    """
+    conn = None
+    try:
+        conn = get_conn()
+        with conn.cursor() as cur:
+            conn.begin()
+            cur.execute(
+                "DELETE FROM cd_deployment_logs WHERE deployment_id IN "
+                "(SELECT id FROM cd_deployments WHERE project_id=%s)",
+                (int(project_id),),
+            )
+            logs = int(cur.rowcount or 0)
+            cur.execute("DELETE FROM cd_deployments WHERE project_id=%s",
+                        (int(project_id),))
+            deployments = int(cur.rowcount or 0)
+            cur.execute("DELETE FROM cd_hooks WHERE project_id=%s",
+                        (int(project_id),))
+            hooks = int(cur.rowcount or 0)
+            cur.execute("DELETE FROM cd_projects WHERE id=%s", (int(project_id),))
+            projects = int(cur.rowcount or 0)
+            conn.commit()
+            return {"projects": projects, "hooks": hooks,
+                    "deployments": deployments, "logs": logs}
+    finally:
+        if conn:
+            conn.close()
+def list_progress_events(project: str = "", limit: int = 50, offset: int = 0
+                         ) -> Tuple[List[Dict[str, Any]], int]:
+    """分页查询进度事件（issue #67，时间倒序），返回 (items, total)。
+
+    project 非空时按项目名精确过滤（idx_progress_project）；排序口径
+    created_at DESC, id DESC（时间倒序，id 为同刻稳定序，与写入顺序一致）；
+    total 为同过滤条件总数（分页用）。limit/offset 边界由路由层校验
+    （limit 1~200、offset≥0），此处仅做防御性钳制。detail 原样返回
+    （JSON 字符串解析在路由层）。异常向上抛，由路由层兜底。
+    """
+    where = "WHERE 1=1"
+    params: List[Any] = []
+    if project:
+        where += " AND project=%s"
+        params.append(str(project)[:128])
+    conn = None
+    try:
+        conn = get_conn()
+        with conn.cursor() as cur:
+            cur.execute(
+                "SELECT COUNT(*) AS n FROM ai_progress_events " + where,
+                tuple(params),
+            )
+            total = int((cur.fetchone() or {}).get("n") or 0)
+            limit_i = max(1, min(int(limit or 50), 200))
+            offset_i = max(0, int(offset or 0))
+            cur.execute(
+                "SELECT id,project,skill,stage,status,detail,created_at "
+                "FROM ai_progress_events " + where +
+                " ORDER BY created_at DESC, id DESC LIMIT %s OFFSET %s",
+                tuple(params) + (limit_i, offset_i),
+            )
+            return cur.fetchall(), total
+    finally:
+        if conn:
+            conn.close()
+
+
+def progress_summary_raw() -> Tuple[List[Dict[str, Any]], List[Dict[str, Any]],
+                                    List[Dict[str, Any]]]:
+    """按项目聚合进度事件的原始行（issue #67），返回 (projects, runnings, all_rows)。
+
+    三条 SQL 拉齐聚合原料，排序口径统一 created_at DESC, id DESC（时间倒序，
+    id 为同刻稳定序），项目组装与去重（current_stage / running 按 skill 取最近 /
+    recent 最近 5 条）在 Python 侧完成：
+
+    - projects：GROUP BY project，取各项目 MAX(created_at) 作 last_event_at
+      （项目按最近活跃倒序，同刻按项目名升序，出参稳定）
+    - runnings：仅 status='running' 行（含 detail 列），供 Python 侧按
+      (project, skill) 去重保留最近一条
+    - all_rows：全部行的轻量列（不含 detail），供 Python 侧取各项目最近一条
+      （current_stage）与最近 5 条（recent），并保证与列表接口同一时间排序口径
+
+    detail 原样返回（JSON 字符串解析在路由层）。异常向上抛，由路由层兜底。
+    """
+    conn = None
+    try:
+        conn = get_conn()
+        with conn.cursor() as cur:
+            cur.execute(
+                "SELECT project, MAX(created_at) AS last_event_at "
+                "FROM ai_progress_events GROUP BY project "
+                "ORDER BY last_event_at DESC, project"
+            )
+            projects = cur.fetchall()
+            cur.execute(
+                "SELECT id,project,skill,stage,detail,created_at "
+                "FROM ai_progress_events WHERE status='running' "
+                "ORDER BY created_at DESC, id DESC"
+            )
+            runnings = cur.fetchall()
+            cur.execute(
+                "SELECT id,project,skill,stage,status,created_at "
+                "FROM ai_progress_events "
+                "ORDER BY created_at DESC, id DESC"
+            )
+            all_rows = cur.fetchall()
+        return projects, runnings, all_rows
+    finally:
+        if conn:
+            conn.close()
+
+
+# ---------------- ai-collab 项目上下文（issue #68） ----------------
+# AI 服务账户按项目名读 cd_projects 全列（含密文列），供 /v1/ai/project-context
+# 出参解密明文凭证；本层回传原始行（含密文），解密与出参组装在路由层。
+# name 同父唯一（#55 口径），跨文件夹可能重名——按 id 升序取首条（稳定口径）。
+
+def get_cd_project_context_by_name(name: str) -> Optional[Dict[str, Any]]:
+    """按项目名查询项目全列（issue #68，含 repo_secret 密文列），不存在返回 None。
+
+    异常向上抛。
+    """
+    conn = None
+    try:
+        conn = get_conn()
+        with conn.cursor() as cur:
+            cur.execute(
+                "SELECT " + _CD_PROJECT_COLUMNS + " FROM cd_projects "
+                "WHERE name=%s ORDER BY id LIMIT 1",
+                (str(name),),
+            )
+            return cur.fetchone()
+    finally:
+        if conn:
+            conn.close()
+
+
+# ---------------- project-cd 钩子 CRUD（issue #57） ----------------
+# 钩子权威字段（registry/tag/container_name）与扩展列 config_extra 的增删改查；
+# webhook_token 由路由层 secrets 生成后传入（48 位十六进制随机，唯一键兜底）；
+# last_check 由 #53 环境检查执行器回写（update_cd_hook_last_check），本区只读；
+# config_extra 的 schema 校验在路由层复用 cd_deployer.parse_config_extra。
+
+_CD_HOOK_COLUMNS = (
+    "id,project_id,name,container_name,registry,tag,"
+    "config_extra,webhook_token,last_check,created_at"
+)
+
+
+def list_cd_hooks_by_project(project_id: int) -> List[Dict[str, Any]]:
+    """查询项目下全部钩子行（含 last_check/config_extra，id 升序），供列表出参。异常向上抛。"""
+    conn = None
+    try:
+        conn = get_conn()
+        with conn.cursor() as cur:
+            cur.execute(
+                "SELECT " + _CD_HOOK_COLUMNS + " FROM cd_hooks "
+                "WHERE project_id=%s ORDER BY id",
+                (int(project_id),),
+            )
+            return list(cur.fetchall())
+    finally:
+        if conn:
+            conn.close()
+
+
+def get_cd_hook_output_row(hook_id: int) -> Optional[Dict[str, Any]]:
+    """查询单个钩子完整行（含 last_check/config_extra，出参组装用），不存在返回 None。异常向上抛。"""
+    conn = None
+    try:
+        conn = get_conn()
+        with conn.cursor() as cur:
+            cur.execute(
+                "SELECT " + _CD_HOOK_COLUMNS + " FROM cd_hooks "
+                "WHERE id=%s LIMIT 1",
+                (int(hook_id),),
+            )
+            return cur.fetchone()
+    finally:
+        if conn:
+            conn.close()
+
+
+def count_cd_hook_name(project_id: int, name: str,
+                       exclude_hook_id: int = 0) -> int:
+    """统计项目内同名钩子数量（name 项目内唯一；exclude_hook_id 更新时排除自身）。异常向上抛。"""
+    conn = None
+    try:
+        conn = get_conn()
+        with conn.cursor() as cur:
+            cur.execute(
+                "SELECT COUNT(*) AS n FROM cd_hooks "
+                "WHERE project_id=%s AND name=%s AND id<>%s",
+                (int(project_id), str(name), int(exclude_hook_id or 0)),
+            )
+            row = cur.fetchone()
+            return int((row or {}).get("n") or 0)
+    finally:
+        if conn:
+            conn.close()
+
+
+def find_cd_hook_container_conflict(container_name: str, project_id: int,
+                                    exclude_hook_id: int = 0) -> Optional[int]:
+    """同服务器维度容器名冲突查询（issue #57 跨项目校验）。
+
+    目标项目与钩子所属项目的 server_ip NULL 安全相等（<=>，含均为 NULL 的脏数据
+    情形）即视为同一目标服务器；无冲突返回 None，冲突返回既有钩子 id。异常向上抛。
+    """
+    conn = None
+    try:
+        conn = get_conn()
+        with conn.cursor() as cur:
+            cur.execute(
+                "SELECT h.id FROM cd_hooks h "
+                "JOIN cd_projects p ON p.id=h.project_id "
+                "JOIN cd_projects t ON t.id=%s "
+                "WHERE h.container_name=%s AND h.id<>%s "
+                "AND p.server_ip <=> t.server_ip LIMIT 1",
+                (int(project_id), str(container_name),
+                 int(exclude_hook_id or 0)),
+            )
+            row = cur.fetchone()
+            return int(row["id"]) if row else None
+    finally:
+        if conn:
+            conn.close()
+
+
+def create_cd_hook(project_id: int, name: str, container_name: str,
+                   registry: str, tag: str, config_extra: Optional[str],
+                   webhook_token: str) -> int:
+    """插入钩子行（单事务），返回新钩子 id；config_extra 可为 None（无扩展项）。
+
+    webhook_token 唯一键冲突原样向上抛（路由层 48 位随机生成，碰撞概率可忽略）。
+    """
+    conn = None
+    try:
+        conn = get_conn()
+        with conn.cursor() as cur:
+            _lock_cd_hook_uniqueness(cur)
+            conn.begin()
+            cur.execute("SELECT id FROM cd_projects WHERE id=%s", (int(project_id),))
+            if not cur.fetchone():
+                raise LookupError("项目不存在")
+            _check_cd_hook_uniqueness(cur, int(project_id), name, container_name)
+            cur.execute(
+                "INSERT INTO cd_hooks (project_id,name,container_name,"
+                "registry,tag,config_extra,webhook_token) "
+                "VALUES (%s,%s,%s,%s,%s,%s,%s)",
+                (int(project_id), str(name), str(container_name),
+                 str(registry), str(tag), config_extra, str(webhook_token)),
+            )
+            hook_id = int(cur.lastrowid)
+            conn.commit()
+            return hook_id
+    except Exception:
+        if conn:
+            conn.rollback()
+        raise
+    finally:
+        if conn:
+            conn.close()
+
+
+def update_cd_hook_fields(hook_id: int, fields: Dict[str, Any]) -> bool:
+    """按白名单局部更新钩子行（name/container_name/registry/tag/config_extra），
+    返回是否有行受影响；fields 为空或全不在白名单返回 False（不发 SQL）。单事务，
+    异常整体回滚。"""
+    allowed = ("name", "container_name", "registry", "tag", "config_extra")
+    items = [(k, v) for k, v in (fields or {}).items() if k in allowed]
+    if not items:
+        return False
+    conn = None
+    try:
+        conn = get_conn()
+        with conn.cursor() as cur:
+            _lock_cd_hook_uniqueness(cur)
+            conn.begin()
+            cur.execute("SELECT project_id, name, container_name FROM cd_hooks WHERE id=%s",
+                        (int(hook_id),))
+            current = cur.fetchone()
+            if not current:
+                raise LookupError("钩子不存在")
+            _check_cd_hook_uniqueness(
+                cur, int(current["project_id"]), fields.get("name", current["name"]),
+                fields.get("container_name", current["container_name"]), int(hook_id))
+            sets = ", ".join(k + "=%s" for k, _ in items)
+            cur.execute(
+                "UPDATE cd_hooks SET " + sets + " WHERE id=%s",
+                tuple(v for _, v in items) + (int(hook_id),),
+            )
+            affected = int(cur.rowcount or 0) > 0
+            conn.commit()
+            return affected
+    except Exception:
+        if conn:
+            conn.rollback()
+        raise
+    finally:
+        if conn:
+            conn.close()
+
+
+def delete_cd_hook(hook_id: int) -> bool:
+    """删除钩子行（部署记录无外键，随钩子保留），返回是否有行受影响。异常向上抛。"""
+    conn = None
+    try:
+        conn = get_conn()
+        with conn.cursor() as cur:
+            conn.begin()
+            cur.execute("DELETE FROM cd_hooks WHERE id=%s", (int(hook_id),))
+            affected = int(cur.rowcount or 0) > 0
+            conn.commit()
+            return affected
+    except Exception:
+        if conn:
+            conn.rollback()
+        raise
+    finally:
+        if conn:
+            conn.close()
+
+
+def reset_cd_hook_webhook_token(hook_id: int, webhook_token: str) -> bool:
+    """重置钩子 webhook_token（旧 token 被覆盖即失效），返回是否有行受影响。异常向上抛。"""
+    conn = None
+    try:
+        conn = get_conn()
+        with conn.cursor() as cur:
+            conn.begin()
+            cur.execute(
+                "UPDATE cd_hooks SET webhook_token=%s WHERE id=%s",
+                (str(webhook_token), int(hook_id)),
+            )
+            affected = int(cur.rowcount or 0) > 0
+            conn.commit()
+            return affected
+    except Exception:
+        if conn:
+            conn.rollback()
+        raise
+    finally:
+        if conn:
+            conn.close()
+
+
+# ---------------- project-cd webhook/手动部署上下文（issue #60） ----------------
+# 联查钩子 + 项目 + 目标服务器凭据（含 #57 的 *_enc 标记）；webhook 按 token、
+# 手动部署按 hook_id。SQL 只在 database.py，解密与出参组装在路由层。
+
+_CD_DEPLOY_COLUMNS = (
+    "h.id,h.project_id,h.name,h.container_name,h.registry,h.tag,"
+    "h.config_extra,h.webhook_token,"
+    "p.name AS project_name,p.server_ip,p.ssh_port,p.username,"
+    "p.password,p.password_enc,p.sudo_password,p.sudo_password_enc"
+)
+
+
+def get_cd_deploy_context_by_token(webhook_token: str
+                                   ) -> Optional[Dict[str, Any]]:
+    """按 webhook_token 查钩子与项目服务器配置；token 无效返回 None。异常向上抛。"""
+    conn = None
+    try:
+        conn = get_conn()
+        with conn.cursor() as cur:
+            cur.execute(
+                "SELECT " + _CD_DEPLOY_COLUMNS + " FROM cd_hooks h "
+                "JOIN cd_projects p ON p.id=h.project_id "
+                "WHERE h.webhook_token=%s LIMIT 1",
+                (str(webhook_token),),
+            )
+            return cur.fetchone()
+    finally:
+        if conn:
+            conn.close()
+
+
+def get_cd_deploy_context_by_hook(hook_id: int) -> Optional[Dict[str, Any]]:
+    """按 hook_id 查钩子与项目服务器配置；钩子不存在返回 None。异常向上抛。"""
+    conn = None
+    try:
+        conn = get_conn()
+        with conn.cursor() as cur:
+            cur.execute(
+                "SELECT " + _CD_DEPLOY_COLUMNS + " FROM cd_hooks h "
+                "JOIN cd_projects p ON p.id=h.project_id "
+                "WHERE h.id=%s LIMIT 1",
+                (int(hook_id),),
+            )
+            return cur.fetchone()
+    finally:
+        if conn:
+            conn.close()
+

@@ -2,12 +2,37 @@
 """v1 路由汇总：挂载到 FastAPI 应用"""
 from fastapi import APIRouter
 
-from . import admin, analyze, auth, events, info, web
+from . import admin, ai_chat, ai_chat_ws, ai_admin, ai_context, assistant, auth, cd, cd_hooks, cd_server, events, info, notifications, permissions, progress, roles, users, web
 
 api_router = APIRouter()
 api_router.include_router(info.router)
 api_router.include_router(auth.router)
-api_router.include_router(analyze.router)
+api_router.include_router(assistant.router)
 api_router.include_router(admin.router)
+api_router.include_router(ai_admin.router)
+# issue #68：AI 项目上下文（仓库凭证下发，单段追加挂载）
+api_router.include_router(ai_context.router)
+api_router.include_router(users.router)
+api_router.include_router(roles.router)
+api_router.include_router(permissions.router)
 api_router.include_router(events.router)
+api_router.include_router(ai_chat_ws.router)
+api_router.include_router(ai_chat.router)
+api_router.include_router(notifications.router)
+api_router.include_router(cd.router)
+api_router.include_router(cd_server.router)
+# issue #57：钩子 CRUD 与 webhook 生成（单段追加挂载）
+api_router.include_router(cd_hooks.router)
+api_router.include_router(progress.router)
 api_router.include_router(web.router)
+
+# issue #61：执行记录/日志查询与 SSE 流（单段追加挂载）
+from . import cd_exec  # noqa: E402
+api_router.include_router(cd_exec.router)
+
+
+# issue #60：webhook 受理与手动部署（追加挂载）
+from . import cd_webhook  # noqa: E402
+
+api_router.include_router(cd_webhook.router)
+

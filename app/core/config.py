@@ -18,9 +18,31 @@ OPENCODE_BIN = os.path.expanduser("~/.opencode/bin/opencode")  # 默认值，实
 
 
 def load_config() -> Dict[str, Any]:
-    """读取 config.json（整个后端统一从此处加载配置）"""
+    """读取 config.json（整个后端统一从此处加载配置）
+
+    容器化部署时可用环境变量覆盖 database 段：
+    DB_HOST / DB_PORT / DB_USER / DB_PASSWORD / DB_NAME
+    """
     with open(CONFIG_PATH, encoding="utf-8") as f:
-        return json.load(f)
+        cfg = json.load(f)
+    _apply_env_overrides(cfg)
+    return cfg
+
+
+def _apply_env_overrides(cfg: Dict[str, Any]) -> None:
+    """用环境变量覆盖配置（仅覆盖存在的变量，未设置时保持 config.json 原值）"""
+    db = cfg.setdefault("database", {})
+    env_map = {
+        "DB_HOST": "host",
+        "DB_PORT": "port",
+        "DB_USER": "user",
+        "DB_PASSWORD": "password",
+        "DB_NAME": "database",
+    }
+    for env_key, cfg_key in env_map.items():
+        value = os.environ.get(env_key)
+        if value is not None and value != "":
+            db[cfg_key] = int(value) if cfg_key == "port" else value
 
 
 def load_auth_config() -> Dict[str, Any]:
