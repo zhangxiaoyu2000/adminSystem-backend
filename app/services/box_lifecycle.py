@@ -15,12 +15,14 @@
 """
 import logging
 import os
+import time
 import uuid
 from typing import Any, Dict, Optional
 
 from app.core.config import load_config
 from app.db import database as db
-from app.services import box_manifest, box_token, host_agent_hub, host_scheduler
+from app.services import (box_channel, box_manifest, box_token,
+                          host_agent_hub, host_scheduler)
 
 logger = logging.getLogger(__name__)
 
@@ -112,6 +114,23 @@ def _create_args(project_id: int, box_id: str, generation: int,
             "start_period_sec": 30,
         },
     }
+
+
+def _wait_box_ready(box_id: str, manifest_version: int,
+                    timeout: float = 60.0) -> Dict[str, Any]:
+    """等待新盒在 box 通道完成 hello 并 applied 新版本 manifest_ack。"""
+    deadline = time.time() + float(timeout)
+    while time.time() < deadline:
+        ack = box_channel.HUB.manifest_ack(box_id)
+        if (box_channel.HUB.online(box_id)
+                and int(ack.get("manifest_version") or 0) == int(manifest_version)
+                and str(ack.get("status") or "") == "applied"):
+            return ack
+        time.sleep(0.1)
+    err = BoxLifecycleError(
+        "新盒子未在 %.0fs 内完成 box.hello + box.manifest_ack" % float(timeout))
+    err.code = "BOX_NOT_READY"
+    raise err
 
 
 def _project_lock(project_id: int):
@@ -275,13 +294,19 @@ def migrate(box_id: str, target_host_id: Optional[str] = None) -> Dict[str, Any]
     lock = _project_lock(project_id)
     reservation = None
     target = ""
-    generation = _generation(box) + 1
+    generation = 0
+    old_generation = 0
+    old_host = ""
+    old_state = "running"
     new_created = False
     try:
         box = _require_box(box_id)
         if str(box.get("state")) != "running":
             raise BoxConflict("仅 running 盒子可迁移")
         old_host = box["host_id"]
+        old_generation = _generation(box)
+        old_state = str(box.get("state") or "running")
+        generation = old_generation + 1
         reservation = host_scheduler.reserve_host(
             memory_mb=int(box.get("memory_mb") or 4096),
             cpu_cores=float(box.get("cpu_cores") or 2),
@@ -289,22 +314,27 @@ def migrate(box_id: str, target_host_id: Optional[str] = None) -> Dict[str, Any]
             project_id=project_id, host_id=target_host_id,
             exclude_host_id=old_host)
         target = reservation["host_id"]
-        box_manifest.generate_manifest(
+        manifest = box_manifest.generate_manifest(
             project_id, box_id,
             resource_profile={"memory_mb": int(box.get("memory_mb") or 4096),
                               "cpu_cores": float(box.get("cpu_cores") or 2),
                               "disk_gb": int(box.get("disk_gb") or 10)})
+        # 先推进 generation/host 到新代次：新 token 立即可用，旧 token 立即失效
+        db.update_box_fields(box_id, {"state": "migrating",
+                                      "host_id": target,
+                                      "generation": generation})
         token = box_token.issue_box_token(box_id, project_id, generation)
         args = _create_args(project_id, box_id, generation,
                             int(box.get("memory_mb") or 4096),
                             float(box.get("cpu_cores") or 2),
                             int(box.get("disk_gb") or 10), token)
-        db.update_box_fields(box_id, {"state": "migrating"})
         _command(old_host, "box.migrate_prepare", {
             "box_id": box_id, "generation": generation,
             "target_host_id": target}, DESTROY_TIMEOUT)
         _command(target, "box.create", args, CREATE_TIMEOUT)
         new_created = True
+        # 等新盒通过 box 通道 hello 并 applied 新 manifest 后再 finalize
+        _wait_box_ready(box_id, int(manifest["manifest_version"]))
         # 04 §5.11：迁移完成保留旧卷（remove_volume=false），便于回滚；
         # 旧卷/旧预占回收由 #123 盒子管理接口处理。
         _command(old_host, "box.migrate_finalize", {
@@ -327,9 +357,17 @@ def migrate(box_id: str, target_host_id: Optional[str] = None) -> Dict[str, Any]
                     DESTROY_TIMEOUT)
             except Exception:  # noqa: BLE001
                 logger.exception("cleanup migrated box failed: %s", box_id)
-        db.update_box_fields(box_id, {"state": "failed"})
-        db.update_cd_project_runtime(project_id, "failed",
-                                     box.get("host_id"), box_id, generation)
+        if old_generation:
+            # 回滚到旧代次/主机，旧 token 恢复有效，避免迁移失败后盒子失联
+            db.update_box_fields(box_id, {
+                "state": old_state or "running", "host_id": old_host,
+                "generation": old_generation})
+            db.update_cd_project_runtime(project_id, "running", old_host,
+                                         box_id, old_generation)
+        else:
+            db.update_box_fields(box_id, {"state": "failed"})
+            db.update_cd_project_runtime(project_id, "failed",
+                                         box.get("host_id"), box_id, generation)
         if reservation:
             host_scheduler.release(reservation["reservation_id"])
         if isinstance(exc, BoxLifecycleError):

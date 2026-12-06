@@ -53,6 +53,21 @@ class LifecycleUnitTest(unittest.TestCase):
             with self.assertRaises(box_lifecycle.BoxConflict):
                 box_lifecycle.pause("b1")
 
+    def test_wait_box_ready_timeout(self):
+        with mock.patch.object(box_lifecycle.box_channel.HUB, "online",
+                               return_value=False):
+            with self.assertRaises(box_lifecycle.BoxLifecycleError):
+                box_lifecycle._wait_box_ready("b1", 2, timeout=0.05)
+
+    def test_wait_box_ready_ack(self):
+        ack = {"manifest_version": 2, "status": "applied"}
+        with mock.patch.object(box_lifecycle.box_channel.HUB, "online",
+                               return_value=True), \
+                mock.patch.object(box_lifecycle.box_channel.HUB, "manifest_ack",
+                                  return_value=ack):
+            self.assertEqual(
+                box_lifecycle._wait_box_ready("b1", 2, timeout=0.5), ack)
+
     def test_destroy_increments_generation(self):
         box = {"box_id": "b1", "host_id": "h1", "project_id": 1,
                "state": "running", "generation": 2}
