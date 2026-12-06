@@ -25,7 +25,7 @@ STAGES = ("requirement", "develop", "review", "merge", "done", "failed")
 STATUSES = ("started", "running", "finished", "failed")
 
 
-@router.post("/progress", response_model=ProgressPushResponse, tags=["progress"])
+@router.post("/v1/progress", response_model=ProgressPushResponse, tags=["progress"])
 async def push_progress(request: Request, payload: ProgressPushRequest,
                         user: Dict[str, Any] = Depends(
                             require_permission("progress:write"))):

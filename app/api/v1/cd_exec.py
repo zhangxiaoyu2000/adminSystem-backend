@@ -115,7 +115,7 @@ def _execution_item(row: Dict[str, Any]) -> Dict[str, Any]:
     }
 
 
-@router.get("/cd/projects/{project_id}/executions",
+@router.get("/v1/cd/projects/{project_id}/executions",
             response_model=CdExecutionListResponse, tags=["cd"])
 async def list_project_executions(
     request: Request, project_id: int,
@@ -156,7 +156,7 @@ async def list_project_executions(
     return {"total": int(total), "items": [_execution_item(r) for r in items or []]}
 
 
-@router.get("/cd/executions/{execution_id}", response_model=CdExecutionDetail, tags=["cd"])
+@router.get("/v1/cd/executions/{execution_id}", response_model=CdExecutionDetail, tags=["cd"])
 async def get_execution_detail_route(
     request: Request, execution_id: int,
     user: Dict[str, Any] = Depends(require_permission("cd:manage")),
@@ -177,7 +177,7 @@ async def get_execution_detail_route(
     return item
 
 
-@router.get("/cd/executions/{execution_id}/logs",
+@router.get("/v1/cd/executions/{execution_id}/logs",
             response_model=List[CdExecutionLogItem], tags=["cd"])
 async def list_execution_logs_route(
     request: Request, execution_id: int,
@@ -213,7 +213,7 @@ async def list_execution_logs_route(
     } for r in rows or []]
 
 
-@router.get("/cd/executions/{execution_id}/stream", tags=["cd"])
+@router.get("/v1/cd/executions/{execution_id}/stream", tags=["cd"])
 async def stream_execution(
     request: Request, execution_id: int,
     user: Dict[str, Any] = Depends(require_permission("cd:manage")),
