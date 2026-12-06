@@ -1,4 +1,4 @@
-# -*- coding: utf-8 -*-
+﻿# -*- coding: utf-8 -*-
 """盒子 WebSocket 通道与状态入库（issue #124 / 05 §2~§5）。
 
 - `/box/v1/ws`：Bearer `box_token` 认证；连接后 5s 内 `box.hello` → 平台回
@@ -31,6 +31,10 @@ DEFAULT_COMMAND_TIMEOUT = 60.0
 IDEMPOTENCY_TTL_SEC = 24 * 3600
 CONTRACT_VERSION = "1.0"
 
+ROLE_KEYS = {
+    "requirement_analyst", "frontend_dev", "backend_dev", "code_reviewer",
+    "release_manager",
+}
 ROLE_STATES = {
     "listening", "analyzing", "waiting_confirmation", "planning", "developing",
     "waiting_pr", "reviewing", "waiting_merge", "releasing", "released",
@@ -232,8 +236,37 @@ class BoxChannelHub:
         if not ftype:
             return error_frame("INVALID_REQUEST", "帧格式无效：type 不能为空",
                                incoming.get("id"))
+        if not isinstance(incoming.get("id"), str) or not incoming.get("id"):
+            return error_frame("INVALID_REQUEST", "帧格式无效：id 不能为空")
+        if not isinstance(incoming.get("ts"), str) or not incoming.get("ts"):
+            return error_frame("INVALID_REQUEST", "帧格式无效：ts 不能为空",
+                               incoming.get("id"))
+        unknown = set(incoming) - {"v", "type", "id", "ts", "payload"}
+        if unknown:
+            return error_frame("INVALID_REQUEST",
+                               "未知字段: %s" % ",".join(sorted(unknown)),
+                               incoming.get("id"))
         payload = incoming.get("payload")
         payload = payload if isinstance(payload, dict) else {}
+        allowed = {
+            "box.heartbeat": {"box_id", "project_id", "generation",
+                              "manifest_version", "cpu_percent",
+                              "memory_used_mb", "disk_used_gb", "roles"},
+            "box.manifest_ack": {"box_id", "manifest_version", "status",
+                                 "applied_roles", "errors"},
+            "role.state_changed": {"role", "repo_id", "session_id", "previous",
+                                   "state", "issue", "pr", "message",
+                                   "updated_at"},
+            "progress.report": {"project_id", "role", "repo_id", "stage",
+                                "status", "issue", "pr", "message", "detail"},
+            "result": {"action", "status", "data", "error"},
+        }.get(ftype)
+        if allowed is not None:
+            extra = set(payload) - allowed
+            if extra:
+                return error_frame("INVALID_REQUEST",
+                                   "payload 未知字段: %s" % ",".join(sorted(extra)),
+                                   incoming.get("id"))
         with self._lock:
             self._last_seen[str(box_id)] = _now()
         try:
@@ -293,6 +326,10 @@ class BoxChannelHub:
         db.update_box_heartbeat(box_id, payload)
         for item in roles:
             self._upsert_role(box_id, payload.get("project_id"), item)
+        # 本次未上报的角色置 finished（避免角色停止后仍显示旧状态）
+        db.reconcile_agent_states(
+            int(payload["project_id"]),
+            [(item.get("role"), item.get("repo_id")) for item in roles])
 
     def _handle_manifest_ack(self, box_id: str, payload: Dict[str, Any]) -> None:
         if str(payload.get("box_id") or "") != str(box_id):
@@ -311,11 +348,19 @@ class BoxChannelHub:
         logger.info("box.manifest_ack: %s v%s %s", box_id,
                     payload.get("manifest_version"), status)
 
-    def _validate_role_state(self, item: Any) -> None:
+    def _validate_role_state(self, item: Any, allow_previous: bool = False) -> None:
         if not isinstance(item, dict):
             raise BoxInvalidRequest("RoleState 必须为对象")
-        if not str(item.get("role") or ""):
-            raise BoxInvalidRequest("RoleState.role 不能为空")
+        allowed = {"role", "repo_id", "session_id", "state", "issue", "pr",
+                   "message", "updated_at"}
+        if allow_previous:
+            allowed.add("previous")
+        extra = set(item) - allowed
+        if extra:
+            raise BoxInvalidRequest("RoleState 未知字段: %s"
+                                    % ",".join(sorted(extra)))
+        if str(item.get("role") or "") not in ROLE_KEYS:
+            raise BoxInvalidRequest("RoleState.role 非法: %s" % item.get("role"))
         if str(item.get("state") or "") not in ROLE_STATES:
             raise BoxInvalidRequest("RoleState.state 非法: %s" % item.get("state"))
         if not _optional_int(item.get("repo_id")):
@@ -330,7 +375,7 @@ class BoxChannelHub:
             raise BoxInvalidRequest("RoleState.message 必须为字符串")
 
     def _handle_role_state(self, box_id: str, payload: Dict[str, Any]) -> None:
-        self._validate_role_state(payload)
+        self._validate_role_state(payload, allow_previous=True)
         previous = payload.get("previous")
         if previous is not None and str(previous) not in ROLE_STATES:
             raise BoxInvalidRequest("previous 状态非法: %s" % previous)
@@ -353,8 +398,8 @@ class BoxChannelHub:
         box = db.get_box(box_id) or {}
         if int(payload["project_id"]) != int(box.get("project_id") or 0):
             raise BoxInvalidRequest("project_id 与盒子不匹配")
-        if not str(payload.get("role") or ""):
-            raise BoxInvalidRequest("role 不能为空")
+        if str(payload.get("role") or "") not in ROLE_KEYS:
+            raise BoxInvalidRequest("role 非法: %s" % payload.get("role"))
         if not _optional_int(payload.get("repo_id")):
             raise BoxInvalidRequest("repo_id 必须为整数或 null")
         if str(payload.get("stage") or "") not in PROGRESS_STAGES:
@@ -486,6 +531,10 @@ class BoxChannelHub:
                 loop = self._loops.pop(box_id, None)
                 self._last_seen.pop(box_id, None)
                 self._hello.pop(box_id, None)
+                try:
+                    db.mark_box_offline(box_id, "heartbeat_timeout")
+                except Exception:  # noqa: BLE001
+                    logger.exception("mark box offline failed: %s", box_id)
                 if ws is not None and loop is not None:
                     try:
                         asyncio.run_coroutine_threadsafe(ws.close(code=4002), loop)

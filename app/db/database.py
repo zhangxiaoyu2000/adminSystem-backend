@@ -4151,7 +4151,10 @@ def get_latest_box_manifest(box_id: str) -> Optional[Dict[str, Any]]:
 def upsert_agent_state(project_id: int, role: str, repo_id: Any,
                        session_id: str, state: str, issue: Any, pr: Any,
                        message: str) -> int:
-    """按 (project_id, role, repo_id, session_id) 更新或插入 agent_states，返回行 id。"""
+    """按 (project_id, role, repo_id) 更新或插入 agent_states，返回行 id。
+
+    session_id 是可变字段：会话重启只更新同一角色行，不新增重复行。
+    """
     conn = None
     try:
         conn = get_conn()
@@ -4159,11 +4162,9 @@ def upsert_agent_state(project_id: int, role: str, repo_id: Any,
             conn.begin()
             cur.execute(
                 "SELECT id FROM agent_states WHERE project_id=%s AND role=%s "
-                "AND COALESCE(repo_id,'')=%s AND COALESCE(session_id,'')=%s "
-                "ORDER BY id DESC LIMIT 1",
+                "AND COALESCE(repo_id,'')=%s ORDER BY id DESC LIMIT 1",
                 (int(project_id), str(role)[:64],
-                 "" if repo_id is None else str(repo_id),
-                 str(session_id or "")[:64]))
+                 "" if repo_id is None else str(repo_id)))
             row = cur.fetchone()
             repo_text = None if repo_id is None else str(repo_id)[:64]
             issue_text = None if issue is None else str(issue)[:32]
@@ -4197,17 +4198,101 @@ def upsert_agent_state(project_id: int, role: str, repo_id: Any,
             conn.close()
 
 
+def reconcile_agent_states(project_id: int, active: Any) -> int:
+    """把本次 heartbeat 未出现的角色置 finished，返回受影响行数。
+
+    active: iterable[(role, repo_id)]，repo_id 可为 None。
+    """
+    keys = {(str(role or "")[:64], "" if repo is None else str(repo)[:64])
+            for role, repo in (active or [])}
+    conn = None
+    try:
+        conn = get_conn()
+        with conn.cursor() as cur:
+            conn.begin()
+            cur.execute(
+                "SELECT id,role,COALESCE(repo_id,'') AS repo_id FROM agent_states "
+                "WHERE project_id=%s", (int(project_id),))
+            rows = cur.fetchall() or []
+            stale = [int(row["id"]) for row in rows
+                     if (str(row.get("role") or ""), str(row.get("repo_id") or ""))
+                     not in keys]
+            if stale:
+                placeholders = ",".join(["%s"] * len(stale))
+                cur.execute(
+                    "UPDATE agent_states SET state='finished',"
+                    "message='heartbeat 未上报角色已置 finished' "
+                    "WHERE id IN (" + placeholders + ")", tuple(stale))
+            conn.commit()
+            return len(stale)
+    except Exception:
+        if conn:
+            try:
+                conn.rollback()
+            except Exception:
+                pass
+        raise
+    finally:
+        if conn:
+            conn.close()
+
+
 def list_agent_states(project_id: int) -> List[Dict[str, Any]]:
-    """项目全部角色状态（role 升序），供 agent-states 查询接口。"""
+    """项目角色当前状态（每个 role+repo 仅最新一行，role 升序）。"""
     conn = None
     try:
         conn = get_conn()
         with conn.cursor() as cur:
             cur.execute(
-                "SELECT role,repo_id,session_id,state,issue,pr,message,updated_at "
-                "FROM agent_states WHERE project_id=%s ORDER BY role, id",
-                (int(project_id),))
+                "SELECT a.role,a.repo_id,a.session_id,a.state,a.issue,a.pr,"
+                "a.message,a.updated_at FROM agent_states a JOIN ("
+                "SELECT MAX(id) AS id FROM agent_states WHERE project_id=%s "
+                "GROUP BY role, COALESCE(repo_id,'')) t ON a.id=t.id "
+                "ORDER BY a.role, a.id", (int(project_id),))
             return cur.fetchall()
+    finally:
+        if conn:
+            conn.close()
+
+
+def mark_box_offline(box_id: str, reason: str = "heartbeat_timeout") -> bool:
+    """心跳超时：boxes.state=offline、项目 status=offline、写 box.state_changed。"""
+    conn = None
+    try:
+        conn = get_conn()
+        with conn.cursor() as cur:
+            conn.begin()
+            cur.execute("SELECT project_id,state FROM boxes WHERE box_id=%s "
+                        "FOR UPDATE", (str(box_id),))
+            row = cur.fetchone()
+            if not row:
+                conn.rollback()
+                return False
+            project_id = int(row.get("project_id") or 0)
+            previous = str(row.get("state") or "")
+            cur.execute("UPDATE boxes SET state='offline' WHERE box_id=%s",
+                        (str(box_id),))
+            if project_id:
+                cur.execute("UPDATE cd_projects SET status='offline' WHERE id=%s",
+                            (project_id,))
+            payload = json.dumps({
+                "box_id": str(box_id), "project_id": project_id,
+                "previous": previous, "state": "offline",
+                "reason": str(reason or "heartbeat_timeout"),
+                "occurred_at": datetime.utcnow().strftime("%Y-%m-%dT%H:%M:%SZ"),
+            }, ensure_ascii=False)
+            cur.execute(
+                "INSERT INTO outbox_events (event_type,payload,status) "
+                "VALUES ('box.state_changed',%s,'pending')", (payload,))
+            conn.commit()
+            return True
+    except Exception:
+        if conn:
+            try:
+                conn.rollback()
+            except Exception:
+                pass
+        raise
     finally:
         if conn:
             conn.close()
@@ -4228,14 +4313,13 @@ def insert_box_progress_event(project_id: int, role: str, repo_id: Any,
         conn = get_conn()
         with conn.cursor() as cur:
             conn.begin()
-            cur.execute(
-                "DELETE FROM ai_progress_events "
-                "WHERE created_at < DATE_SUB(NOW(), INTERVAL 90 DAY)")
+            # 盒子进度只用 source='box' + role 列表达；skill 留空避免污染
+            # 现有进度卡片的 skill 枚举（合并出参口径由 #121 统一）。
             cur.execute(
                 "INSERT INTO ai_progress_events (project_id,project_name,skill,"
                 "stage,status,detail,source,role,repo_id,issue,pr,created_at) "
-                "VALUES (%s,%s,%s,%s,%s,%s,'box',%s,%s,%s,%s,NOW())",
-                (int(project_id), project_name, str(role)[:64],
+                "VALUES (%s,%s,'',%s,%s,%s,'box',%s,%s,%s,%s,NOW())",
+                (int(project_id), project_name,
                  str(stage)[:32], str(status_val)[:32],
                  json.dumps(payload, ensure_ascii=False)[:60000],
                  str(role)[:64],

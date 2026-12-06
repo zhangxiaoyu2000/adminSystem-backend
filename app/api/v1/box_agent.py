@@ -103,6 +103,8 @@ async def box_ws(websocket: WebSocket):
         if manifest is None:
             await websocket.send_json(box_channel.error_frame(
                 "NOT_FOUND", "盒子没有可用 manifest"))
+            await websocket.close(code=1011)
+            return
         else:
             await websocket.send_json(box_channel.manifest_frame(manifest))
 
