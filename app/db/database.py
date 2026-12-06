@@ -2651,7 +2651,8 @@ def create_cd_project(folder_id: int, name: str, project_type: str,
                       tech_stack: str, repo: str, is_private: bool,
                       repo_secret: Optional[str], server_ip: str, ssh_port: int,
                       username: str, password: Optional[str],
-                      sudo_password: Optional[str]) -> Dict[str, Any]:
+                      sudo_password: Optional[str],
+                      resource_json: Optional[str] = None) -> Dict[str, Any]:
     """新建项目：同事务重名检查 + INSERT + 回读，返回完整行（含密文列）。
 
     重名检查与写入同一事务（InnoDB 默认 REPEATABLE READ，应用层兜底口径与
@@ -2677,14 +2678,14 @@ def create_cd_project(folder_id: int, name: str, project_type: str,
                 "INSERT INTO cd_projects "
                 "(folder_id,name,project_type,tech_stack,repo,is_private,"
                 "repo_secret,repo_secret_enc,server_ip,ssh_port,username,"
-                "password,password_enc,sudo_password,sudo_password_enc) "
-                "VALUES (%s,%s,%s,%s,%s,%s,%s,%s,%s,%s,%s,%s,%s,%s,%s)",
+                "password,password_enc,sudo_password,sudo_password_enc,resource) "
+                "VALUES (%s,%s,%s,%s,%s,%s,%s,%s,%s,%s,%s,%s,%s,%s,%s,%s)",
                 (int(folder_id), str(name), str(project_type), str(tech_stack),
                  str(repo), bool(is_private), repo_secret,
                  1 if repo_secret else 0, (server_ip or "")[:64],
                  int(ssh_port), (username or "")[:64], password,
                  1 if password else 0, sudo_password,
-                 1 if sudo_password else 0),
+                 1 if sudo_password else 0, resource_json),
             )
             cur.execute(
                 "SELECT " + _CD_PROJECT_COLUMNS + " FROM cd_projects "
@@ -4891,6 +4892,23 @@ def upsert_pr_snapshot(repo_key: str, number: int, title: str, state: str,
             except Exception:
                 pass
         raise
+    finally:
+        if conn:
+            conn.close()
+
+
+# ---------------- 项目生命周期（issue #122 / contracts-api 三） ----------------
+
+def get_project_runtime(project_id: int) -> Optional[Dict[str, Any]]:
+    """项目运行时字段（状态/主机/盒子/代次）。"""
+    conn = None
+    try:
+        conn = get_conn()
+        with conn.cursor() as cur:
+            cur.execute(
+                "SELECT id,name,status,host_id,box_id,generation,resource "
+                "FROM cd_projects WHERE id=%s LIMIT 1", (int(project_id),))
+            return cur.fetchone()
     finally:
         if conn:
             conn.close()

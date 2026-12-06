@@ -207,7 +207,7 @@ def create(project_id: int, memory_mb: int = 4096, cpu_cores: float = 2,
         if isinstance(exc, BoxLifecycleError):
             raise
         err = BoxLifecycleError("盒子创建失败: %s" % exc)
-        err.code = "BOX_FAILED"
+        err.code = str(getattr(exc, "code", "") or "BOX_FAILED")
         raise err
     finally:
         _unlock(project_id, lock)
@@ -375,7 +375,7 @@ def migrate(box_id: str, target_host_id: Optional[str] = None) -> Dict[str, Any]
         if isinstance(exc, BoxLifecycleError):
             raise
         err = BoxLifecycleError("盒子迁移失败: %s" % exc)
-        err.code = "BOX_FAILED"
+        err.code = str(getattr(exc, "code", "") or "BOX_FAILED")
         raise err
     finally:
         _unlock(project_id, lock)
