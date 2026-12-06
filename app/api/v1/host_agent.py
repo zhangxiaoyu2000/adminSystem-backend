@@ -10,17 +10,20 @@ POST /agent/v1/register（bootstrap_token 鉴权，注册阶段不走 mTLS）：
 - 注册即落 hosts（status=online），同名 host_name 复用 host_id 并吊销旧证书；
 - 响应包 `{ok, contract_version, request_id, data|error}`（agent 通道统一封装）。
 """
+import asyncio
+import base64
+import logging
 import secrets
 import uuid
 from typing import Any, Dict, Optional
 
-from fastapi import APIRouter, Request
+from fastapi import APIRouter, Request, WebSocket, WebSocketDisconnect
 from fastapi.responses import JSONResponse
 
 from app.core.config import load_config
 from app.db import database as db
 from app.models.schemas import HostRegisterRequest
-from app.services import host_ca
+from app.services import host_agent_hub, host_ca
 
 router = APIRouter()
 
@@ -139,3 +142,103 @@ async def register_host(payload: HostRegisterRequest, request: Request):
         "platform_ws_url": _platform_ws_url(request),
         "heartbeat_interval_sec": HEARTBEAT_INTERVAL_SEC,
     })
+
+
+# ---------------- host-agent WS 通道（issue #117） ----------------
+logger = logging.getLogger("host_agent_ws")
+
+
+def _extract_client_cert(websocket: WebSocket) -> Optional[str]:
+    """取客户端证书：X-Client-Cert（PEM）> X-Client-Cert-B64 > ASGI tls 扩展。"""
+    raw = websocket.headers.get("x-client-cert")
+    if raw and "BEGIN CERTIFICATE" in raw:
+        return raw
+    raw_b64 = websocket.headers.get("x-client-cert-b64")
+    if raw_b64:
+        try:
+            decoded = base64.b64decode(raw_b64).decode("utf-8")
+            if "BEGIN CERTIFICATE" in decoded:
+                return decoded
+        except Exception:
+            return None
+    tls = (websocket.scope.get("extensions") or {}).get("tls") or {}
+    chain = tls.get("client_cert_chain")
+    if chain:
+        first = chain[0] if isinstance(chain, (list, tuple)) else chain
+        if isinstance(first, bytes):
+            first = first.decode("utf-8", "replace")
+        if isinstance(first, str) and "BEGIN CERTIFICATE" in first:
+            return first
+    return None
+
+
+async def _ws_reject(websocket: WebSocket, message: str,
+                     code: int = 4002) -> None:
+    """握手拒绝：连接已 accept，回 error 帧并关闭（便于客户端读取原因）。"""
+    try:
+        await websocket.send_json(host_agent_hub._frame(
+            "error", {"code": "UNAUTHORIZED", "message": message}))
+        await websocket.close(code=code)
+    except Exception:
+        pass
+
+
+@router.websocket("/agent/v1/ws")
+async def host_agent_ws(websocket: WebSocket):
+    """host-agent 长连接：mTLS 证书校验 → 5s 内 hello → welcome → 帧循环。
+
+    客户端证书来源：TLS 终止层转发的 X-Client-Cert(-B64) 头或 ASGI tls 扩展；
+    证书必须由平台 CA 签发、未过期/未吊销，hello.payload.host_id 必须等于证书 CN。
+    """
+    await websocket.accept()
+    cert_pem = _extract_client_cert(websocket)
+    if not cert_pem:
+        await _ws_reject(websocket, "缺少客户端证书")
+        return
+    try:
+        cert_info = host_ca.verify_client_certificate(cert_pem)
+    except ValueError as exc:
+        await _ws_reject(websocket, str(exc))
+        return
+
+    try:
+        hello = await asyncio.wait_for(websocket.receive_json(),
+                                       timeout=host_agent_hub.HEARTBEAT_INTERVAL_SEC / 3)
+    except Exception:
+        await _ws_reject(websocket, "hello 超时（5s）")
+        return
+    if not isinstance(hello, dict) or hello.get("type") != "hello":
+        await _ws_reject(websocket, "首帧必须为 hello")
+        return
+    payload = hello.get("payload") if isinstance(hello.get("payload"), dict) else {}
+    host_id = str(payload.get("host_id") or "")
+    if not host_id or host_id != cert_info.get("host_id"):
+        await _ws_reject(websocket, "host_id 与证书 CN 不一致")
+        return
+    if not db.get_host(host_id):
+        await _ws_reject(websocket, "主机未注册: %s" % host_id)
+        return
+
+    try:
+        db.update_host_heartbeat(host_id, {})
+    except Exception:  # noqa: BLE001 心跳写失败不阻断连接
+        logger.exception("mark host online failed: %s", host_id)
+    await host_agent_hub.HUB.join(host_id, websocket)
+    await websocket.send_json(host_agent_hub._frame("welcome", {
+        "contract_version": host_agent_hub.CONTRACT_VERSION,
+        "heartbeat_interval_sec": host_agent_hub.HEARTBEAT_INTERVAL_SEC,
+        "offline_timeout_sec": host_agent_hub.HEARTBEAT_TIMEOUT_SEC,
+    }, hello.get("id")))
+    try:
+        while True:
+            frame = await websocket.receive_json()
+            reply = host_agent_hub.HUB.handle_message(host_id, frame)
+            if reply is not None:
+                await websocket.send_json(reply)
+    except WebSocketDisconnect:
+        pass
+    except Exception:  # noqa: BLE001 连接异常按断开处理
+        logger.exception("host agent ws error: %s", host_id)
+    finally:
+        host_agent_hub.HUB.leave(host_id, websocket)
+
