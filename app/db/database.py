@@ -3421,3 +3421,81 @@ def get_box(box_id: str) -> Optional[Dict[str, Any]]:
     finally:
         if conn:
             conn.close()
+
+
+# ---------------- 盒子 manifest（issue #115） ----------------
+# manifest 生成数据来源：project_roles / project_repos；版本与签名历史落 box_manifests。
+
+def list_project_roles(project_id: int) -> List[Dict[str, Any]]:
+    """查询项目角色（manifest roles[] 来源），JSON 列原样返回由服务层解析。"""
+    conn = None
+    try:
+        conn = get_conn()
+        with conn.cursor() as cur:
+            cur.execute(
+                "SELECT role_id,`key`,enabled,skills,repos,`session`,"
+                "model_policy,resource FROM project_roles "
+                "WHERE project_id=%s ORDER BY role_id", (int(project_id),))
+            return cur.fetchall()
+    finally:
+        if conn:
+            conn.close()
+
+
+def list_project_repos(project_id: int) -> List[Dict[str, Any]]:
+    """查询项目仓库（manifest repos[] 来源）。"""
+    conn = None
+    try:
+        conn = get_conn()
+        with conn.cursor() as cur:
+            cur.execute(
+                "SELECT repo_id,full_name,default_branch,private "
+                "FROM project_repos WHERE project_id=%s ORDER BY repo_id",
+                (int(project_id),))
+            return cur.fetchall()
+    finally:
+        if conn:
+            conn.close()
+
+
+def get_latest_box_manifest_version(box_id: str) -> int:
+    """盒子最新 manifest 版本（无记录返回 0）。"""
+    conn = None
+    try:
+        conn = get_conn()
+        with conn.cursor() as cur:
+            cur.execute(
+                "SELECT COALESCE(MAX(CAST(version AS UNSIGNED)),0) AS v "
+                "FROM box_manifests WHERE box_id=%s", (str(box_id),))
+            row = cur.fetchone()
+            return int((row or {}).get("v") or 0)
+    finally:
+        if conn:
+            conn.close()
+
+
+def insert_box_manifest(box_id: str, version: int, manifest_json: str,
+                        signature: str) -> int:
+    """落一条 manifest 历史，返回自增 id。"""
+    conn = None
+    try:
+        conn = get_conn()
+        with conn.cursor() as cur:
+            conn.begin()
+            cur.execute(
+                "INSERT INTO box_manifests (box_id,version,manifest,signature) "
+                "VALUES (%s,%s,%s,%s)",
+                (str(box_id), int(version), str(manifest_json), str(signature)))
+            mid = int(cur.lastrowid)
+            conn.commit()
+            return mid
+    except Exception:
+        if conn:
+            try:
+                conn.rollback()
+            except Exception:
+                pass
+        raise
+    finally:
+        if conn:
+            conn.close()
