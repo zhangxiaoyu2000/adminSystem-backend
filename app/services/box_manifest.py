@@ -139,9 +139,10 @@ def build_manifest(project_id: int, box_id: str,
         "resource": _parse_json(r.get("resource"), {}),
     } for r in roles_rows]
     repos = [{
-        "repo_id": r.get("repo_id") or "",
+        "repo_id": int(r.get("id") or 0),
         "full_name": r.get("full_name") or "",
         "default_branch": r.get("default_branch") or "main",
+        "deploy_key_ref": r.get("deploy_key_ref") or "",
         "private": bool(r.get("private")),
     } for r in repo_rows]
 

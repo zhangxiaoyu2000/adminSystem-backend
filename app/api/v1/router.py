@@ -60,3 +60,9 @@ from . import box_agent, platform_agents  # noqa: E402
 
 api_router.include_router(box_agent.router)
 api_router.include_router(platform_agents.router)
+
+
+# issue #125：GitHub App 安装记录（追加挂载）
+from . import platform_github  # noqa: E402
+
+api_router.include_router(platform_github.router)
