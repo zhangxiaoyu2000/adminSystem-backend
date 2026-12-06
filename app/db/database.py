@@ -3401,3 +3401,23 @@ def revoke_host_certificate(serial: str, reason: str = "") -> bool:
     finally:
         if conn:
             conn.close()
+
+
+# ---------------- AI 盒子（issue #114 / #120 共用） ----------------
+# 查询盒子当前代次与状态，供 box_token 校验（迁移/销毁后旧 token 立即失效）。
+
+def get_box(box_id: str) -> Optional[Dict[str, Any]]:
+    """按 box_id 查询盒子行，不存在返回 None；异常向上抛。"""
+    conn = None
+    try:
+        conn = get_conn()
+        with conn.cursor() as cur:
+            cur.execute(
+                "SELECT box_id,project_id,host_id,state,generation,memory_mb,"
+                "cpu_cores,disk_gb,container_name,last_heartbeat_at,"
+                "created_at,updated_at FROM boxes WHERE box_id=%s LIMIT 1",
+                (str(box_id),))
+            return cur.fetchone()
+    finally:
+        if conn:
+            conn.close()
