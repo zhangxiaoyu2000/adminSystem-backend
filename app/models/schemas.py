@@ -428,6 +428,9 @@ class CdProjectCreateRequest(BaseModel):
     is_private: Optional[bool] = None
     repo_secret: Optional[str] = None
     server: Optional[CdServerSpec] = None
+    # issue #122：可选调度目标与资源；创建成功后自动建盒
+    host_id: Optional[str] = None
+    resource: Optional[Dict[str, Any]] = None
 
 
 class CdProjectUpdateRequest(BaseModel):

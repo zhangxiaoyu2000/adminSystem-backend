@@ -8,6 +8,7 @@ require_permission 工厂；admin 角色代码内天然放行），限流统一 
 app/db/database.py；敏感字段（repo_secret/password/sudo_password）经
 app.core.crypto Fernet 加密后落库，出参一律 "******" 或不回显。
 """
+import asyncio
 import json
 import re
 from datetime import datetime
@@ -19,6 +20,7 @@ from app.api.deps import check_rate_limit
 from app.core import crypto
 from app.core.security import require_permission
 from app.db import database as db
+from app.services import box_lifecycle
 from app.models.schemas import (
     CdDeleteResponse, CdFolderCreateRequest, CdFolderOut, CdFolderUpdateRequest,
     CdProjectCreateRequest, CdProjectItem, CdProjectOut, CdProjectUpdateRequest,
@@ -367,6 +369,22 @@ async def create_cd_project(request: Request, payload: CdProjectCreateRequest,
     if dup:
         raise HTTPException(status_code=400, detail="同级已存在同名项目")
 
+    # 4.1) #122 可选 host_id/resource：创建成功后自动调度建盒
+    host_id = str(payload.host_id or "").strip() or None
+    resource = payload.resource or {}
+    if resource and not isinstance(resource, dict):
+        raise HTTPException(status_code=400, detail="resource 必须为对象")
+    try:
+        memory_mb = int(resource.get("memory_mb") or 4096)
+        cpu_cores = float(resource.get("cpu_cores") or 2)
+        disk_gb = int(resource.get("disk_gb") or 10)
+    except (TypeError, ValueError):
+        raise HTTPException(status_code=400,
+                            detail="resource.memory_mb/cpu_cores/disk_gb 类型错误")
+    if memory_mb <= 0 or cpu_cores <= 0 or disk_gb <= 0:
+        raise HTTPException(status_code=400,
+                            detail="resource.memory_mb/cpu_cores/disk_gb 必须大于 0")
+
     # 5) 敏感字段 Fernet 加密后落库（空值不加密，保持 None/""）
     try:
         row = await db.async_call(
@@ -383,6 +401,15 @@ async def create_cd_project(request: Request, payload: CdProjectCreateRequest,
         raise HTTPException(status_code=500, detail="创建项目失败: %s" % str(e)[:200])
     if not isinstance(row, dict):
         raise HTTPException(status_code=500, detail="创建项目失败，请稍后重试")
+    try:
+        await asyncio.to_thread(
+            box_lifecycle.create, int(row["id"]), memory_mb, cpu_cores,
+            disk_gb, "", "", host_id)
+    except box_lifecycle.BoxLifecycleError as exc:
+        status_code = 503 if getattr(exc, "code", "") == "RESOURCE_INSUFFICIENT" else 500
+        raise HTTPException(status_code=status_code, detail=str(exc)[:300])
+    except Exception as exc:  # noqa: BLE001
+        raise HTTPException(status_code=500, detail="建盒失败: %s" % str(exc)[:200])
     return _cd_project_out(row)
 
 

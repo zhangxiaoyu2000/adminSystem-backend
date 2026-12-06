@@ -72,3 +72,9 @@ api_router.include_router(platform_github.router)
 from . import github_webhook  # noqa: E402
 
 api_router.include_router(github_webhook.router)
+
+
+# issue #122：项目生命周期平台 API（追加挂载）
+from . import platform_projects  # noqa: E402
+
+api_router.include_router(platform_projects.router)

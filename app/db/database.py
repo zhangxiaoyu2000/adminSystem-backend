@@ -4895,3 +4895,20 @@ def upsert_pr_snapshot(repo_key: str, number: int, title: str, state: str,
         if conn:
             conn.close()
 
+
+# ---------------- 项目生命周期（issue #122 / contracts-api 三） ----------------
+
+def get_project_runtime(project_id: int) -> Optional[Dict[str, Any]]:
+    """项目运行时字段（状态/主机/盒子/代次）。"""
+    conn = None
+    try:
+        conn = get_conn()
+        with conn.cursor() as cur:
+            cur.execute(
+                "SELECT id,name,status,host_id,box_id,generation "
+                "FROM cd_projects WHERE id=%s LIMIT 1", (int(project_id),))
+            return cur.fetchone()
+    finally:
+        if conn:
+            conn.close()
+
