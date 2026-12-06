@@ -7,6 +7,7 @@
 - PUT    /v1/cd/hooks/{hook_id}                  修改钩子
 - DELETE /v1/cd/hooks/{hook_id}                  删除钩子
 - POST   /v1/cd/hooks/{hook_id}/webhook-reset    重置 webhook
+- POST   /v1/cd/hooks/{hook_id}/check            环境检查（#58）
 
 鉴权口径：cd:manage 权限点守护（require_permission 工厂，admin 角色代码内天然
 放行），限流统一 check_rate_limit。
@@ -41,9 +42,9 @@ from app.api.deps import check_rate_limit
 from app.core import crypto
 from app.core.security import require_permission
 from app.db import database as db
-from app.models.schemas import (CdDeleteResponse, CdHookCreateRequest,
-                                CdHookOut, CdHookUpdateRequest,
-                                CdWebhookResetOut)
+from app.models.schemas import (CdDeleteResponse, CdEnvCheckOut,
+                                CdHookCreateRequest, CdHookOut,
+                                CdHookUpdateRequest, CdWebhookResetOut)
 from app.services import cd_deployer, cd_env_check
 
 router = APIRouter()
@@ -320,3 +321,48 @@ async def reset_webhook(hook_id: int, request: Request,
     if not ok:
         raise HTTPException(status_code=404, detail="钩子不存在")
     return {"webhook_url": _webhook_url(token)}
+
+
+@router.post("/v1/cd/hooks/{hook_id}/check", response_model=CdEnvCheckOut,
+             tags=["cd"])
+async def check_cd_hook_env(hook_id: int, request: Request,
+                            user: Dict[str, Any] = Depends(
+                                require_permission("cd:manage"))):
+    """环境检查（#58）：SSH 到目标服务器同步执行 registry 探测 + docker 检测。
+
+    - 404：钩子不存在（联查不到所属项目同样视为不存在）；
+    - 凭据：按 #57 的 ``*_enc`` 标记解密，解密失败（密钥不匹配/密文损坏）转
+      500，不拿密文当密码去连 SSH；
+    - 执行：``cd_env_check.run_env_check`` 同步执行（总预算默认 30s），探测结论
+      由执行器回写钩子 ``last_check``（含 checked_at）；SSH 连接/认证/超时等
+      异常透传为 500 并带原因，且不回写 last_check（#53 模块口径）；
+    - 出参：仅契约三键，不回显 checked_at（它已落在 last_check 里）。
+    """
+    check_rate_limit(request)
+
+    row = await db.async_call(db.get_cd_hook_with_project, hook_id)
+    if not row:
+        raise HTTPException(status_code=404, detail="钩子不存在")
+
+    # 凭据解密：标记=1 才解；失败直接 500，避免把密文当密码使用
+    try:
+        creds = crypto.decrypt_credentials(row)
+    except ValueError as exc:
+        raise HTTPException(
+            status_code=500,
+            detail="环境检查失败：凭据解密失败（%s）" % str(exc)[:200])
+
+    try:
+        result = await asyncio.to_thread(cd_env_check.run_env_check, creds, creds)
+    except Exception as exc:  # SSH 连接/认证/超时/命令异常统一 500
+        raise HTTPException(
+            status_code=500,
+            detail="环境检查失败：%s" % str(exc)[:200])
+    if not isinstance(result, dict):
+        raise HTTPException(status_code=500, detail="环境检查失败：执行器未返回结果")
+
+    return {
+        "registry_ok": bool(result.get("registry_ok")),
+        "registry_message": result.get("registry_message") or "",
+        "docker_installed": bool(result.get("docker_installed")),
+    }
