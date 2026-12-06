@@ -632,6 +632,10 @@ class EventClaimRequest(BaseModel):
 
 
 class EventAckRequest(BaseModel):
-    # POST /events/v1/ack（05 §6.3）
+    # POST /events/v1/ack（05 §6.3）：五字段校验
+    box_id: Optional[str] = None
+    project_id: Any = None
+    subscription_id: Optional[str] = None
+    event_id: Optional[str] = None
     claim_token: Optional[str] = None
 

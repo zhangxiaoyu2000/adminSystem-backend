@@ -43,13 +43,13 @@ def _bearer(request: Request):
 def _verify_box(request: Request):
     token = _bearer(request)
     if not token:
-        return None, _error("TOKEN_INVALID", "缺少 box_token", 401)
+        return None, _error("UNAUTHORIZED", "缺少 box_token", 401)
     try:
         return box_token.verify_box_token(token), None
     except box_token.BoxTokenExpired:
-        return None, _error("TOKEN_EXPIRED", "box_token 已过期", 401)
+        return None, _error("UNAUTHORIZED", "box_token 已过期", 401)
     except box_token.BoxTokenInvalid as exc:
-        return None, _error("TOKEN_INVALID", str(exc), 403)
+        return None, _error("UNAUTHORIZED", str(exc), 401)
 
 
 @router.post("/events/v1/claim", tags=["events"])
@@ -69,13 +69,15 @@ async def claim_event(request: Request, payload: EventClaimRequest):
         return _error("INVALID_REQUEST", "project_id 必须为整数", 400)
     if (str(token_payload.get("box_id")) != box_id
             or int(token_payload.get("project_id") or 0) != project_id):
-        return _error("CLAIM_INVALID", "box_token 与 box_id/project_id 不匹配", 403)
+        return _error("FORBIDDEN", "box_token 与 box_id/project_id 不匹配", 403)
     try:
         event = event_center.claim(
             box_id, project_id, str(payload.subscription_id),
             int(payload.lease_sec or 900))
     except event_center.EventCenterError as exc:
-        return _error(str(getattr(exc, "code", "CLAIM_INVALID")), str(exc), 403)
+        code = str(getattr(exc, "code", "CLAIM_INVALID"))
+        status = {"EVENT_NOT_FOUND": 404, "FORBIDDEN": 403}.get(code, 409)
+        return _error(code, str(exc), status)
     return _ok({"event": event})
 
 
@@ -86,10 +88,25 @@ async def ack_event(request: Request, payload: EventAckRequest):
     if err:
         return err
     submitted = set(payload.model_fields_set or [])
-    if "claim_token" not in submitted or not payload.claim_token:
-        return _error("INVALID_REQUEST", "claim_token 必填", 400)
+    for field in ("box_id", "project_id", "subscription_id", "event_id",
+                  "claim_token"):
+        if field not in submitted or getattr(payload, field) in (None, ""):
+            return _error("INVALID_REQUEST", "%s 必填" % field, 400)
+    box_id = str(payload.box_id)
     try:
-        status = event_center.ack(str(payload.claim_token))
+        project_id = int(payload.project_id)
+    except (TypeError, ValueError):
+        return _error("INVALID_REQUEST", "project_id 必须为整数", 400)
+    if (str(token_payload.get("box_id")) != box_id
+            or int(token_payload.get("project_id") or 0) != project_id):
+        return _error("FORBIDDEN", "box_token 与 box_id/project_id 不匹配", 403)
+    try:
+        status = event_center.ack(box_id, project_id,
+                                  str(payload.subscription_id),
+                                  str(payload.event_id),
+                                  str(payload.claim_token))
     except event_center.EventCenterError as exc:
-        return _error(str(getattr(exc, "code", "CLAIM_INVALID")), str(exc), 409)
+        code = str(getattr(exc, "code", "CLAIM_INVALID"))
+        status_code = {"EVENT_NOT_FOUND": 404, "FORBIDDEN": 403}.get(code, 409)
+        return _error(code, str(exc), status_code)
     return _ok({"acked": True, "status": status})

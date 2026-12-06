@@ -3817,31 +3817,38 @@ def release_host_reservation(reservation_id: int) -> bool:
         if conn:
             conn.close()
 
-
 # ---------------- 事件中心（issue #119 / 05 §6） ----------------
-# 事件写 events + outbox；订阅按 project/repo/role/type 匹配后生成 delivery；
-# claim 用行锁领取 pending 或租约过期 delivery；ack 校验 token 与租约。
+# event_id 为 evt_<uuid> 字符串；repo_id 为 project_repos.id（整数）；
+# 事件字段按 05 §6.4：namespace/type/project_id/repo_id/repo_full_name/
+# resource_kind/resource_number/occurred_at/payload。
 
-def create_event(event_type: str, payload_json: str, project_id,
-                 repo_id, role) -> int:
+def create_event(event_id: str, event_code: str, namespace: str,
+                 event_type: str, project_id, repo_id, repo_full_name,
+                 resource_kind, resource_number, occurred_at,
+                 payload_json: str) -> str:
     conn = None
     try:
         conn = get_conn()
         with conn.cursor() as cur:
             conn.begin()
             cur.execute(
-                "INSERT INTO events (type,project_id,repo_id,role,payload) "
-                "VALUES (%s,%s,%s,%s,%s)",
-                (str(event_type)[:128],
+                "INSERT INTO events (event_id,event_code,namespace,type,"
+                "project_id,repo_id,repo_full_name,resource_kind,"
+                "resource_number,occurred_at,payload) "
+                "VALUES (%s,%s,%s,%s,%s,%s,%s,%s,%s,%s,%s)",
+                (str(event_id)[:64], str(event_code or "")[:64],
+                 str(namespace or "")[:16], str(event_type)[:128],
                  int(project_id) if project_id is not None else None,
-                 str(repo_id)[:64] if repo_id else None,
-                 str(role)[:64] if role else None, payload_json))
-            event_id = int(cur.lastrowid)
+                 int(repo_id) if repo_id is not None else None,
+                 str(repo_full_name)[:255] if repo_full_name else None,
+                 str(resource_kind)[:16] if resource_kind else None,
+                 int(resource_number) if resource_number is not None else None,
+                 occurred_at, payload_json))
             cur.execute(
                 "INSERT INTO outbox_events (event_type,payload,status) "
                 "VALUES (%s,%s,'pending')", (str(event_type)[:128], payload_json))
             conn.commit()
-            return event_id
+            return str(event_id)
     except Exception:
         if conn:
             try:
@@ -3871,7 +3878,8 @@ def upsert_event_subscription(subscription_id: str, box_id: str,
                 "repo_id=VALUES(repo_id),event_types=VALUES(event_types)",
                 (str(subscription_id)[:64], str(box_id)[:64], int(project_id),
                  str(role)[:64] if role else None,
-                 str(repo_id)[:64] if repo_id else None, event_types_json))
+                 int(repo_id) if repo_id is not None else None,
+                 event_types_json))
             conn.commit()
     except Exception:
         if conn:
@@ -3915,7 +3923,30 @@ def get_event_subscription(subscription_id: str):
             conn.close()
 
 
-def create_event_delivery(event_id: int, subscription_id: str,
+def resolve_project_repo_pk(project_id: int, repo_ref) -> Optional[int]:
+    """把 manifest 的 repo_id（整数主键 / repo_xxx / full_name）解析为 project_repos.id。"""
+    if repo_ref is None or repo_ref == "":
+        return None
+    try:
+        return int(repo_ref)
+    except (TypeError, ValueError):
+        pass
+    conn = None
+    try:
+        conn = get_conn()
+        with conn.cursor() as cur:
+            cur.execute(
+                "SELECT id FROM project_repos WHERE project_id=%s AND "
+                "(repo_id=%s OR full_name=%s) LIMIT 1",
+                (int(project_id), str(repo_ref), str(repo_ref)))
+            row = cur.fetchone()
+            return int(row["id"]) if row else None
+    finally:
+        if conn:
+            conn.close()
+
+
+def create_event_delivery(event_id: str, subscription_id: str,
                           box_id: str) -> None:
     conn = None
     try:
@@ -3926,7 +3957,8 @@ def create_event_delivery(event_id: int, subscription_id: str,
                 "INSERT IGNORE INTO event_deliveries "
                 "(event_id,subscription_id,box_id,status) "
                 "VALUES (%s,%s,%s,'pending')",
-                (int(event_id), str(subscription_id)[:64], str(box_id)[:64]))
+                (str(event_id)[:64], str(subscription_id)[:64],
+                 str(box_id)[:64]))
             conn.commit()
     except Exception:
         if conn:
@@ -3942,7 +3974,7 @@ def create_event_delivery(event_id: int, subscription_id: str,
 
 def claim_event_delivery(subscription_id: str, box_id: str,
                          claim_token: str, lease_sec: int):
-    """领取一条 pending/租约过期 delivery，返回事件行（无则 None）。"""
+    """领取一条 pending/租约过期 delivery，返回 events 行 + lease_until（无则 None）。"""
     conn = None
     try:
         conn = get_conn()
@@ -3964,8 +3996,11 @@ def claim_event_delivery(subscription_id: str, box_id: str,
                 "claimed_at=NOW() WHERE id=%s",
                 (str(claim_token), int(lease_sec), int(row["id"])))
             cur.execute(
-                "SELECT id,type,project_id,repo_id,role,payload,created_at "
-                "FROM events WHERE id=%s LIMIT 1", (int(row["event_id"]),))
+                "SELECT e.event_id,e.namespace,e.type,e.project_id,e.repo_id,"
+                "e.repo_full_name,e.resource_kind,e.resource_number,"
+                "e.occurred_at,e.payload,d.lease_until "
+                "FROM events e JOIN event_deliveries d ON d.event_id=e.event_id "
+                "WHERE d.id=%s LIMIT 1", (int(row["id"]),))
             event = cur.fetchone()
             conn.commit()
             return event
@@ -3981,18 +4016,23 @@ def claim_event_delivery(subscription_id: str, box_id: str,
             conn.close()
 
 
-def ack_event_delivery(claim_token: str) -> str:
-    """ack：返回 acked|already|expired|invalid。"""
+def ack_event_delivery(claim_token: str, box_id: str, project_id: int,
+                       subscription_id: str, event_id: str) -> str:
+    """ack：校验 token + box/project/subscription/event 归属；返回 acked|already|expired|invalid。"""
     conn = None
     try:
         conn = get_conn()
         with conn.cursor() as cur:
             conn.begin()
             cur.execute(
-                "SELECT id,status,(lease_until>NOW()) AS valid FROM "
-                "event_deliveries WHERE claim_token=%s ORDER BY id "
-                "LIMIT 1 FOR UPDATE",
-                (str(claim_token),))
+                "SELECT d.id,d.status,(d.lease_until>NOW()) AS valid "
+                "FROM event_deliveries d JOIN event_subscriptions s "
+                "ON s.subscription_id=d.subscription_id "
+                "WHERE d.claim_token=%s AND d.box_id=%s AND d.event_id=%s "
+                "AND d.subscription_id=%s AND s.project_id=%s "
+                "ORDER BY d.id LIMIT 1 FOR UPDATE",
+                (str(claim_token), str(box_id), str(event_id),
+                 str(subscription_id), int(project_id)))
             row = cur.fetchone()
             if not row:
                 conn.rollback()

@@ -1,23 +1,73 @@
 # -*- coding: utf-8 -*-
 """事件中心与盒子 claim/ack（issue #119 / 05 §6）。
 
-- 事件写入：`events` + `outbox_events`（命名空间 github.* / platform.*）；
-- 订阅：随 manifest 下发并落 `event_subscriptions`（subscription_id 唯一）；
-- 投递：按 project_id + repo_id/role 过滤 + 事件类型通配匹配生成 delivery；
-- claim：租约默认 900s，只领取 pending 或租约过期的投递；无事件返回 None；
-- ack：claim_token 校验；过期 CLAIM_EXPIRED；重复 ack 幂等；无效 CLAIM_INVALID。
-事件出参：{event_id, type, subscription_id, project_id, repo_id, role, payload, created_at}。
+契约（05 §6.4）事件出参：
+event_id(evt_<uuid>) / namespace(github|platform) / type / project_id(int) /
+repo_id(int|null) / repo_full_name(string|null) / resource{kind,number} /
+occurred_at(RFC3339) / payload(object) / claim_token / lease_expires_at(RFC3339)。
+订阅（05 §3.4）：subscription_id、role、repo_id、**types**。
+ack 入参：box_id、project_id、subscription_id、event_id、claim_token（五字段校验）。
+错误码：UNAUTHORIZED(401) / FORBIDDEN(403) / CLAIM_INVALID / CLAIM_EXPIRED /
+EVENT_NOT_FOUND。
 """
 import json
 import secrets
-from datetime import datetime
+import uuid
+from datetime import datetime, timezone
 from typing import Any, Dict, List, Optional
 
 from app.db import database as db
 
+RESOURCE_KINDS = ("issue", "pr", "chat", "project", "release")
+
 
 class EventCenterError(Exception):
     code = "INVALID_REQUEST"
+
+
+def _rfc3339(value: Any) -> str:
+    if isinstance(value, datetime):
+        return value.astimezone(timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ")
+    if isinstance(value, str) and value.strip():
+        text = value.strip().replace(" ", "T")
+        if text.endswith("Z"):
+            return text
+        return text + "Z"
+    return datetime.now(timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ")
+
+
+def _db_time(value: Any) -> str:
+    if isinstance(value, datetime):
+        return value.strftime("%Y-%m-%d %H:%M:%S")
+    text = str(value or "").strip().replace("T", " ")
+    if text.endswith("Z"):
+        text = text[:-1]
+    return text[:19]
+
+
+def _namespace(event_type: str) -> str:
+    return event_type.split(".", 1)[0] if "." in event_type else ""
+
+
+def _resource(event_type: str, payload: Dict[str, Any]) -> Dict[str, Any]:
+    res = payload.get("resource")
+    if isinstance(res, dict):
+        kind = res.get("kind")
+        number = res.get("number")
+    else:
+        kind = payload.get("resource_kind")
+        number = payload.get("number")
+    if not kind and "." in event_type:
+        parts = event_type.split(".")
+        if len(parts) > 1 and parts[1] in RESOURCE_KINDS:
+            kind = parts[1]
+            if len(parts) > 2 and parts[2].isdigit():
+                number = parts[2]
+    try:
+        number_int = int(number) if number is not None else None
+    except (TypeError, ValueError):
+        number_int = None
+    return {"kind": kind or "", "number": number_int}
 
 
 def _match_type(patterns: List[str], event_type: str) -> bool:
@@ -44,67 +94,79 @@ def _parse_types(raw: Any) -> List[str]:
     return ["*"]
 
 
-def _fmt_time(value: Any) -> str:
-    if isinstance(value, datetime):
-        return value.strftime("%Y-%m-%d %H:%M:%S")
-    return str(value or "")
-
-
 def register_subscriptions(box_id: str, project_id: int,
                            subscriptions: List[Dict[str, Any]]) -> int:
-    """把 manifest 的 subscriptions 落库（幂等 upsert），返回条目数。"""
+    """manifest subscriptions（05 §3.4：subscription_id/role/repo_id/types）落库。"""
     count = 0
     for item in subscriptions or []:
         if not isinstance(item, dict):
             continue
-        sid = str(item.get("subscription_id") or item.get("id") or "").strip()
+        sid = str(item.get("subscription_id") or "").strip()
         if not sid:
             continue
-        types = item.get("event_types") or item.get("events") or ["*"]
+        # 契约字段 types 为准，兼容旧 event_types/events
+        types = item.get("types")
+        if types is None:
+            types = item.get("event_types")
+        if types is None:
+            types = item.get("events")
+        types = types if isinstance(types, list) else (["*"] if types is None else [types])
+        repo_pk = db.resolve_project_repo_pk(int(project_id), item.get("repo_id"))
         db.upsert_event_subscription(
-            sid, box_id, int(project_id), item.get("role"),
-            item.get("repo_id"),
-            json.dumps(types if isinstance(types, list) else [str(types)],
-                       ensure_ascii=False))
+            sid, box_id, int(project_id), item.get("role"), repo_pk,
+            json.dumps([str(x) for x in types], ensure_ascii=False))
         count += 1
     return count
 
 
 def publish_event(event_type: str, payload: Optional[dict], project_id: int,
-                  repo_id: Optional[str] = None,
-                  role: Optional[str] = None) -> int:
-    """写入事件并为匹配订阅生成 delivery，返回 event_id。"""
-    event_id = db.create_event(
-        event_type, json.dumps(payload or {}, ensure_ascii=False),
-        project_id, repo_id, role)
+                  repo_id: Optional[int] = None,
+                  repo_full_name: Optional[str] = None,
+                  role: Optional[str] = None,
+                  occurred_at: Optional[str] = None,
+                  event_code: str = "") -> str:
+    """写事件 + outbox，并为匹配订阅生成 delivery；返回 event_id。"""
+    payload = payload if isinstance(payload, dict) else {}
+    resource = _resource(event_type, payload)
+    occurred = occurred_at or _rfc3339(payload.get("occurred_at"))
+    event_id = "evt_" + uuid.uuid4().hex
+    repo_pk = int(repo_id) if repo_id is not None else None
+    db.create_event(event_id, event_code, _namespace(event_type), event_type,
+                    int(project_id), repo_pk, repo_full_name,
+                    resource["kind"], resource["number"],
+                    _db_time(occurred), json.dumps(payload, ensure_ascii=False))
     for sub in db.list_event_subscriptions(int(project_id)) or []:
         patterns = _parse_types(sub.get("event_types"))
         if not _match_type(patterns, event_type):
             continue
         sub_repo = sub.get("repo_id")
-        if sub_repo and str(sub_repo) != str(repo_id or ""):
+        if sub_repo is not None and int(sub_repo) != int(repo_pk or -1):
             continue
         sub_role = sub.get("role")
         if sub_role and str(sub_role) != str(role or ""):
             continue
-        db.create_event_delivery(event_id, sub["subscription_id"],
-                                 sub["box_id"])
+        db.create_event_delivery(event_id, sub["subscription_id"], sub["box_id"])
     return event_id
 
 
 def claim(box_id: str, project_id: int, subscription_id: str,
           lease_sec: int = 900) -> Optional[Dict[str, Any]]:
-    """领取一条事件；订阅不存在/不匹配抛 ClaimInvalid，无事件返回 None。"""
     sub = db.get_event_subscription(subscription_id)
     if not sub:
-        raise EventCenterError("订阅不存在: %s" % subscription_id)
+        exc = EventCenterError("订阅不存在: %s" % subscription_id)
+        exc.code = "EVENT_NOT_FOUND"
+        raise exc
     if str(sub.get("box_id")) != str(box_id):
-        raise EventCenterError("订阅不属于该盒子")
+        exc = EventCenterError("订阅不属于该盒子")
+        exc.code = "FORBIDDEN"
+        raise exc
     if int(sub.get("project_id") or 0) != int(project_id):
-        raise EventCenterError("订阅不属于该项目")
+        exc = EventCenterError("订阅不属于该项目")
+        exc.code = "FORBIDDEN"
+        raise exc
     token = secrets.token_hex(24)
-    event = db.claim_event_delivery(subscription_id, box_id, token,
-                                    max(30, min(int(lease_sec or 900), 86400)))
+    lease = max(30, min(int(lease_sec or 900), 86400))
+    event = db.claim_event_delivery(subscription_id, box_id, token, lease)
     if not event:
         return None
     payload_raw = event.get("payload")
@@ -116,28 +178,32 @@ def claim(box_id: str, project_id: int, subscription_id: str,
     else:
         payload = payload_raw if isinstance(payload_raw, dict) else {}
     return {
-        "event_id": int(event["id"]),
+        "event_id": event.get("event_id"),
+        "namespace": event.get("namespace") or "",
         "type": event.get("type") or "",
-        "subscription_id": subscription_id,
-        "project_id": event.get("project_id"),
-        "repo_id": event.get("repo_id"),
-        "role": event.get("role"),
+        "project_id": int(event.get("project_id") or 0),
+        "repo_id": int(event["repo_id"]) if event.get("repo_id") is not None else None,
+        "repo_full_name": event.get("repo_full_name"),
+        "resource": {"kind": event.get("resource_kind") or "",
+                     "number": event.get("resource_number")},
+        "occurred_at": _rfc3339(event.get("occurred_at")),
         "payload": payload,
-        "created_at": _fmt_time(event.get("created_at")),
         "claim_token": token,
+        "lease_expires_at": _rfc3339(event.get("lease_until")),
     }
 
 
-def ack(claim_token: str) -> str:
-    """ack 返回 acked|already；无效/过期抛 EventCenterError（code 区分）。"""
-    if not claim_token:
-        exc = EventCenterError("claim_token 必填")
+def ack(box_id: str, project_id: int, subscription_id: str, event_id: str,
+        claim_token: str) -> str:
+    if not (box_id and subscription_id and event_id and claim_token):
+        exc = EventCenterError("ack 必填字段缺失")
         exc.code = "CLAIM_INVALID"
         raise exc
-    status = db.ack_event_delivery(str(claim_token))
+    status = db.ack_event_delivery(claim_token, box_id, int(project_id),
+                                   subscription_id, event_id)
     if status in ("acked", "already"):
         return status
-    exc = EventCenterError("claim_token 无效" if status == "invalid"
+    exc = EventCenterError("claim_token/事件归属无效" if status == "invalid"
                            else "claim 租约已过期")
     exc.code = "CLAIM_INVALID" if status == "invalid" else "CLAIM_EXPIRED"
     raise exc
