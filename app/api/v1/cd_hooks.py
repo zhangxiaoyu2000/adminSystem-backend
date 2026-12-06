@@ -41,7 +41,7 @@ from fastapi import APIRouter, Depends, HTTPException, Request
 
 from app.api.deps import check_rate_limit
 from app.core import crypto
-from app.core.security import require_permission
+from app.core.security import get_client_ip, require_permission
 from app.db import database as db
 from app.models.schemas import (CdDeleteResponse, CdDockerInstallOut,
                                 CdEnvCheckOut, CdHookCreateRequest, CdHookOut,
@@ -404,7 +404,7 @@ async def install_docker_on_server(hook_id: int, request: Request,
     if installed:
         raise HTTPException(status_code=409, detail="目标服务器已安装 docker")
 
-    source_ip = (request.client.host if request.client else "") or ""
+    source_ip = get_client_ip(request)
     try:
         execution_id = await db.async_call(
             cd_docker.enqueue_install, int(row["project_id"]), hook_id,

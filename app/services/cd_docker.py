@@ -16,6 +16,7 @@
 import os
 import shlex
 import tempfile
+import urllib.request
 from typing import Any, Dict, Optional
 
 from app.services import cd_queue, ssh_executor
@@ -41,8 +42,8 @@ _ARCH_MAP = {
     "amd64": "x86_64",
     "aarch64": "aarch64",
     "arm64": "aarch64",
-    "armv7l": "armv7l",
-    "armv6l": "armv6l",
+    "armv7l": "armhf",
+    "armv6l": "armel",
     "ppc64le": "ppc64le",
     "s390x": "s390x",
 }
@@ -145,6 +146,33 @@ def _detect_arch(ssh_config: Dict[str, Any]) -> str:
     return arch
 
 
+def _download_file(url: str, dest: str, on_out, on_err,
+                   timeout: float = RELAY_DOWNLOAD_TIMEOUT) -> int:
+    """平台侧下载安装包（纯 Python urllib，不依赖镜像内 curl/wget）。
+
+    返回 0 成功、1 失败。流式写盘避免大包占内存；HTTPS 证书走 Python ssl
+    默认 CA（python:slim 基础镜像自带 ca-certificates）。审核意见 2026-12-06：
+    `python:3.14-slim` 不含 curl，平台中转不能依赖系统 curl。
+    """
+    try:
+        req = urllib.request.Request(
+            url, headers={"User-Agent": "adminSystem-backend/docker-install"})
+        with urllib.request.urlopen(req, timeout=timeout) as resp, \
+                open(dest, "wb") as fh:
+            size = resp.headers.get("Content-Length") or "unknown"
+            on_out("平台开始下载 docker 安装包：%s（size=%s）" % (url, size))
+            while True:
+                chunk = resp.read(256 * 1024)
+                if not chunk:
+                    break
+                fh.write(chunk)
+        on_out("平台下载完成：%s" % dest)
+        return 0
+    except Exception as exc:  # noqa: BLE001 下载失败由任务标记 failed
+        on_err("平台下载 docker 安装包失败：%s" % exc)
+        return 1
+
+
 def _platform_relay(ctx: Dict[str, Any]) -> int:
     """kind=relay 处理器：平台下载对应架构安装包 → SFTP 上传 → 目标远程安装。
 
@@ -163,11 +191,7 @@ def _platform_relay(ctx: Dict[str, Any]) -> int:
     remote_path = "/tmp/docker-static-%s.tgz" % os.urandom(4).hex()
     try:
         on_out("目标架构 %s，平台下载安装包: %s" % (arch, url))
-        rc = cd_queue.run_local(
-            "curl -fsSL --connect-timeout 10 --max-time %d -o %s %s"
-            % (int(RELAY_DOWNLOAD_TIMEOUT), shlex.quote(local_path),
-               shlex.quote(url)),
-            RELAY_DOWNLOAD_TIMEOUT, on_out, on_err)
+        rc = _download_file(url, local_path, on_out, on_err)
         if rc != 0:
             on_err("平台下载 docker 安装包失败，退出码 %s" % rc)
             return rc
