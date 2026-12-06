@@ -324,6 +324,7 @@ class BoxChannelHub:
         for item in roles:
             self._validate_role_state(item)
         db.update_box_heartbeat(box_id, payload)
+        db.restore_box_online(box_id)
         for item in roles:
             self._upsert_role(box_id, payload.get("project_id"), item)
         # 本次未上报的角色置 finished（避免角色停止后仍显示旧状态）
@@ -521,25 +522,29 @@ class BoxChannelHub:
     def check_offline(self, now: Optional[float] = None) -> list:
         moment = _now() if now is None else float(now)
         stale = []
+        closing = []
         with self._lock:
             for box_id, seen in list(self._last_seen.items()):
                 if moment - seen <= HEARTBEAT_TIMEOUT_SEC:
                     continue
                 stale.append(box_id)
-            for box_id in stale:
                 ws = self._connections.pop(box_id, None)
                 loop = self._loops.pop(box_id, None)
                 self._last_seen.pop(box_id, None)
                 self._hello.pop(box_id, None)
+                closing.append((ws, loop))
+        # DB 写在锁外，避免阻塞新连接注册
+        for box_id in stale:
+            try:
+                db.mark_box_offline(box_id, "heartbeat_timeout")
+            except Exception:  # noqa: BLE001
+                logger.exception("mark box offline failed: %s", box_id)
+        for ws, loop in closing:
+            if ws is not None and loop is not None:
                 try:
-                    db.mark_box_offline(box_id, "heartbeat_timeout")
+                    asyncio.run_coroutine_threadsafe(ws.close(code=4002), loop)
                 except Exception:  # noqa: BLE001
-                    logger.exception("mark box offline failed: %s", box_id)
-                if ws is not None and loop is not None:
-                    try:
-                        asyncio.run_coroutine_threadsafe(ws.close(code=4002), loop)
-                    except Exception:  # noqa: BLE001
-                        pass
+                    pass
         return stale
 
 

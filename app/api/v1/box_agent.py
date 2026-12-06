@@ -35,8 +35,17 @@ def _validate_hello(frame, claims):
         return "box.hello.id 不能为空"
     if not str(frame.get("ts") or ""):
         return "box.hello.ts 不能为空"
+    extra = set(frame) - {"v", "type", "id", "ts", "payload"}
+    if extra:
+        return "box.hello 未知字段: %s" % ",".join(sorted(extra))
     payload = frame.get("payload")
     payload = payload if isinstance(payload, dict) else {}
+    extra = set(payload) - {"box_id", "project_id", "generation",
+                            "agent_version", "opencode_version",
+                            "contract_version", "manifest_version", "roles",
+                            "capabilities"}
+    if extra:
+        return "box.hello.payload 未知字段: %s" % ",".join(sorted(extra))
     if str(payload.get("box_id") or "") != str(claims.get("box_id")):
         return "box_id 与 token 不匹配"
     for key in ("project_id", "generation", "manifest_version"):

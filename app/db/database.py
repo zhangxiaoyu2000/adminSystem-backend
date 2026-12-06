@@ -4256,29 +4256,94 @@ def list_agent_states(project_id: int) -> List[Dict[str, Any]]:
 
 
 def mark_box_offline(box_id: str, reason: str = "heartbeat_timeout") -> bool:
-    """心跳超时：boxes.state=offline、项目 status=offline、写 box.state_changed。"""
+    """心跳超时：记录 previous_state 并置 boxes/当前项目 offline。
+
+    只有项目当前 box_id/generation 与超时盒子一致时才更新项目状态，
+    避免迁移/重建后旧 box 超时误伤新 box 的项目。
+    """
     conn = None
     try:
         conn = get_conn()
         with conn.cursor() as cur:
             conn.begin()
-            cur.execute("SELECT project_id,state FROM boxes WHERE box_id=%s "
-                        "FOR UPDATE", (str(box_id),))
+            cur.execute("SELECT project_id,state,generation FROM boxes "
+                        "WHERE box_id=%s FOR UPDATE", (str(box_id),))
             row = cur.fetchone()
             if not row:
                 conn.rollback()
                 return False
             project_id = int(row.get("project_id") or 0)
             previous = str(row.get("state") or "")
-            cur.execute("UPDATE boxes SET state='offline' WHERE box_id=%s",
-                        (str(box_id),))
+            if previous == "offline":
+                conn.commit()
+                return False
+            generation = int(row.get("generation") or 0)
+            cur.execute("UPDATE boxes SET state='offline',previous_state=%s "
+                        "WHERE box_id=%s", (previous[:32], str(box_id)))
             if project_id:
-                cur.execute("UPDATE cd_projects SET status='offline' WHERE id=%s",
-                            (project_id,))
+                cur.execute(
+                    "UPDATE cd_projects SET status='offline' WHERE id=%s "
+                    "AND box_id=%s AND generation=%s",
+                    (project_id, str(box_id), generation))
             payload = json.dumps({
                 "box_id": str(box_id), "project_id": project_id,
                 "previous": previous, "state": "offline",
                 "reason": str(reason or "heartbeat_timeout"),
+                "occurred_at": datetime.utcnow().strftime("%Y-%m-%dT%H:%M:%SZ"),
+            }, ensure_ascii=False)
+            cur.execute(
+                "INSERT INTO outbox_events (event_type,payload,status) "
+                "VALUES ('box.state_changed',%s,'pending')", (payload,))
+            conn.commit()
+            return True
+    except Exception:
+        if conn:
+            try:
+                conn.rollback()
+            except Exception:
+                pass
+        raise
+    finally:
+        if conn:
+            conn.close()
+
+
+def restore_box_online(box_id: str) -> bool:
+    """心跳恢复：offline 盒子回到 previous_state，并恢复当前项目状态。
+
+    仅当 cd_projects.box_id/generation 仍指向该盒子时更新项目，避免旧盒
+    恢复时覆盖已迁移的新盒项目状态。
+    """
+    conn = None
+    try:
+        conn = get_conn()
+        with conn.cursor() as cur:
+            conn.begin()
+            cur.execute("SELECT project_id,state,previous_state,generation "
+                        "FROM boxes WHERE box_id=%s FOR UPDATE", (str(box_id),))
+            row = cur.fetchone()
+            if not row or str(row.get("state") or "") != "offline":
+                conn.rollback()
+                return False
+            project_id = int(row.get("project_id") or 0)
+            generation = int(row.get("generation") or 0)
+            restored = str(row.get("previous_state") or "running")
+            if restored not in ("running", "paused", "stopped"):
+                restored = "running"
+            project_status = "paused" if restored == "stopped" else restored
+            cur.execute(
+                "UPDATE boxes SET state=%s,previous_state=NULL,"
+                "last_heartbeat_at=NOW() WHERE box_id=%s",
+                (restored[:32], str(box_id)))
+            if project_id:
+                cur.execute(
+                    "UPDATE cd_projects SET status=%s WHERE id=%s "
+                    "AND box_id=%s AND generation=%s",
+                    (project_status[:32], project_id, str(box_id), generation))
+            payload = json.dumps({
+                "box_id": str(box_id), "project_id": project_id,
+                "previous": "offline", "state": restored,
+                "reason": "heartbeat_recovered",
                 "occurred_at": datetime.utcnow().strftime("%Y-%m-%dT%H:%M:%SZ"),
             }, ensure_ascii=False)
             cur.execute(
