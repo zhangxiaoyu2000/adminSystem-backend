@@ -87,6 +87,10 @@ def generate_deploy_key(project_id: int, repo_id,
         format=serialization.PublicFormat.OpenSSH).decode("utf-8")
     ref = "dk_" + uuid.uuid4().hex[:16]
     encrypted = crypto.encrypt_text(private_pem)
+    # 轮换顺序：先吊销旧 deploy key（清空旧引用/密钥），再写入新 key
+    old = db.get_deploy_key(repo_pk)
+    if old and old.get("deploy_key_ref"):
+        db.revoke_deploy_key(repo_pk)
     if not db.save_deploy_key(repo_pk, ref, public_key, encrypted):
         raise ValueError("deploy key 写入失败: %s" % repo_id)
     audit.write_audit(actor, "github.deploy_key.create", "repo", repo_pk,
