@@ -25,7 +25,7 @@ from fastapi.responses import JSONResponse
 
 from app.api.deps import check_rate_limit
 from app.core import crypto
-from app.core.security import require_permission
+from app.core.security import get_client_ip, require_permission
 from app.db import database as db
 from app.models.schemas import (CdDeployAcceptedOut, CdDeployRequest,
                                 CdWebhookRequest)
@@ -36,8 +36,23 @@ logger = logging.getLogger(__name__)
 
 
 def _client_ip(request: Request) -> str:
-    """调用方 IP（TestClient/代理场景兜底空串），落执行记录 source_ip。"""
-    return (request.client.host if request.client else "") or ""
+    """调用方真实 IP（反代场景取 X-Forwarded-For 第一跳，无则回退 TCP 对端）。
+
+    复用 `security.get_client_ip`（已按第一跳 XFF 解析并截断 64 字符）；
+    docker-compose 的 nginx 反代下 uvicorn 不信任容器网段，直接取
+    request.client.host 会记录成代理 IP，审核意见 2026-12-06。
+    """
+    return get_client_ip(request)
+
+
+def _image_matches_registry(image: str, registry: str) -> bool:
+    """image 是否属于钩子 registry（按路径边界匹配，防止同前缀扩域绕过）。
+
+    合法：image == registry 或 image 以 `registry/` 开头；不使用裸 startswith，
+    避免 registry=`registry.example.com` 时 `registry.example.com.evil/x` 通过。
+    """
+    reg = registry.rstrip("/")
+    return image == reg or image.startswith(reg + "/")
 
 
 def _config_problem(row: Dict[str, Any]) -> Optional[str]:
@@ -123,7 +138,7 @@ async def receive_cd_webhook(token: str, payload: CdWebhookRequest,
     registry = str(row.get("registry") or "").strip()
     if not registry:
         raise HTTPException(status_code=400, detail="钩子未配置 registry")
-    if not image.startswith(registry):
+    if not _image_matches_registry(image, registry):
         raise HTTPException(
             status_code=400,
             detail="image 必须以钩子 registry 开头：%s" % registry)
