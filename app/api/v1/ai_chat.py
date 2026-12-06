@@ -56,7 +56,7 @@ def _is_ai_account(payload: Dict[str, Any]) -> bool:
             and "requirement:chat" in auth.token_permissions(payload))
 
 
-@router.get("/ai-chats", response_model=List[AiChatItem], tags=["ai-chat"])
+@router.get("/v1/ai-chats", response_model=List[AiChatItem], tags=["ai-chat"])
 async def list_ai_chats(request: Request,
                         user: Dict[str, Any] = Depends(require_auth)):
     """当前用户（uid）创建的历史会话列表（含 closed）。
@@ -81,7 +81,7 @@ async def list_ai_chats(request: Request,
     } for r in rows or []]
 
 
-@router.post("/ai-chats", response_model=AiChatCreateResponse, tags=["ai-chat"])
+@router.post("/v1/ai-chats", response_model=AiChatCreateResponse, tags=["ai-chat"])
 async def create_ai_chat(request: Request, payload: AiChatCreateRequest,
                          user: Dict[str, Any] = Depends(require_auth)):
     """创建会话：project 必填（缺失/空 400 中文 detail）；title 可选，缺省空串。
@@ -110,7 +110,7 @@ async def create_ai_chat(request: Request, payload: AiChatCreateRequest,
     }
 
 
-@router.get("/ai-chats/{chat_id}/messages", response_model=List[AiChatMessageItem],
+@router.get("/v1/ai-chats/{chat_id}/messages", response_model=List[AiChatMessageItem],
             tags=["ai-chat"])
 async def list_ai_chat_messages(request: Request, chat_id: int,
                                 after_id: int = 0,
@@ -157,7 +157,7 @@ async def list_ai_chat_messages(request: Request, chat_id: int,
     } for r in rows or []]
 
 
-@router.post("/ai-chats/{chat_id}/close", response_model=AiChatCloseResponse,
+@router.post("/v1/ai-chats/{chat_id}/close", response_model=AiChatCloseResponse,
              tags=["ai-chat"])
 async def close_ai_chat(request: Request, chat_id: int,
                         user: Dict[str, Any] = Depends(require_auth)):
@@ -191,7 +191,7 @@ async def close_ai_chat(request: Request, chat_id: int,
     return {"id": chat_id, "status": "closed"}
 
 
-@router.get("/ai-chats/pending", response_model=List[AiChatPendingItem],
+@router.get("/v1/ai-chats/pending", response_model=List[AiChatPendingItem],
             tags=["ai-chat"])
 async def list_pending_ai_chats(request: Request,
                                 user: Dict[str, Any] = Depends(

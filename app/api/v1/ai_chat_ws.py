@@ -130,7 +130,7 @@ async def _handle_frame(hub, chat_id: int, role: str, ws: WebSocket,
     await _persist_and_forward(hub, chat_id, role, ftype, content, options)
 
 
-@router.websocket("/ws/ai-chat/{chat_id}")
+@router.websocket("/v1/ws/ai-chat/{chat_id}")
 async def ai_chat_ws(websocket: WebSocket, chat_id: int,
                      token: str = Query("")):
     """需求分析聊天室 WS 端点：?token= 认证 → 会话校验 → 登记 hub → 双向中转。"""

@@ -44,7 +44,7 @@ def _ai_role(account: Dict[str, Any]) -> str:
     return roles_raw.split(",")[0].strip() if roles_raw else ""
 
 
-@router.get("/ai/account", tags=["ai-admin"])
+@router.get("/v1/ai/account", tags=["ai-admin"])
 async def get_ai_account(request: Request,
                          user: Dict[str, Any] = Depends(require_admin)):
     """查询 AI 服务账户状态（管理员）：账户 + 角色读库，token 原文不返回。"""
@@ -61,7 +61,7 @@ async def get_ai_account(request: Request,
     }
 
 
-@router.post("/ai/account/reset-token", tags=["ai-admin"])
+@router.post("/v1/ai/account/reset-token", tags=["ai-admin"])
 async def reset_ai_token(request: Request,
                          user: Dict[str, Any] = Depends(require_admin)):
     """重置 AI 服务账户 token（管理员）：token_version 自增使旧 token 立即失效，

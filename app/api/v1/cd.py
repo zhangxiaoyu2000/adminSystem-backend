@@ -90,7 +90,7 @@ def _cd_project_item(row: Dict[str, Any]) -> Dict[str, Any]:
     }
 
 
-@router.get("/cd/tree", response_model=CdTreeResponse, tags=["cd"])
+@router.get("/v1/cd/tree", response_model=CdTreeResponse, tags=["cd"])
 async def get_cd_tree(request: Request,
                       user: Dict[str, Any] = Depends(require_permission("cd:manage"))):
     """目录树：folders 树形嵌套（children 递归）+ projects 平铺数组（每项带 folder_id 归属）。
@@ -114,7 +114,7 @@ async def get_cd_tree(request: Request,
     }
 
 
-@router.post("/cd/folders", response_model=CdFolderOut, tags=["cd"])
+@router.post("/v1/cd/folders", response_model=CdFolderOut, tags=["cd"])
 async def create_cd_folder(request: Request, payload: CdFolderCreateRequest,
                            user: Dict[str, Any] = Depends(require_permission("cd:manage"))):
     """新建文件夹：name 必填非空，parent_id 可空（null=根）；父不存在/同名（同父）400。"""
@@ -146,7 +146,7 @@ async def create_cd_folder(request: Request, payload: CdFolderCreateRequest,
             "parent_id": row.get("parent_id")}
 
 
-@router.put("/cd/folders/{folder_id}", response_model=CdFolderOut, tags=["cd"])
+@router.put("/v1/cd/folders/{folder_id}", response_model=CdFolderOut, tags=["cd"])
 async def update_cd_folder(request: Request, folder_id: int, payload: CdFolderUpdateRequest,
                            user: Dict[str, Any] = Depends(require_permission("cd:manage"))):
     """修改文件夹：name/parent_id 均可选（提交才改）；404；重名（同父）/父不存在 400。
@@ -214,7 +214,7 @@ async def update_cd_folder(request: Request, folder_id: int, payload: CdFolderUp
             "parent_id": result.get("parent_id")}
 
 
-@router.delete("/cd/folders/{folder_id}", response_model=CdDeleteResponse, tags=["cd"])
+@router.delete("/v1/cd/folders/{folder_id}", response_model=CdDeleteResponse, tags=["cd"])
 async def delete_cd_folder(request: Request, folder_id: int,
                            user: Dict[str, Any] = Depends(require_permission("cd:manage"))):
     """删除文件夹：404；非空（含子文件夹或项目）400 需先清空，成功出参 { "deleted": true }。"""
