@@ -43,6 +43,8 @@ class GithubAppUnitTest(unittest.TestCase):
                                return_value=repo), \
                 mock.patch.object(github_app.db, "save_deploy_key",
                                   return_value=True) as save, \
+                mock.patch.object(github_app.db, "get_deploy_key",
+                                  return_value=None), \
                 mock.patch.object(github_app.audit, "write_audit"):
             out = github_app.generate_deploy_key(1, "repo_7")
         self.assertEqual(out["repo_id"], 7)
