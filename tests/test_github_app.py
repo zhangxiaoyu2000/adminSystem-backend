@@ -1,4 +1,4 @@
-# -*- coding: utf-8 -*-
+﻿# -*- coding: utf-8 -*-
 """issue #125 GitHub App 配置与 deploy key 元数据单元测试。"""
 import os
 import unittest
@@ -37,18 +37,40 @@ class GithubAppUnitTest(unittest.TestCase):
             self.assertEqual(github_app.private_key_pem(), "")
             self.assertIsNone(github_app.installation_token(1))
 
+    def test_generate_deploy_key_uses_repo_pk(self):
+        repo = {"id": 7, "repo_id": "repo_7", "project_id": 1}
+        with mock.patch.object(github_app, "_resolve_owned_repo",
+                               return_value=repo), \
+                mock.patch.object(github_app.db, "save_deploy_key",
+                                  return_value=True) as save, \
+                mock.patch.object(github_app.audit, "write_audit"):
+            out = github_app.generate_deploy_key(1, "repo_7")
+        self.assertEqual(out["repo_id"], 7)
+        self.assertEqual(out["repo_key"], "repo_7")
+        self.assertTrue(out["public_key"].startswith("ssh-ed25519 "))
+        self.assertIn("BEGIN PRIVATE KEY", out["private_key_pem"])
+        self.assertEqual(save.call_args[0][0], 7)
+
+    def test_cross_project_repo_rejected(self):
+        with mock.patch.object(github_app.db, "resolve_project_repo_pk",
+                               return_value=9), \
+                mock.patch.object(github_app.db, "get_project_repo",
+                                  return_value={"id": 9, "project_id": 2}):
+            with self.assertRaises(ValueError):
+                github_app._resolve_owned_repo(1, "repo_9")
+
     def test_public_metadata_excludes_private(self):
-        row = {"repo_id": "repo_1", "deploy_key_ref": "dk_1",
+        row = {"id": 1, "repo_id": "repo_1", "deploy_key_ref": "dk_1",
                "deploy_key_public": "ssh-ed25519 AAAA", "deploy_key_created_at": None}
         with mock.patch.object(github_app.db, "get_deploy_key", return_value=row):
-            out = github_app.get_deploy_key_public("repo_1")
+            out = github_app.get_deploy_key_public(1)
         self.assertEqual(out["deploy_key_ref"], "dk_1")
         self.assertNotIn("private", str(out).lower())
 
     def test_public_metadata_empty_without_key(self):
         with mock.patch.object(github_app.db, "get_deploy_key",
                                return_value={"repo_id": "repo_1"}):
-            self.assertIsNone(github_app.get_deploy_key_public("repo_1"))
+            self.assertIsNone(github_app.get_deploy_key_public(1))
 
 
 if __name__ == "__main__":

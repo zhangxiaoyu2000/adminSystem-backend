@@ -3449,8 +3449,9 @@ def list_project_repos(project_id: int) -> List[Dict[str, Any]]:
         conn = get_conn()
         with conn.cursor() as cur:
             cur.execute(
-                "SELECT repo_id,full_name,default_branch,private "
-                "FROM project_repos WHERE project_id=%s ORDER BY repo_id",
+                "SELECT id,repo_id,full_name,default_branch,private,"
+                "deploy_key_ref FROM project_repos WHERE project_id=%s "
+                "ORDER BY repo_id",
                 (int(project_id),))
             return cur.fetchall()
     finally:
@@ -4572,15 +4573,17 @@ def release_named_lock(conn, name: str) -> None:
 
 # ---------------- GitHub App / deploy key（issue #125） ----------------
 
-def get_project_repo(repo_id: str) -> Optional[Dict[str, Any]]:
+def get_project_repo(repo_pk: int) -> Optional[Dict[str, Any]]:
+    """按 project_repos.id（整数主键）查询仓库。"""
     conn = None
     try:
         conn = get_conn()
         with conn.cursor() as cur:
             cur.execute(
-                "SELECT repo_id,project_id,full_name,default_branch,private,"
-                "clone_url FROM project_repos WHERE repo_id=%s LIMIT 1",
-                (str(repo_id),))
+                "SELECT id,repo_id,project_id,full_name,default_branch,private,"
+                "clone_url,deploy_key_ref,deploy_key_public,"
+                "deploy_key_created_at FROM project_repos WHERE id=%s LIMIT 1",
+                (int(repo_pk),))
             return cur.fetchone()
     finally:
         if conn:
@@ -4631,7 +4634,7 @@ def upsert_github_installation(installation_id: int, owner: str,
             conn.close()
 
 
-def save_deploy_key(repo_id: str, deploy_key_ref: str, public_key: str,
+def save_deploy_key(repo_pk: int, deploy_key_ref: str, public_key: str,
                     private_key_enc: str) -> bool:
     conn = None
     try:
@@ -4641,9 +4644,9 @@ def save_deploy_key(repo_id: str, deploy_key_ref: str, public_key: str,
             cur.execute(
                 "UPDATE project_repos SET deploy_key_ref=%s,deploy_key_public=%s,"
                 "deploy_key_private_enc=%s,deploy_key_created_at=NOW() "
-                "WHERE repo_id=%s",
+                "WHERE id=%s",
                 (str(deploy_key_ref)[:128], str(public_key), str(private_key_enc),
-                 str(repo_id)))
+                 int(repo_pk)))
             ok = int(cur.rowcount or 0) > 0
             conn.commit()
             return ok
@@ -4659,23 +4662,23 @@ def save_deploy_key(repo_id: str, deploy_key_ref: str, public_key: str,
             conn.close()
 
 
-def get_deploy_key(repo_id: str) -> Optional[Dict[str, Any]]:
-    """deploy key 元数据（不含私钥密文/明文）。"""
+def get_deploy_key(repo_pk: int) -> Optional[Dict[str, Any]]:
+    """deploy key 元数据（不含私钥密文/明文）。repo_pk=project_repos.id。"""
     conn = None
     try:
         conn = get_conn()
         with conn.cursor() as cur:
             cur.execute(
-                "SELECT repo_id,deploy_key_ref,deploy_key_public,"
-                "deploy_key_created_at FROM project_repos WHERE repo_id=%s "
-                "LIMIT 1", (str(repo_id),))
+                "SELECT id,repo_id,deploy_key_ref,deploy_key_public,"
+                "deploy_key_created_at FROM project_repos WHERE id=%s "
+                "LIMIT 1", (int(repo_pk),))
             return cur.fetchone()
     finally:
         if conn:
             conn.close()
 
 
-def get_deploy_key_private_enc(repo_id: str) -> Optional[str]:
+def get_deploy_key_private_enc(repo_pk: int) -> Optional[str]:
     """内部读取 deploy key 私钥密文（仅供凭证接口解密使用，禁止出参）。"""
     conn = None
     try:
@@ -4683,7 +4686,7 @@ def get_deploy_key_private_enc(repo_id: str) -> Optional[str]:
         with conn.cursor() as cur:
             cur.execute(
                 "SELECT deploy_key_private_enc FROM project_repos "
-                "WHERE repo_id=%s LIMIT 1", (str(repo_id),))
+                "WHERE id=%s LIMIT 1", (int(repo_pk),))
             row = cur.fetchone()
             return (row or {}).get("deploy_key_private_enc")
     finally:
@@ -4691,8 +4694,8 @@ def get_deploy_key_private_enc(repo_id: str) -> Optional[str]:
             conn.close()
 
 
-def revoke_deploy_key(repo_id: str) -> bool:
-    """吊销 deploy key（清空引用/公私钥/时间），返回是否有行受影响。"""
+def revoke_deploy_key(repo_pk: int) -> bool:
+    """吊销 deploy key（清空引用/公私钥/时间），repo_pk=project_repos.id。"""
     conn = None
     try:
         conn = get_conn()
@@ -4701,7 +4704,7 @@ def revoke_deploy_key(repo_id: str) -> bool:
             cur.execute(
                 "UPDATE project_repos SET deploy_key_ref=NULL,"
                 "deploy_key_public=NULL,deploy_key_private_enc=NULL,"
-                "deploy_key_created_at=NULL WHERE repo_id=%s", (str(repo_id),))
+                "deploy_key_created_at=NULL WHERE id=%s", (int(repo_pk),))
             ok = int(cur.rowcount or 0) > 0
             conn.commit()
             return ok

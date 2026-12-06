@@ -61,12 +61,22 @@ def installation_token(installation_id: int) -> Optional[str]:
     return None
 
 
-def generate_deploy_key(project_id: int, repo_id: str,
+def _resolve_owned_repo(project_id: int, repo_ref) -> Dict[str, Any]:
+    """把整数 repo_id / repo_xxx / full_name 解析为项目内仓库并校验归属。"""
+    repo_pk = db.resolve_project_repo_pk(int(project_id), repo_ref)
+    if not repo_pk:
+        raise ValueError("仓库不存在或不属于项目: %s" % repo_ref)
+    repo = db.get_project_repo(int(repo_pk))
+    if not repo or int(repo.get("project_id") or 0) != int(project_id):
+        raise ValueError("仓库不属于项目: %s" % repo_ref)
+    return repo
+
+
+def generate_deploy_key(project_id: int, repo_id,
                         actor: str = "system") -> Dict[str, Any]:
     """生成并登记 deploy key；返回内部结构（含私钥，仅供凭证/manifest 使用）。"""
-    repo = db.get_project_repo(str(repo_id))
-    if not repo:
-        raise ValueError("仓库不存在: %s" % repo_id)
+    repo = _resolve_owned_repo(project_id, repo_id)
+    repo_pk = int(repo["id"])
     key = ed25519.Ed25519PrivateKey.generate()
     private_pem = key.private_bytes(
         encoding=serialization.Encoding.PEM,
@@ -77,45 +87,50 @@ def generate_deploy_key(project_id: int, repo_id: str,
         format=serialization.PublicFormat.OpenSSH).decode("utf-8")
     ref = "dk_" + uuid.uuid4().hex[:16]
     encrypted = crypto.encrypt_text(private_pem)
-    if not db.save_deploy_key(str(repo_id), ref, public_key, encrypted):
-        raise ValueError("仓库不存在或 deploy key 写入失败: %s" % repo_id)
-    audit.write_audit(actor, "github.deploy_key.create", "repo", repo_id,
+    if not db.save_deploy_key(repo_pk, ref, public_key, encrypted):
+        raise ValueError("deploy key 写入失败: %s" % repo_id)
+    audit.write_audit(actor, "github.deploy_key.create", "repo", repo_pk,
                       detail={"project_id": int(project_id),
                               "deploy_key_ref": ref})
     return {
-        "repo_id": str(repo_id),
+        "repo_id": repo_pk,
+        "repo_key": repo.get("repo_id") or "",
         "deploy_key_ref": ref,
         "public_key": public_key,
         "private_key_pem": private_pem,
-        "host_alias": "github-repo-%s" % repo_id,
+        "host_alias": "github-repo-%s" % repo_pk,
     }
 
 
-def revoke_deploy_key(project_id: int, repo_id: str,
+def revoke_deploy_key(project_id: int, repo_id,
                       actor: str = "system") -> bool:
-    ok = db.revoke_deploy_key(str(repo_id))
+    repo = _resolve_owned_repo(project_id, repo_id)
+    repo_pk = int(repo["id"])
+    ok = db.revoke_deploy_key(repo_pk)
     if ok:
-        audit.write_audit(actor, "github.deploy_key.revoke", "repo", repo_id,
+        audit.write_audit(actor, "github.deploy_key.revoke", "repo", repo_pk,
                           detail={"project_id": int(project_id)})
     return ok
 
 
-def get_deploy_key_public(repo_id: str) -> Optional[Dict[str, Any]]:
-    """对外/内部元数据（不含私钥）。"""
-    row = db.get_deploy_key(str(repo_id))
+def get_deploy_key_public(repo_pk: int) -> Optional[Dict[str, Any]]:
+    """对外/内部元数据（不含私钥）；repo_pk=project_repos.id。"""
+    row = db.get_deploy_key(int(repo_pk))
     if not row or not row.get("deploy_key_ref"):
         return None
+    created = row.get("deploy_key_created_at")
     return {
-        "repo_id": row.get("repo_id"),
+        "repo_id": int(row.get("id") or 0),
+        "repo_key": row.get("repo_id") or "",
         "deploy_key_ref": row.get("deploy_key_ref"),
         "public_key": row.get("deploy_key_public") or "",
-        "created_at": row.get("deploy_key_created_at"),
+        "created_at": created.isoformat() + "Z" if hasattr(created, "isoformat") else created,
     }
 
 
-def get_deploy_key_private(repo_id: str) -> Optional[str]:
+def get_deploy_key_private(repo_pk: int) -> Optional[str]:
     """内部读取私钥明文（仅凭证接口使用，禁止出现在 HTTP 出参）。"""
-    encrypted = db.get_deploy_key_private_enc(str(repo_id))
+    encrypted = db.get_deploy_key_private_enc(int(repo_pk))
     if not encrypted:
         return None
     return crypto.decrypt_text(encrypted)
