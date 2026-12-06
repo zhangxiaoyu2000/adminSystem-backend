@@ -232,9 +232,14 @@ async def create_cd_hook(project_id: int, payload: CdHookCreateRequest,
                    "（hook id=%d）" % conflict)
 
     token = _gen_token()
-    hook_id = await db.async_call(
-        db.create_cd_hook, project_id, name, container_name, registry, tag,
-        config_extra, token)
+    try:
+        hook_id = await db.async_call(
+            db.create_cd_hook, project_id, name, container_name, registry, tag,
+            config_extra, token)
+    except ValueError as exc:
+        raise HTTPException(status_code=400, detail=str(exc))
+    except LookupError as exc:
+        raise HTTPException(status_code=404, detail=str(exc))
     row = await db.async_call(db.get_cd_hook_output_row, hook_id)
     _spawn_env_check(hook_id)
     return _hook_out(row)
@@ -278,7 +283,12 @@ async def update_cd_hook(hook_id: int, payload: CdHookUpdateRequest,
                        "（hook id=%d）" % conflict)
 
     if updates:
-        await db.async_call(db.update_cd_hook_fields, hook_id, updates)
+        try:
+            await db.async_call(db.update_cd_hook_fields, hook_id, updates)
+        except ValueError as exc:
+            raise HTTPException(status_code=400, detail=str(exc))
+        except LookupError as exc:
+            raise HTTPException(status_code=404, detail=str(exc))
         _spawn_env_check(hook_id)
     row = await db.async_call(db.get_cd_hook_output_row, hook_id)
     return _hook_out(row)

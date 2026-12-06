@@ -2693,6 +2693,27 @@ def create_cd_project(folder_id: int, name: str, project_type: str,
             conn.close()
 
 
+def _lock_cd_hook_uniqueness(cur):
+    """跨进程序列化钩子唯一性写入和项目服务器变更。连接关闭时释放锁。"""
+    cur.execute("SELECT GET_LOCK(CONCAT('cd-hooks:', LEFT(SHA2(DATABASE(), 256), 48)), 30) AS acquired")
+    if (cur.fetchone() or {}).get("acquired") != 1:
+        raise RuntimeError("无法取得钩子唯一性锁")
+
+
+def _check_cd_hook_uniqueness(cur, project_id, name, container_name, exclude=0):
+    cur.execute("SELECT id FROM cd_hooks WHERE project_id=%s AND name=%s AND id<>%s LIMIT 1",
+                (project_id, name, exclude))
+    if cur.fetchone():
+        raise ValueError("钩子名称 name 在项目内已存在")
+    cur.execute(
+        "SELECT h.id FROM cd_hooks h JOIN cd_projects p ON p.id=h.project_id "
+        "JOIN cd_projects t ON t.id=%s WHERE h.container_name=%s AND h.id<>%s "
+        "AND p.server_ip <=> t.server_ip LIMIT 1",
+        (project_id, container_name, exclude))
+    if cur.fetchone():
+        raise ValueError("容器名称 container_name 与同服务器既有钩子冲突")
+
+
 def update_cd_project(project_id: int, updates: Dict[str, Any]) -> Any:
     """按提交字段增量更新项目并同事务回读（update_role 先例），返回更新后行。
 
@@ -2727,7 +2748,18 @@ def update_cd_project(project_id: int, updates: Dict[str, Any]) -> Any:
     try:
         conn = get_conn()
         with conn.cursor() as cur:
+            if "server_ip" in updates:
+                _lock_cd_hook_uniqueness(cur)
             conn.begin()
+            if "server_ip" in updates:
+                cur.execute(
+                    "SELECT h.id FROM cd_hooks h JOIN cd_hooks other "
+                    "ON other.container_name=h.container_name AND other.id<>h.id "
+                    "JOIN cd_projects p ON p.id=other.project_id "
+                    "WHERE h.project_id=%s AND (p.server_ip <=> %s OR other.project_id=%s) LIMIT 1",
+                    (int(project_id), updates["server_ip"], int(project_id)))
+                if cur.fetchone():
+                    raise ValueError("目标服务器存在同名容器")
             if sets:
                 cur.execute(
                     "UPDATE cd_projects SET " + ",".join(sets) + " WHERE id=%s",
@@ -2743,6 +2775,10 @@ def update_cd_project(project_id: int, updates: Dict[str, Any]) -> Any:
             if not row:
                 return "not_found"
             return row
+    except ValueError:
+        if conn:
+            conn.rollback()
+        raise
     except Exception:
         if conn:
             try:
@@ -3000,7 +3036,12 @@ def create_cd_hook(project_id: int, name: str, container_name: str,
     try:
         conn = get_conn()
         with conn.cursor() as cur:
+            _lock_cd_hook_uniqueness(cur)
             conn.begin()
+            cur.execute("SELECT id FROM cd_projects WHERE id=%s", (int(project_id),))
+            if not cur.fetchone():
+                raise LookupError("项目不存在")
+            _check_cd_hook_uniqueness(cur, int(project_id), name, container_name)
             cur.execute(
                 "INSERT INTO cd_hooks (project_id,name,container_name,"
                 "registry,tag,config_extra,webhook_token) "
@@ -3032,7 +3073,16 @@ def update_cd_hook_fields(hook_id: int, fields: Dict[str, Any]) -> bool:
     try:
         conn = get_conn()
         with conn.cursor() as cur:
+            _lock_cd_hook_uniqueness(cur)
             conn.begin()
+            cur.execute("SELECT project_id, name, container_name FROM cd_hooks WHERE id=%s",
+                        (int(hook_id),))
+            current = cur.fetchone()
+            if not current:
+                raise LookupError("钩子不存在")
+            _check_cd_hook_uniqueness(
+                cur, int(current["project_id"]), fields.get("name", current["name"]),
+                fields.get("container_name", current["container_name"]), int(hook_id))
             sets = ", ".join(k + "=%s" for k, _ in items)
             cur.execute(
                 "UPDATE cd_hooks SET " + sets + " WHERE id=%s",

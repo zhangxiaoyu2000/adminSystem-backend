@@ -484,7 +484,10 @@ async def update_cd_project(request: Request, project_id: int,
             raise HTTPException(status_code=400, detail="同级已存在同名项目")
 
     # 8) 更新并同事务回读（未提交字段保持原值，敏感字段空值不覆盖）
-    result = await db.async_call(db.update_cd_project, int(project_id), updates)
+    try:
+        result = await db.async_call(db.update_cd_project, int(project_id), updates)
+    except ValueError as exc:
+        raise HTTPException(status_code=400, detail=str(exc))
     if result == "not_found":
         raise HTTPException(status_code=404, detail="项目不存在")
     if not isinstance(result, dict):
