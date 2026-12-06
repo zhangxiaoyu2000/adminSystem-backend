@@ -90,3 +90,31 @@ def decrypt_text(cipher: Optional[str]) -> Optional[str]:
     except InvalidToken as e:
         raise ValueError("解密失败: 密文无效或密钥不匹配") from e
     return plain.decode("utf-8")
+
+
+# ---------------- 行级凭据解密（project-cd 调用方口径，issue #57 返工） ----------------
+# cd_env_check/ssh 链路要求「可用明文」（#53 模块口径），而 #89 起 password/
+# sudo_password 落库为 Fernet 密文——凡从 cd_projects 读出密码交给 SSH 执行器的
+# 调用方（#57 环境检查、#58 环境检查端点、#60 手动部署 ssh_config 组装）都必须
+# 先经本口径解密，否则拿密文当密码必然认证失败（审核意见 2026-12-06）。
+
+_CIPHER_PREFIX = "gAAAAA"
+
+
+def looks_like_cipher(value: Optional[str]) -> bool:
+    """判断值是否形如 Fernet 密文（版本字节 0x80 的 urlsafe base64 固定前缀
+    gAAAAA）。#89 前存量明文行不会命中该前缀，按明文原样透传。"""
+    return isinstance(value, str) and value.startswith(_CIPHER_PREFIX)
+
+
+def decrypt_credentials(row: Optional[dict],
+                        fields=("password", "sudo_password")) -> dict:
+    """行级凭据列解密：命中密文前缀的字段经 decrypt_text 解出明文，其余
+    （None/空串/#89 前存量明文）原样透传；解密失败（密钥不匹配/脏数据）抛
+    ValueError，由调用方决定跳过或失败兜底。返回新 dict，不改入参行。"""
+    out = dict(row or {})
+    for field in fields:
+        raw = out.get(field)
+        if looks_like_cipher(raw):
+            out[field] = decrypt_text(raw)
+    return out

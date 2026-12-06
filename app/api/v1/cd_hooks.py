@@ -22,6 +22,9 @@
 - 创建/更新成功后 fire-and-forget 异步触发一次环境检查执行器（#53）：响应不
   等待检查完成，last_check 由执行器回写；执行器异常吞掉记日志（SSH 类异常不
   回写 last_check，见 #53 模块口径）。空请求体 PUT（无字段更新）不触发。
+- 凭据口径（#89 Fernet 落库）：交给执行器前 password/sudo_password 经
+  crypto.decrypt_credentials 解密（密文→明文、存量明文透传），解密失败记
+  warning 跳过本次检查；#58/#60 落地时同口径。
 
 独立路由文件说明：cd.py 为项目 CRUD 主文件，本张新建 cd_hooks.py 挂载路由，
 与 #58（webhook/手动部署）文件互不叠加。
@@ -35,6 +38,7 @@ from typing import Any, Dict, List, Optional
 from fastapi import APIRouter, Depends, HTTPException, Request
 
 from app.api.deps import check_rate_limit
+from app.core import crypto
 from app.core.security import require_permission
 from app.db import database as db
 from app.models.schemas import (CdDeleteResponse, CdHookCreateRequest,
@@ -142,16 +146,29 @@ def _check_config_extra(value: Any) -> Optional[str]:
 
 
 async def _run_env_check_bg(hook_id: int) -> None:
-    """后台执行一次环境检查：联查钩子+项目服务器行，丢线程执行（SSH/HTTP 阻塞）。
+    """后台执行一次环境检查：联查钩子+项目服务器行 → 凭据解密 → 丢线程执行。
 
-    异常一律吞掉记日志（fire-and-forget 口径；SSH 类异常执行器自身不回写
-    last_check，见 #53 模块口径）。
+    凭据口径（#89 Fernet 落库）：password/sudo_password 经
+    crypto.decrypt_credentials 解密（密文解出明文、#89 前存量明文原样透传），
+    解密失败（密钥不匹配/脏数据）记 warning 并跳过本次检查不抛出——否则拿
+    密文当密码 SSH 必然认证失败、last_check 永远 null（审核意见 2026-12-06）。
+    执行器异常一律吞掉记日志（fire-and-forget 口径；SSH 类异常执行器自身不
+    回写 last_check，见 #53 模块口径）。#58 环境检查端点、#60 手动部署组装
+    ssh_config 时同口径解密（crypto.decrypt_credentials）。
     """
     try:
         row = await db.async_call(db.get_cd_hook_with_project, hook_id)
         if not row:
             return
-        await asyncio.to_thread(cd_env_check.run_env_check, row, row)
+        creds = crypto.decrypt_credentials(row)
+    except ValueError as exc:
+        logger.warning("环境检查跳过：凭据解密失败 hook_id=%s: %s", hook_id, exc)
+        return
+    except Exception as exc:  # noqa: BLE001 后台任务必须吞异常
+        logger.warning("环境检查异步执行失败 hook_id=%s: %s", hook_id, exc)
+        return
+    try:
+        await asyncio.to_thread(cd_env_check.run_env_check, creds, creds)
     except Exception as exc:  # noqa: BLE001 后台任务必须吞异常
         logger.warning("环境检查异步执行失败 hook_id=%s: %s", hook_id, exc)
 
