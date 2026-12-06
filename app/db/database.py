@@ -3152,3 +3152,53 @@ def reset_cd_hook_webhook_token(hook_id: int, webhook_token: str) -> bool:
     finally:
         if conn:
             conn.close()
+
+
+# ---------------- project-cd webhook/手动部署上下文（issue #60） ----------------
+# 联查钩子 + 项目 + 目标服务器凭据（含 #57 的 *_enc 标记）；webhook 按 token、
+# 手动部署按 hook_id。SQL 只在 database.py，解密与出参组装在路由层。
+
+_CD_DEPLOY_COLUMNS = (
+    "h.id,h.project_id,h.name,h.container_name,h.registry,h.tag,"
+    "h.config_extra,h.webhook_token,"
+    "p.name AS project_name,p.server_ip,p.ssh_port,p.username,"
+    "p.password,p.password_enc,p.sudo_password,p.sudo_password_enc"
+)
+
+
+def get_cd_deploy_context_by_token(webhook_token: str
+                                   ) -> Optional[Dict[str, Any]]:
+    """按 webhook_token 查钩子与项目服务器配置；token 无效返回 None。异常向上抛。"""
+    conn = None
+    try:
+        conn = get_conn()
+        with conn.cursor() as cur:
+            cur.execute(
+                "SELECT " + _CD_DEPLOY_COLUMNS + " FROM cd_hooks h "
+                "JOIN cd_projects p ON p.id=h.project_id "
+                "WHERE h.webhook_token=%s LIMIT 1",
+                (str(webhook_token),),
+            )
+            return cur.fetchone()
+    finally:
+        if conn:
+            conn.close()
+
+
+def get_cd_deploy_context_by_hook(hook_id: int) -> Optional[Dict[str, Any]]:
+    """按 hook_id 查钩子与项目服务器配置；钩子不存在返回 None。异常向上抛。"""
+    conn = None
+    try:
+        conn = get_conn()
+        with conn.cursor() as cur:
+            cur.execute(
+                "SELECT " + _CD_DEPLOY_COLUMNS + " FROM cd_hooks h "
+                "JOIN cd_projects p ON p.id=h.project_id "
+                "WHERE h.id=%s LIMIT 1",
+                (int(hook_id),),
+            )
+            return cur.fetchone()
+    finally:
+        if conn:
+            conn.close()
+
