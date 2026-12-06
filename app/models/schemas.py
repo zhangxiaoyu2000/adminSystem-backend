@@ -532,6 +532,14 @@ class CdWebhookResetOut(BaseModel):
     webhook_url: str
 
 
+class CdEnvCheckOut(BaseModel):
+    # POST /v1/cd/hooks/{hook_id}/check 出参契约（#58）：
+    # 同步返回探测结论并已回写钩子 last_check（checked_at 在 last_check 内）
+    registry_ok: bool
+    registry_message: str
+    docker_installed: bool
+
+
 
 # ---------------- ai-collab：AI 项目上下文（issue #68） ----------------
 
