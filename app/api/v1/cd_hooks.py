@@ -8,6 +8,7 @@
 - DELETE /v1/cd/hooks/{hook_id}                  删除钩子
 - POST   /v1/cd/hooks/{hook_id}/webhook-reset    重置 webhook
 - POST   /v1/cd/hooks/{hook_id}/check            环境检查（#58）
+- POST   /v1/cd/hooks/{hook_id}/docker-install   docker 安装（#59）
 
 鉴权口径：cd:manage 权限点守护（require_permission 工厂，admin 角色代码内天然
 放行），限流统一 check_rate_limit。
@@ -40,12 +41,12 @@ from fastapi import APIRouter, Depends, HTTPException, Request
 
 from app.api.deps import check_rate_limit
 from app.core import crypto
-from app.core.security import require_permission
+from app.core.security import get_client_ip, require_permission
 from app.db import database as db
-from app.models.schemas import (CdDeleteResponse, CdEnvCheckOut,
-                                CdHookCreateRequest, CdHookOut,
+from app.models.schemas import (CdDeleteResponse, CdDockerInstallOut,
+                                CdEnvCheckOut, CdHookCreateRequest, CdHookOut,
                                 CdHookUpdateRequest, CdWebhookResetOut)
-from app.services import cd_deployer, cd_env_check
+from app.services import cd_deployer, cd_docker, cd_env_check
 
 router = APIRouter()
 logger = logging.getLogger(__name__)
@@ -366,3 +367,53 @@ async def check_cd_hook_env(hook_id: int, request: Request,
         "registry_message": result.get("registry_message") or "",
         "docker_installed": bool(result.get("docker_installed")),
     }
+
+
+@router.post("/v1/cd/hooks/{hook_id}/docker-install",
+             response_model=CdDockerInstallOut, status_code=202, tags=["cd"])
+async def install_docker_on_server(hook_id: int, request: Request,
+                                   user: Dict[str, Any] = Depends(
+                                       require_permission("cd:manage"))):
+    """docker 安装（#59）：同步预检已安装 → 受理后异步执行安装流程。
+
+    - 404：钩子不存在；
+    - 500：SSH 不可用或凭据解密失败（带原因）；
+    - 409：目标服务器已安装 docker（不创建执行记录）；
+    - 202：{accepted:true, execution_id}，安装任务进入项目串行队列
+      （trigger=docker-install；直连失败自动转平台中转，见 cd_docker）。
+    """
+    check_rate_limit(request)
+
+    row = await db.async_call(db.get_cd_hook_with_project, hook_id)
+    if not row:
+        raise HTTPException(status_code=404, detail="钩子不存在")
+    try:
+        creds = crypto.decrypt_credentials(row)
+    except ValueError as exc:
+        raise HTTPException(
+            status_code=500,
+            detail="docker 安装失败：凭据解密失败（%s）" % str(exc)[:200])
+
+    ssh_config = cd_docker.ssh_config_from_row(creds)
+    try:
+        installed = await db.async_call(cd_docker.docker_installed, ssh_config)
+    except Exception as exc:  # SSH 连接/认证/超时
+        raise HTTPException(
+            status_code=500,
+            detail="docker 安装失败：SSH 不可用（%s）" % str(exc)[:200])
+    if installed:
+        raise HTTPException(status_code=409, detail="目标服务器已安装 docker")
+
+    source_ip = get_client_ip(request)
+    try:
+        execution_id = await db.async_call(
+            cd_docker.enqueue_install, int(row["project_id"]), hook_id,
+            ssh_config, source_ip)
+    except ValueError as exc:
+        raise HTTPException(status_code=400, detail=str(exc))
+    except Exception as exc:  # noqa: BLE001
+        raise HTTPException(
+            status_code=500,
+            detail="docker 安装任务入队失败，请稍后重试（%s）" % str(exc)[:200])
+
+    return {"accepted": True, "execution_id": int(execution_id)}

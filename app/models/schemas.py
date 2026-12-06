@@ -540,6 +540,13 @@ class CdEnvCheckOut(BaseModel):
     docker_installed: bool
 
 
+class CdDockerInstallOut(BaseModel):
+    # POST /v1/cd/hooks/{hook_id}/docker-install 受理出参（202）：
+    # accepted=true + 执行记录 id（实际安装异步入项目队列，trigger=docker-install）
+    accepted: bool
+    execution_id: int
+
+
 
 # ---------------- ai-collab：AI 项目上下文（issue #68） ----------------
 
