@@ -2,6 +2,8 @@
 """一次性迁移（编号 04）：新增 project-cd 五张表 + cd:manage 权限点/菜单种子。
 
 用法: python3 migrate_cd.py
+附加（2026-12-06 / issue #57）：补齐 cd_projects 的 repo_secret_enc/password_enc/
+sudo_password_enc 凭据标记列，并对存量行一次性回填（幂等，重复执行安全）。
 幂等：表已存在时跳过；权限点 INSERT IGNORE，可重复执行零变化；
 不修改 schema.sql（结构变更统一走独立编号迁移文件）。
 权限口径：cd:manage 管整个模块（页面可见 + 全部写操作，is_menu/is_button/is_api 同置 1），
@@ -9,6 +11,73 @@ admin 角色代码通配天然拥有，不写 role_permissions（沿用 migrate_
 permissions 表无独立路由列，路由 /projects 沿用 description 携带（settings 菜单先例口径）。
 """
 from app.db import database as db
+
+# 凭据加密标记列（issue #57 返工，2026-12-06）：cd_projects 敏感列保持 #89 的裸
+# Fernet token 格式不变（#55 写入、#68 读路径兼容），新增同名 *_enc 标记显式区分
+# 「存量明文(0) / Fernet 密文(1)」，读取方只看标记，不再用 gAAAAA 前缀猜测。
+CREDENTIAL_FLAG_COLUMNS = [
+    ("repo_secret_enc",
+     "ALTER TABLE cd_projects ADD COLUMN repo_secret_enc TINYINT(1) NOT NULL "
+     "DEFAULT 0 COMMENT 'repo_secret 是否 Fernet 密文（0=存量明文 1=密文）' "
+     "AFTER repo_secret"),
+    ("password_enc",
+     "ALTER TABLE cd_projects ADD COLUMN password_enc TINYINT(1) NOT NULL "
+     "DEFAULT 0 COMMENT 'password 是否 Fernet 密文（0=存量明文 1=密文）' "
+     "AFTER password"),
+    ("sudo_password_enc",
+     "ALTER TABLE cd_projects ADD COLUMN sudo_password_enc TINYINT(1) NOT NULL "
+     "DEFAULT 0 COMMENT 'sudo_password 是否 Fernet 密文（0=存量明文 1=密文）' "
+     "AFTER sudo_password"),
+]
+
+
+def ensure_credential_flag_columns(cur):
+    """幂等补齐 cd_projects 的三个凭据加密标记列（已存在则跳过）。"""
+    for column, ddl in CREDENTIAL_FLAG_COLUMNS:
+        cur.execute(
+            "SELECT COUNT(*) AS n FROM information_schema.COLUMNS "
+            "WHERE TABLE_SCHEMA=DATABASE() AND TABLE_NAME='cd_projects' "
+            "AND COLUMN_NAME=%s",
+            (column,))
+        exists = int((cur.fetchone() or {}).get("n") or 0)
+        if exists:
+            print("[ok] cd_projects.%s already exists" % column)
+            continue
+        cur.execute(ddl)
+        print("[ok] added cd_projects.%s" % column)
+
+
+def backfill_credential_flags(cur):
+    """一次性回填存量凭据标记（可重复执行，已标记行跳过）。
+
+    判定口径：值符合 Fernet token 结构（is_fernet_token）即标记为密文，包括
+    「结构合法但当前密钥解不开」的损坏/换钥密文——运行期按标记解密失败会显式
+    抛错，绝不会把它当明文使用；不以 gAAAAA 开头的任意存量明文保持标记 0。
+    返回本次标记的列数。
+    """
+    from app.core import crypto
+
+    cur.execute(
+        "SELECT id,repo_secret,repo_secret_enc,password,password_enc,"
+        "sudo_password,sudo_password_enc FROM cd_projects")
+    rows = cur.fetchall() or []
+    marked = 0
+    for row in rows:
+        sets = []
+        for field in ("repo_secret", "password", "sudo_password"):
+            value = row.get(field)
+            if row.get(field + "_enc") or not value:
+                continue
+            if crypto.is_fernet_token(value):
+                sets.append(field + "_enc=1")
+        if sets:
+            cur.execute(
+                "UPDATE cd_projects SET " + ",".join(sets) + " WHERE id=%s",
+                (int(row["id"]),))
+            marked += len(sets)
+    print("[ok] credential flags backfilled: %d" % marked)
+    return marked
+
 
 # 五张表建表语句（CREATE TABLE IF NOT EXISTS，配合 SHOW TABLES 判断跳过）
 CREATE_TABLES = [
@@ -98,6 +167,10 @@ def main():
                 else:
                     cur.execute(sql)
                     print("[ok] created table %s" % table)
+
+            # 1.5) 凭据加密标记列 + 存量回填（issue #57 返工，幂等）
+            ensure_credential_flag_columns(cur)
+            backfill_credential_flags(cur)
 
             # 2) 权限点/菜单种子（INSERT IGNORE 幂等）
             for name, is_menu, is_button, is_api, description in NEW_PERMISSIONS:

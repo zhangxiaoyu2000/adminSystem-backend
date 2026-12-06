@@ -2549,7 +2549,8 @@ def get_cd_hook_with_project(hook_id: int) -> Optional[Dict[str, Any]]:
         with conn.cursor() as cur:
             cur.execute(
                 "SELECT h.id,h.project_id,h.name,h.container_name,h.registry,h.tag,"
-                "p.server_ip,p.ssh_port,p.username,p.password,p.sudo_password "
+                "p.server_ip,p.ssh_port,p.username,"
+                "p.password,p.password_enc,p.sudo_password,p.sudo_password_enc "
                 "FROM cd_hooks h JOIN cd_projects p ON p.id=h.project_id "
                 "WHERE h.id=%s LIMIT 1",
                 (int(hook_id),),
@@ -2600,7 +2601,8 @@ def update_cd_hook_last_check(hook_id: int, last_check: Dict[str, Any]) -> bool:
 
 _CD_PROJECT_COLUMNS = (
     "id,folder_id,name,project_type,tech_stack,repo,is_private,"
-    "repo_secret,server_ip,ssh_port,username,password,sudo_password"
+    "repo_secret,repo_secret_enc,server_ip,ssh_port,username,"
+    "password,password_enc,sudo_password,sudo_password_enc"
 )
 
 
@@ -2664,14 +2666,20 @@ def create_cd_project(folder_id: int, name: str, project_type: str,
             if cur.fetchone():
                 conn.rollback()
                 raise ValueError("同级已存在同名项目")
+            # 非空敏感值由路由层 crypto.encrypt_text 加密后传入，故非空即密文（_enc=1）；
+            # 空值落 NULL/空串且标记 0（#57 凭据标记口径）。
             cur.execute(
                 "INSERT INTO cd_projects "
                 "(folder_id,name,project_type,tech_stack,repo,is_private,"
-                "repo_secret,server_ip,ssh_port,username,password,sudo_password) "
-                "VALUES (%s,%s,%s,%s,%s,%s,%s,%s,%s,%s,%s,%s)",
+                "repo_secret,repo_secret_enc,server_ip,ssh_port,username,"
+                "password,password_enc,sudo_password,sudo_password_enc) "
+                "VALUES (%s,%s,%s,%s,%s,%s,%s,%s,%s,%s,%s,%s,%s,%s,%s)",
                 (int(folder_id), str(name), str(project_type), str(tech_stack),
-                 str(repo), bool(is_private), repo_secret, (server_ip or "")[:64],
-                 int(ssh_port), (username or "")[:64], password, sudo_password),
+                 str(repo), bool(is_private), repo_secret,
+                 1 if repo_secret else 0, (server_ip or "")[:64],
+                 int(ssh_port), (username or "")[:64], password,
+                 1 if password else 0, sudo_password,
+                 1 if sudo_password else 0),
             )
             cur.execute(
                 "SELECT " + _CD_PROJECT_COLUMNS + " FROM cd_projects "
@@ -2731,11 +2739,14 @@ def update_cd_project(project_id: int, updates: Dict[str, Any]) -> Any:
         "repo": lambda v: str(v),
         "is_private": lambda v: bool(v),
         "repo_secret": lambda v: v,
+        "repo_secret_enc": lambda v: int(v),
         "server_ip": lambda v: (str(v) or "")[:64],
         "ssh_port": lambda v: int(v),
         "username": lambda v: (str(v) or "")[:64],
         "password": lambda v: v,
+        "password_enc": lambda v: int(v),
         "sudo_password": lambda v: v,
+        "sudo_password_enc": lambda v: int(v),
     }
     sets: List[str] = []
     params: List[Any] = []

@@ -3,7 +3,8 @@
 
 供 pipeline/代码审查 skill 读取远端仓库地址与私有仓库凭证（领取 issue、推送
 进度用）。数据读取 project-cd 的 cd_projects 表（issue #55 落库），repo_secret
-为 Fernet 密文列，本层经 app.core.crypto.decrypt_text 解密后以明文出参——
+为 Fernet 密文列，本层按 repo_secret_enc 标记经 app.core.crypto.decrypt_credentials
+解密后以明文出参——
 凭证仅此接口回显，浏览器端无对应入口，进度/通知等其他接口不得回显凭证。
 
 鉴权：AI 服务账户认证（#65 token_version 校验在 decode_request_token 全局
@@ -62,7 +63,10 @@ async def get_ai_project_context(
     repo_secret = ""
     if is_private and row.get("repo_secret"):
         try:
-            repo_secret = crypto.decrypt_text(row.get("repo_secret")) or ""
+            # 与 #57/#58/#60 同一凭据口径：按 repo_secret_enc 标记决定是否解密，
+            # 存量明文原样返回（不能只看 gAAAAA 前缀，审核意见 2026-12-06）。
+            repo_secret = crypto.decrypt_credentials(
+                row, fields=("repo_secret",)).get("repo_secret") or ""
         except Exception:
             # 密钥轮换/密文损坏：不回显密文本身，凭证按缺失处理（调用方可感知）
             repo_secret = ""
