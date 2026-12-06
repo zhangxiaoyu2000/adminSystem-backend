@@ -29,3 +29,10 @@ api_router.include_router(web.router)
 # issue #61：执行记录/日志查询与 SSE 流（单段追加挂载）
 from . import cd_exec  # noqa: E402
 api_router.include_router(cd_exec.router)
+
+
+# issue #60：webhook 受理与手动部署（追加挂载）
+from . import cd_webhook  # noqa: E402
+
+api_router.include_router(cd_webhook.router)
+

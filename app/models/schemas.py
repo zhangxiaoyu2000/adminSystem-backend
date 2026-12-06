@@ -553,3 +553,27 @@ class AiProjectContextOut(BaseModel):
     repo: Any = {}
     is_private: bool
     repo_secret: str = ""
+
+
+# ---------------- project-cd webhook / 手动部署（issue #60） ----------------
+
+class CdWebhookRequest(BaseModel):
+    # POST /v1/cd/webhook/{token}：image 必填且以钩子 registry 开头；tag 必填覆盖默认
+    # 缺失/空值由路由层返回 400（不依赖 Pydantic 422），故字段均可选
+    image: Optional[str] = None
+    tag: Optional[str] = None
+
+
+class CdDeployRequest(BaseModel):
+    # POST /v1/cd/hooks/{hook_id}/deploy：tag 可选，缺省用钩子默认 tag
+    tag: Optional[str] = None
+
+
+class CdDeployAcceptedOut(BaseModel):
+    # webhook/手动部署受理出参（202）；accepted=false 走 200 + reason 的 JSONResponse
+    accepted: bool
+    execution_id: Optional[int] = None
+    hook: Optional[str] = None
+    project: Optional[str] = None
+    reason: Optional[str] = None
+
