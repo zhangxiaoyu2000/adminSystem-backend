@@ -66,3 +66,9 @@ api_router.include_router(platform_agents.router)
 from . import platform_github  # noqa: E402
 
 api_router.include_router(platform_github.router)
+
+
+# issue #126：GitHub webhook（追加挂载）
+from . import github_webhook  # noqa: E402
+
+api_router.include_router(github_webhook.router)

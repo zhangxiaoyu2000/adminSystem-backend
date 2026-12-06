@@ -1,4 +1,4 @@
-# -*- coding: utf-8 -*-
+﻿# -*- coding: utf-8 -*-
 """数据库访问层：MariaDB/MySQL 连接池 + RBAC + 三类记录 + IP 限流"""
 import asyncio
 import json
@@ -4708,6 +4708,182 @@ def revoke_deploy_key(repo_pk: int) -> bool:
             ok = int(cur.rowcount or 0) > 0
             conn.commit()
             return ok
+    except Exception:
+        if conn:
+            try:
+                conn.rollback()
+            except Exception:
+                pass
+        raise
+    finally:
+        if conn:
+            conn.close()
+
+
+# ---------------- GitHub webhook 快照（issue #126） ----------------
+
+def list_project_repos_by_full_name(full_name: str) -> List[Dict[str, Any]]:
+    """按 owner/repo 查全部已登记仓库（用于 webhook 唯一映射判断）。"""
+    conn = None
+    try:
+        conn = get_conn()
+        with conn.cursor() as cur:
+            cur.execute(
+                "SELECT id,repo_id,project_id,full_name,default_branch "
+                "FROM project_repos WHERE full_name=%s ORDER BY id",
+                (str(full_name),))
+            return cur.fetchall()
+    finally:
+        if conn:
+            conn.close()
+
+
+def get_github_installation(installation_id: int) -> Optional[Dict[str, Any]]:
+    conn = None
+    try:
+        conn = get_conn()
+        with conn.cursor() as cur:
+            cur.execute(
+                "SELECT installation_id,owner,repos,status FROM github_installations "
+                "WHERE installation_id=%s LIMIT 1", (int(installation_id),))
+            return cur.fetchone()
+    finally:
+        if conn:
+            conn.close()
+
+
+def claim_webhook_delivery(delivery_id: str) -> Optional[str]:
+    """幂等领取 webhook delivery；首次返回 None，重复返回已记录 event_id。"""
+    if not str(delivery_id or "").strip():
+        return None
+    conn = None
+    try:
+        conn = get_conn()
+        with conn.cursor() as cur:
+            conn.begin()
+            cur.execute(
+                "INSERT IGNORE INTO github_webhook_deliveries (delivery_id) "
+                "VALUES (%s)", (str(delivery_id)[:128],))
+            if int(cur.rowcount or 0) == 1:
+                conn.commit()
+                return None
+            cur.execute("SELECT event_id FROM github_webhook_deliveries "
+                        "WHERE delivery_id=%s LIMIT 1", (str(delivery_id)[:128],))
+            row = cur.fetchone() or {}
+            conn.commit()
+            return str(row.get("event_id") or "")
+    except Exception:
+        if conn:
+            try:
+                conn.rollback()
+            except Exception:
+                pass
+        raise
+    finally:
+        if conn:
+            conn.close()
+
+
+def finish_webhook_delivery(delivery_id: str, event_id: str) -> None:
+    if not str(delivery_id or "").strip():
+        return
+    conn = None
+    try:
+        conn = get_conn()
+        with conn.cursor() as cur:
+            conn.begin()
+            cur.execute("UPDATE github_webhook_deliveries SET event_id=%s "
+                        "WHERE delivery_id=%s",
+                        (str(event_id or "")[:64], str(delivery_id)[:128]))
+            conn.commit()
+    except Exception:
+        if conn:
+            try:
+                conn.rollback()
+            except Exception:
+                pass
+        raise
+    finally:
+        if conn:
+            conn.close()
+
+
+def drop_webhook_delivery(delivery_id: str) -> None:
+    if not str(delivery_id or "").strip():
+        return
+    conn = None
+    try:
+        conn = get_conn()
+        with conn.cursor() as cur:
+            conn.begin()
+            cur.execute("DELETE FROM github_webhook_deliveries WHERE delivery_id=%s",
+                        (str(delivery_id)[:128],))
+            conn.commit()
+    except Exception:
+        if conn:
+            try:
+                conn.rollback()
+            except Exception:
+                pass
+        raise
+    finally:
+        if conn:
+            conn.close()
+
+
+def upsert_issue_snapshot(repo_key: str, number: int, title: str, state: str,
+                          labels_json: str, assignees_json: str,
+                          updated_at, raw_json: str) -> None:
+    conn = None
+    try:
+        conn = get_conn()
+        with conn.cursor() as cur:
+            conn.begin()
+            cur.execute(
+                "INSERT INTO issue_snapshots (repo_id,number,title,state,labels,"
+                "assignees,updated_at,raw) VALUES (%s,%s,%s,%s,%s,%s,%s,%s) "
+                "ON DUPLICATE KEY UPDATE title=VALUES(title),state=VALUES(state),"
+                "labels=VALUES(labels),assignees=VALUES(assignees),"
+                "updated_at=VALUES(updated_at),raw=VALUES(raw),"
+                "fetched_at=CURRENT_TIMESTAMP",
+                (str(repo_key), int(number), str(title)[:512], str(state)[:16],
+                 labels_json, assignees_json, updated_at, raw_json))
+            conn.commit()
+    except Exception:
+        if conn:
+            try:
+                conn.rollback()
+            except Exception:
+                pass
+        raise
+    finally:
+        if conn:
+            conn.close()
+
+
+def upsert_pr_snapshot(repo_key: str, number: int, title: str, state: str,
+                       head_sha: str, mergeable, labels_json: str,
+                       assignees_json: str, checks_json: str,
+                       updated_at, raw_json: str) -> None:
+    conn = None
+    try:
+        conn = get_conn()
+        with conn.cursor() as cur:
+            conn.begin()
+            cur.execute(
+                "INSERT INTO pr_snapshots (repo_id,number,title,state,head_sha,"
+                "mergeable,labels,assignees,checks,updated_at,raw) VALUES "
+                "(%s,%s,%s,%s,%s,%s,%s,%s,%s,%s,%s) "
+                "ON DUPLICATE KEY UPDATE title=VALUES(title),state=VALUES(state),"
+                "head_sha=VALUES(head_sha),mergeable=VALUES(mergeable),"
+                "labels=VALUES(labels),assignees=VALUES(assignees),"
+                "checks=VALUES(checks),updated_at=VALUES(updated_at),"
+                "raw=VALUES(raw),fetched_at=CURRENT_TIMESTAMP",
+                (str(repo_key), int(number), str(title)[:512], str(state)[:16],
+                 str(head_sha or "")[:64],
+                 None if mergeable is None else ('true' if mergeable is True else ('false' if mergeable is False else str(mergeable)[:16])),
+                 labels_json, assignees_json, checks_json, updated_at, raw_json))
+            conn.commit()
     except Exception:
         if conn:
             try:
