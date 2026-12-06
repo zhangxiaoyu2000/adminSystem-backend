@@ -440,9 +440,10 @@ async def update_cd_project(request: Request, project_id: int,
     if "is_private" in submitted:
         updates["is_private"] = bool(payload.is_private)
 
-    # 5) 敏感字段：提交非空才改（空值/缺失=保留原密文），Fernet 重新加密
+    # 5) 敏感字段：提交非空才改（空值/缺失=保留原密文），Fernet 重新加密并置密文标记
     if "repo_secret" in submitted and (payload.repo_secret or ""):
         updates["repo_secret"] = crypto.encrypt_text(payload.repo_secret)
+        updates["repo_secret_enc"] = 1
     if "server" in submitted and payload.server is not None:
         ssub = set(payload.server.model_fields_set or [])
         if "ip" in ssub:
@@ -464,8 +465,10 @@ async def update_cd_project(request: Request, project_id: int,
             updates["username"] = username
         if "password" in ssub and (payload.server.password or ""):
             updates["password"] = crypto.encrypt_text(payload.server.password)
+            updates["password_enc"] = 1
         if "sudo_password" in ssub and (payload.server.sudo_password or ""):
             updates["sudo_password"] = crypto.encrypt_text(payload.server.sudo_password)
+            updates["sudo_password_enc"] = 1
 
     # 6) 联动校验：最终态 is_private=true 必须有 repo_secret（提交或存量）
     final_private = updates.get("is_private", bool(row.get("is_private")))
@@ -484,7 +487,10 @@ async def update_cd_project(request: Request, project_id: int,
             raise HTTPException(status_code=400, detail="同级已存在同名项目")
 
     # 8) 更新并同事务回读（未提交字段保持原值，敏感字段空值不覆盖）
-    result = await db.async_call(db.update_cd_project, int(project_id), updates)
+    try:
+        result = await db.async_call(db.update_cd_project, int(project_id), updates)
+    except ValueError as exc:
+        raise HTTPException(status_code=400, detail=str(exc))
     if result == "not_found":
         raise HTTPException(status_code=404, detail="项目不存在")
     if not isinstance(result, dict):

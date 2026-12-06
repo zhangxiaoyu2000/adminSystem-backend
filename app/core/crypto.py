@@ -90,3 +90,63 @@ def decrypt_text(cipher: Optional[str]) -> Optional[str]:
     except InvalidToken as e:
         raise ValueError("解密失败: 密文无效或密钥不匹配") from e
     return plain.decode("utf-8")
+
+
+# ---------------- 行级凭据口径（project-cd 调用方，issue #57 返工） ----------------
+# cd_env_check/ssh 链路要求「可用明文」（#53 模块口径），而 #89 起 password/
+# sudo_password 落库为 Fernet 密文——凡从 cd_projects 读出密码交给 SSH 执行器的
+# 调用方（#57 环境检查、#58 环境检查端点、#60 手动部署 ssh_config 组装）都必须
+# 先按存储标记解密，否则拿密文当密码必然认证失败（审核意见 2026-12-06）。
+#
+# 存储标记口径（显式版本标识，不再用密文前缀猜测明文/密文）：
+#   - 密文列值保持 #89 的裸 Fernet token 格式不变（#55 创建/更新、#68 读路径兼容）；
+#   - cd_projects 每列新增同名 ``<field>_enc`` TINYINT(1) 标记：
+#       0 = 存量明文（含任意以 gAAAAA 开头的密码），1 = Fernet v1 密文；
+#   - 写入方置位：cd.py 创建/更新敏感字段时写 1；
+#   - 存量行由 migrate_cd.py 一次性回填（见 migrate_cd.backfill_credential_flags）；
+#   - 读取方只看标记：标记=1 解密失败（密钥不匹配/密文损坏）抛 ValueError，
+#     绝不把失败值当明文使用；标记=0 原样透传。
+
+_FERNET_VERSION_BYTE = 0x80
+# Fernet token 解码后最小长度：version(1)+timestamp(8)+IV(16)+ciphertext(≥16)+HMAC(32)
+_FERNET_MIN_RAW_LEN = 73
+
+
+def is_fernet_token(value: Optional[str]) -> bool:
+    """判定字符串是否为 Fernet token 结构（strict，仅迁移回填使用，不做解密）。
+
+    仅检查 urlsafe base64 可解码、解码后首字节 0x80 且长度足够；不校验 HMAC，
+    是否可解密由调用方 decrypt_text 决定。运行期凭据读取不看本函数，
+    只看 ``<field>_enc`` 标记，避免「前缀相同」的明文被误判为密文。
+    """
+    if not isinstance(value, str) or not value.startswith("gAAAAA"):
+        return False
+    try:
+        raw = base64.urlsafe_b64decode(value.encode("ascii"))
+    except Exception:
+        return False
+    return len(raw) >= _FERNET_MIN_RAW_LEN and raw[0] == _FERNET_VERSION_BYTE
+
+
+def credential_enc_flag(row: Optional[dict], field: str) -> bool:
+    """读取凭据列的加密标记（``<field>_enc``）：1=密文；缺列/缺值按明文处理。"""
+    return bool((row or {}).get(field + "_enc"))
+
+
+def decrypt_credentials(row: Optional[dict],
+                        fields=("password", "sudo_password")) -> dict:
+    """按 ``<field>_enc`` 标记解密行内凭据列，返回新 dict（不改入参行）。
+
+    - None/空串：原样透传；
+    - 标记=1：decrypt_text 解密，失败（密钥不匹配/密文损坏）抛 ValueError，
+      由调用方决定跳过或失败兜底；**不会**把解密失败的值回退成明文使用；
+    - 无标记/标记=0：存量明文（含任意以 gAAAAA 开头的密码）原样透传。
+    """
+    out = dict(row or {})
+    for field in fields:
+        raw = out.get(field)
+        if raw is None or raw == "":
+            continue
+        if credential_enc_flag(out, field):
+            out[field] = decrypt_text(raw)
+    return out

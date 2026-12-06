@@ -2549,7 +2549,8 @@ def get_cd_hook_with_project(hook_id: int) -> Optional[Dict[str, Any]]:
         with conn.cursor() as cur:
             cur.execute(
                 "SELECT h.id,h.project_id,h.name,h.container_name,h.registry,h.tag,"
-                "p.server_ip,p.ssh_port,p.username,p.password,p.sudo_password "
+                "p.server_ip,p.ssh_port,p.username,"
+                "p.password,p.password_enc,p.sudo_password,p.sudo_password_enc "
                 "FROM cd_hooks h JOIN cd_projects p ON p.id=h.project_id "
                 "WHERE h.id=%s LIMIT 1",
                 (int(hook_id),),
@@ -2600,7 +2601,8 @@ def update_cd_hook_last_check(hook_id: int, last_check: Dict[str, Any]) -> bool:
 
 _CD_PROJECT_COLUMNS = (
     "id,folder_id,name,project_type,tech_stack,repo,is_private,"
-    "repo_secret,server_ip,ssh_port,username,password,sudo_password"
+    "repo_secret,repo_secret_enc,server_ip,ssh_port,username,"
+    "password,password_enc,sudo_password,sudo_password_enc"
 )
 
 
@@ -2664,14 +2666,20 @@ def create_cd_project(folder_id: int, name: str, project_type: str,
             if cur.fetchone():
                 conn.rollback()
                 raise ValueError("同级已存在同名项目")
+            # 非空敏感值由路由层 crypto.encrypt_text 加密后传入，故非空即密文（_enc=1）；
+            # 空值落 NULL/空串且标记 0（#57 凭据标记口径）。
             cur.execute(
                 "INSERT INTO cd_projects "
                 "(folder_id,name,project_type,tech_stack,repo,is_private,"
-                "repo_secret,server_ip,ssh_port,username,password,sudo_password) "
-                "VALUES (%s,%s,%s,%s,%s,%s,%s,%s,%s,%s,%s,%s)",
+                "repo_secret,repo_secret_enc,server_ip,ssh_port,username,"
+                "password,password_enc,sudo_password,sudo_password_enc) "
+                "VALUES (%s,%s,%s,%s,%s,%s,%s,%s,%s,%s,%s,%s,%s,%s,%s)",
                 (int(folder_id), str(name), str(project_type), str(tech_stack),
-                 str(repo), bool(is_private), repo_secret, (server_ip or "")[:64],
-                 int(ssh_port), (username or "")[:64], password, sudo_password),
+                 str(repo), bool(is_private), repo_secret,
+                 1 if repo_secret else 0, (server_ip or "")[:64],
+                 int(ssh_port), (username or "")[:64], password,
+                 1 if password else 0, sudo_password,
+                 1 if sudo_password else 0),
             )
             cur.execute(
                 "SELECT " + _CD_PROJECT_COLUMNS + " FROM cd_projects "
@@ -2693,6 +2701,27 @@ def create_cd_project(folder_id: int, name: str, project_type: str,
             conn.close()
 
 
+def _lock_cd_hook_uniqueness(cur):
+    """跨进程序列化钩子唯一性写入和项目服务器变更。连接关闭时释放锁。"""
+    cur.execute("SELECT GET_LOCK(CONCAT('cd-hooks:', LEFT(SHA2(DATABASE(), 256), 48)), 30) AS acquired")
+    if (cur.fetchone() or {}).get("acquired") != 1:
+        raise RuntimeError("无法取得钩子唯一性锁")
+
+
+def _check_cd_hook_uniqueness(cur, project_id, name, container_name, exclude=0):
+    cur.execute("SELECT id FROM cd_hooks WHERE project_id=%s AND name=%s AND id<>%s LIMIT 1",
+                (project_id, name, exclude))
+    if cur.fetchone():
+        raise ValueError("钩子名称 name 在项目内已存在")
+    cur.execute(
+        "SELECT h.id FROM cd_hooks h JOIN cd_projects p ON p.id=h.project_id "
+        "JOIN cd_projects t ON t.id=%s WHERE h.container_name=%s AND h.id<>%s "
+        "AND p.server_ip <=> t.server_ip LIMIT 1",
+        (project_id, container_name, exclude))
+    if cur.fetchone():
+        raise ValueError("容器名称 container_name 与同服务器既有钩子冲突")
+
+
 def update_cd_project(project_id: int, updates: Dict[str, Any]) -> Any:
     """按提交字段增量更新项目并同事务回读（update_role 先例），返回更新后行。
 
@@ -2710,11 +2739,14 @@ def update_cd_project(project_id: int, updates: Dict[str, Any]) -> Any:
         "repo": lambda v: str(v),
         "is_private": lambda v: bool(v),
         "repo_secret": lambda v: v,
+        "repo_secret_enc": lambda v: int(v),
         "server_ip": lambda v: (str(v) or "")[:64],
         "ssh_port": lambda v: int(v),
         "username": lambda v: (str(v) or "")[:64],
         "password": lambda v: v,
+        "password_enc": lambda v: int(v),
         "sudo_password": lambda v: v,
+        "sudo_password_enc": lambda v: int(v),
     }
     sets: List[str] = []
     params: List[Any] = []
@@ -2727,7 +2759,18 @@ def update_cd_project(project_id: int, updates: Dict[str, Any]) -> Any:
     try:
         conn = get_conn()
         with conn.cursor() as cur:
+            if "server_ip" in updates:
+                _lock_cd_hook_uniqueness(cur)
             conn.begin()
+            if "server_ip" in updates:
+                cur.execute(
+                    "SELECT h.id FROM cd_hooks h JOIN cd_hooks other "
+                    "ON other.container_name=h.container_name AND other.id<>h.id "
+                    "JOIN cd_projects p ON p.id=other.project_id "
+                    "WHERE h.project_id=%s AND (p.server_ip <=> %s OR other.project_id=%s) LIMIT 1",
+                    (int(project_id), updates["server_ip"], int(project_id)))
+                if cur.fetchone():
+                    raise ValueError("目标服务器存在同名容器")
             if sets:
                 cur.execute(
                     "UPDATE cd_projects SET " + ",".join(sets) + " WHERE id=%s",
@@ -2743,6 +2786,10 @@ def update_cd_project(project_id: int, updates: Dict[str, Any]) -> Any:
             if not row:
                 return "not_found"
             return row
+    except ValueError:
+        if conn:
+            conn.rollback()
+        raise
     except Exception:
         if conn:
             try:
@@ -2892,6 +2939,216 @@ def get_cd_project_context_by_name(name: str) -> Optional[Dict[str, Any]]:
                 (str(name),),
             )
             return cur.fetchone()
+    finally:
+        if conn:
+            conn.close()
+
+
+# ---------------- project-cd 钩子 CRUD（issue #57） ----------------
+# 钩子权威字段（registry/tag/container_name）与扩展列 config_extra 的增删改查；
+# webhook_token 由路由层 secrets 生成后传入（48 位十六进制随机，唯一键兜底）；
+# last_check 由 #53 环境检查执行器回写（update_cd_hook_last_check），本区只读；
+# config_extra 的 schema 校验在路由层复用 cd_deployer.parse_config_extra。
+
+_CD_HOOK_COLUMNS = (
+    "id,project_id,name,container_name,registry,tag,"
+    "config_extra,webhook_token,last_check,created_at"
+)
+
+
+def list_cd_hooks_by_project(project_id: int) -> List[Dict[str, Any]]:
+    """查询项目下全部钩子行（含 last_check/config_extra，id 升序），供列表出参。异常向上抛。"""
+    conn = None
+    try:
+        conn = get_conn()
+        with conn.cursor() as cur:
+            cur.execute(
+                "SELECT " + _CD_HOOK_COLUMNS + " FROM cd_hooks "
+                "WHERE project_id=%s ORDER BY id",
+                (int(project_id),),
+            )
+            return list(cur.fetchall())
+    finally:
+        if conn:
+            conn.close()
+
+
+def get_cd_hook_output_row(hook_id: int) -> Optional[Dict[str, Any]]:
+    """查询单个钩子完整行（含 last_check/config_extra，出参组装用），不存在返回 None。异常向上抛。"""
+    conn = None
+    try:
+        conn = get_conn()
+        with conn.cursor() as cur:
+            cur.execute(
+                "SELECT " + _CD_HOOK_COLUMNS + " FROM cd_hooks "
+                "WHERE id=%s LIMIT 1",
+                (int(hook_id),),
+            )
+            return cur.fetchone()
+    finally:
+        if conn:
+            conn.close()
+
+
+def count_cd_hook_name(project_id: int, name: str,
+                       exclude_hook_id: int = 0) -> int:
+    """统计项目内同名钩子数量（name 项目内唯一；exclude_hook_id 更新时排除自身）。异常向上抛。"""
+    conn = None
+    try:
+        conn = get_conn()
+        with conn.cursor() as cur:
+            cur.execute(
+                "SELECT COUNT(*) AS n FROM cd_hooks "
+                "WHERE project_id=%s AND name=%s AND id<>%s",
+                (int(project_id), str(name), int(exclude_hook_id or 0)),
+            )
+            row = cur.fetchone()
+            return int((row or {}).get("n") or 0)
+    finally:
+        if conn:
+            conn.close()
+
+
+def find_cd_hook_container_conflict(container_name: str, project_id: int,
+                                    exclude_hook_id: int = 0) -> Optional[int]:
+    """同服务器维度容器名冲突查询（issue #57 跨项目校验）。
+
+    目标项目与钩子所属项目的 server_ip NULL 安全相等（<=>，含均为 NULL 的脏数据
+    情形）即视为同一目标服务器；无冲突返回 None，冲突返回既有钩子 id。异常向上抛。
+    """
+    conn = None
+    try:
+        conn = get_conn()
+        with conn.cursor() as cur:
+            cur.execute(
+                "SELECT h.id FROM cd_hooks h "
+                "JOIN cd_projects p ON p.id=h.project_id "
+                "JOIN cd_projects t ON t.id=%s "
+                "WHERE h.container_name=%s AND h.id<>%s "
+                "AND p.server_ip <=> t.server_ip LIMIT 1",
+                (int(project_id), str(container_name),
+                 int(exclude_hook_id or 0)),
+            )
+            row = cur.fetchone()
+            return int(row["id"]) if row else None
+    finally:
+        if conn:
+            conn.close()
+
+
+def create_cd_hook(project_id: int, name: str, container_name: str,
+                   registry: str, tag: str, config_extra: Optional[str],
+                   webhook_token: str) -> int:
+    """插入钩子行（单事务），返回新钩子 id；config_extra 可为 None（无扩展项）。
+
+    webhook_token 唯一键冲突原样向上抛（路由层 48 位随机生成，碰撞概率可忽略）。
+    """
+    conn = None
+    try:
+        conn = get_conn()
+        with conn.cursor() as cur:
+            _lock_cd_hook_uniqueness(cur)
+            conn.begin()
+            cur.execute("SELECT id FROM cd_projects WHERE id=%s", (int(project_id),))
+            if not cur.fetchone():
+                raise LookupError("项目不存在")
+            _check_cd_hook_uniqueness(cur, int(project_id), name, container_name)
+            cur.execute(
+                "INSERT INTO cd_hooks (project_id,name,container_name,"
+                "registry,tag,config_extra,webhook_token) "
+                "VALUES (%s,%s,%s,%s,%s,%s,%s)",
+                (int(project_id), str(name), str(container_name),
+                 str(registry), str(tag), config_extra, str(webhook_token)),
+            )
+            hook_id = int(cur.lastrowid)
+            conn.commit()
+            return hook_id
+    except Exception:
+        if conn:
+            conn.rollback()
+        raise
+    finally:
+        if conn:
+            conn.close()
+
+
+def update_cd_hook_fields(hook_id: int, fields: Dict[str, Any]) -> bool:
+    """按白名单局部更新钩子行（name/container_name/registry/tag/config_extra），
+    返回是否有行受影响；fields 为空或全不在白名单返回 False（不发 SQL）。单事务，
+    异常整体回滚。"""
+    allowed = ("name", "container_name", "registry", "tag", "config_extra")
+    items = [(k, v) for k, v in (fields or {}).items() if k in allowed]
+    if not items:
+        return False
+    conn = None
+    try:
+        conn = get_conn()
+        with conn.cursor() as cur:
+            _lock_cd_hook_uniqueness(cur)
+            conn.begin()
+            cur.execute("SELECT project_id, name, container_name FROM cd_hooks WHERE id=%s",
+                        (int(hook_id),))
+            current = cur.fetchone()
+            if not current:
+                raise LookupError("钩子不存在")
+            _check_cd_hook_uniqueness(
+                cur, int(current["project_id"]), fields.get("name", current["name"]),
+                fields.get("container_name", current["container_name"]), int(hook_id))
+            sets = ", ".join(k + "=%s" for k, _ in items)
+            cur.execute(
+                "UPDATE cd_hooks SET " + sets + " WHERE id=%s",
+                tuple(v for _, v in items) + (int(hook_id),),
+            )
+            affected = int(cur.rowcount or 0) > 0
+            conn.commit()
+            return affected
+    except Exception:
+        if conn:
+            conn.rollback()
+        raise
+    finally:
+        if conn:
+            conn.close()
+
+
+def delete_cd_hook(hook_id: int) -> bool:
+    """删除钩子行（部署记录无外键，随钩子保留），返回是否有行受影响。异常向上抛。"""
+    conn = None
+    try:
+        conn = get_conn()
+        with conn.cursor() as cur:
+            conn.begin()
+            cur.execute("DELETE FROM cd_hooks WHERE id=%s", (int(hook_id),))
+            affected = int(cur.rowcount or 0) > 0
+            conn.commit()
+            return affected
+    except Exception:
+        if conn:
+            conn.rollback()
+        raise
+    finally:
+        if conn:
+            conn.close()
+
+
+def reset_cd_hook_webhook_token(hook_id: int, webhook_token: str) -> bool:
+    """重置钩子 webhook_token（旧 token 被覆盖即失效），返回是否有行受影响。异常向上抛。"""
+    conn = None
+    try:
+        conn = get_conn()
+        with conn.cursor() as cur:
+            conn.begin()
+            cur.execute(
+                "UPDATE cd_hooks SET webhook_token=%s WHERE id=%s",
+                (str(webhook_token), int(hook_id)),
+            )
+            affected = int(cur.rowcount or 0) > 0
+            conn.commit()
+            return affected
+    except Exception:
+        if conn:
+            conn.rollback()
+        raise
     finally:
         if conn:
             conn.close()
