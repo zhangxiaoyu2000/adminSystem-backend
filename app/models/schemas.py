@@ -554,7 +554,8 @@ class AiProjectContextOut(BaseModel):
     # GET /v1/ai/project-context 出参契约（AI 服务账户专用，需 project:read）：
     # repo_secret 为解密明文（is_private=false 时为空串），仅此接口回显凭证；
     # tech_stack/repo 为 key:value 对象（JSON 列解析，空/非法兜底 {}）
-    project: str
+    project_id: int
+    project_name: str
     project_type: str
     tech_stack: Any = {}
     repo: Any = {}
@@ -584,3 +585,15 @@ class CdDeployAcceptedOut(BaseModel):
     project: Optional[str] = None
     reason: Optional[str] = None
 
+
+# ---------------- ai-collab：AI 项目列表（issue #105） ----------------
+
+class AiProjectItem(BaseModel):
+    # GET /v1/ai/projects 出参契约：folder_path 用于同名项目区分；
+    # repo 为项目仓库 key:value 对象；不回显任何凭证
+    id: int
+    name: str
+    folder_path: str
+    repo: Any = {}
+    is_private: bool
+    project_type: str
