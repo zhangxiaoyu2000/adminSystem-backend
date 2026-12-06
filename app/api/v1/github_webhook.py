@@ -11,6 +11,7 @@ import logging
 
 from fastapi import APIRouter, HTTPException, Request
 
+from app.db import database as db
 from app.services import github_webhook
 
 router = APIRouter()
@@ -22,6 +23,8 @@ SUPPORTED = {"issues", "pull_request", "push", "workflow_run", "release"}
 @router.post("/v1/platform/github/webhook", tags=["platform"])
 async def github_webhook_endpoint(request: Request):
     body = await request.body()
+    if len(body) > 25 * 1024 * 1024:
+        raise HTTPException(status_code=413, detail="webhook body 过大")
     secret = github_webhook.webhook_secret()
     if not secret:
         raise HTTPException(status_code=503, detail="webhook secret 未配置")
@@ -38,8 +41,22 @@ async def github_webhook_endpoint(request: Request):
     except Exception:
         raise HTTPException(status_code=400, detail="webhook body 非合法 JSON")
     delivery = str(request.headers.get("x-github-delivery", ""))
+    existing = db.claim_webhook_delivery(delivery)
+    if existing is not None:
+        return {"ok": True, "ignored": "duplicate_delivery",
+                "event_id": existing or None}
     try:
-        return github_webhook.handle_event(event, payload, delivery)
+        result = github_webhook.handle_event(event, payload, delivery)
     except Exception:  # noqa: BLE001
         logger.exception("github webhook handling failed: %s", event)
+        try:
+            db.drop_webhook_delivery(delivery)
+        except Exception:  # noqa: BLE001
+            logger.exception("drop webhook delivery failed: %s", delivery)
         raise HTTPException(status_code=500, detail="webhook 处理失败")
+    if result.get("event_id"):
+        try:
+            db.finish_webhook_delivery(delivery, result["event_id"])
+        except Exception:  # noqa: BLE001
+            logger.exception("finish webhook delivery failed: %s", delivery)
+    return result

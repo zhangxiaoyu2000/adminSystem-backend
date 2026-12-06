@@ -42,13 +42,19 @@ class GithubWebhookUnitTest(unittest.TestCase):
         self.assertEqual(item["event_type"], "github.pr.merged")
         self.assertEqual(item["resource"], {"kind": "pr", "number": 2})
 
-    def test_push_and_unknown(self):
-        item = github_webhook.normalize("push", {
-            "repository": {"full_name": "a/b"}, "ref": "refs/heads/main",
-            "commits": [{}]})
-        self.assertEqual(item["event_type"], "github.push")
-        self.assertEqual(item["resource"]["kind"], "project")
+    def test_contract_excluded_events_ignored(self):
+        for event in ("push", "workflow_run", "release"):
+            self.assertIsNone(github_webhook.normalize(event, {
+                "repository": {"full_name": "a/b"}, "ref": "refs/heads/main"}))
         self.assertIsNone(github_webhook.normalize("issues", {}))
+
+    def test_safe_raw_degrades_to_valid_json(self):
+        import json
+        raw = github_webhook._safe_raw({"huge": "x" * 70000,
+                                        "repository": {"full_name": "a/b"}})
+        obj = json.loads(raw)
+        self.assertTrue(obj["truncated"])
+        self.assertEqual(obj["repository"]["full_name"], "a/b")
 
     def test_backoff(self):
         self.assertEqual(github_sync.backoff_delay(1), 30)

@@ -4722,17 +4722,110 @@ def revoke_deploy_key(repo_pk: int) -> bool:
 
 # ---------------- GitHub webhook 快照（issue #126） ----------------
 
-def find_project_repo_by_full_name(full_name: str) -> Optional[Dict[str, Any]]:
-    """按 owner/repo 查已登记仓库（含整数主键与字符串 repo_id）。"""
+def list_project_repos_by_full_name(full_name: str) -> List[Dict[str, Any]]:
+    """按 owner/repo 查全部已登记仓库（用于 webhook 唯一映射判断）。"""
     conn = None
     try:
         conn = get_conn()
         with conn.cursor() as cur:
             cur.execute(
                 "SELECT id,repo_id,project_id,full_name,default_branch "
-                "FROM project_repos WHERE full_name=%s ORDER BY id LIMIT 1",
+                "FROM project_repos WHERE full_name=%s ORDER BY id",
                 (str(full_name),))
+            return cur.fetchall()
+    finally:
+        if conn:
+            conn.close()
+
+
+def get_github_installation(installation_id: int) -> Optional[Dict[str, Any]]:
+    conn = None
+    try:
+        conn = get_conn()
+        with conn.cursor() as cur:
+            cur.execute(
+                "SELECT installation_id,owner,repos,status FROM github_installations "
+                "WHERE installation_id=%s LIMIT 1", (int(installation_id),))
             return cur.fetchone()
+    finally:
+        if conn:
+            conn.close()
+
+
+def claim_webhook_delivery(delivery_id: str) -> Optional[str]:
+    """幂等领取 webhook delivery；首次返回 None，重复返回已记录 event_id。"""
+    if not str(delivery_id or "").strip():
+        return None
+    conn = None
+    try:
+        conn = get_conn()
+        with conn.cursor() as cur:
+            conn.begin()
+            cur.execute(
+                "INSERT IGNORE INTO github_webhook_deliveries (delivery_id) "
+                "VALUES (%s)", (str(delivery_id)[:128],))
+            if int(cur.rowcount or 0) == 1:
+                conn.commit()
+                return None
+            cur.execute("SELECT event_id FROM github_webhook_deliveries "
+                        "WHERE delivery_id=%s LIMIT 1", (str(delivery_id)[:128],))
+            row = cur.fetchone() or {}
+            conn.commit()
+            return str(row.get("event_id") or "")
+    except Exception:
+        if conn:
+            try:
+                conn.rollback()
+            except Exception:
+                pass
+        raise
+    finally:
+        if conn:
+            conn.close()
+
+
+def finish_webhook_delivery(delivery_id: str, event_id: str) -> None:
+    if not str(delivery_id or "").strip():
+        return
+    conn = None
+    try:
+        conn = get_conn()
+        with conn.cursor() as cur:
+            conn.begin()
+            cur.execute("UPDATE github_webhook_deliveries SET event_id=%s "
+                        "WHERE delivery_id=%s",
+                        (str(event_id or "")[:64], str(delivery_id)[:128]))
+            conn.commit()
+    except Exception:
+        if conn:
+            try:
+                conn.rollback()
+            except Exception:
+                pass
+        raise
+    finally:
+        if conn:
+            conn.close()
+
+
+def drop_webhook_delivery(delivery_id: str) -> None:
+    if not str(delivery_id or "").strip():
+        return
+    conn = None
+    try:
+        conn = get_conn()
+        with conn.cursor() as cur:
+            conn.begin()
+            cur.execute("DELETE FROM github_webhook_deliveries WHERE delivery_id=%s",
+                        (str(delivery_id)[:128],))
+            conn.commit()
+    except Exception:
+        if conn:
+            try:
+                conn.rollback()
+            except Exception:
+                pass
+        raise
     finally:
         if conn:
             conn.close()
