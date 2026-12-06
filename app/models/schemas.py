@@ -639,3 +639,10 @@ class EventAckRequest(BaseModel):
     event_id: Optional[str] = None
     claim_token: Optional[str] = None
 
+
+# ---------------- 主机管理（issue #121） ----------------
+
+class HostRegisterTokenRequest(BaseModel):
+    # POST /v1/platform/hosts/register-token：note 可选
+    note: Optional[str] = None
+

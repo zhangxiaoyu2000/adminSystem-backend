@@ -4059,3 +4059,57 @@ def ack_event_delivery(claim_token: str, box_id: str, project_id: int,
         if conn:
             conn.close()
 
+
+# ---------------- 主机管理平台 API（issue #121） ----------------
+
+def list_hosts() -> List[Dict[str, Any]]:
+    """全部主机（host_id 升序），含容量与心跳字段。"""
+    conn = None
+    try:
+        conn = get_conn()
+        with conn.cursor() as cur:
+            cur.execute(
+                "SELECT host_id,host_name,os,arch,status,agent_version,"
+                "docker_version,total_cpu_cores,used_cpu_cores,"
+                "total_memory_mb,used_memory_mb,reserved_memory_mb,"
+                "available_memory_mb,total_disk_gb,used_disk_gb,"
+                "available_disk_gb,box_count,last_heartbeat_at "
+                "FROM hosts ORDER BY host_id")
+            return cur.fetchall()
+    finally:
+        if conn:
+            conn.close()
+
+
+def list_boxes_by_host(host_id: str) -> List[Dict[str, Any]]:
+    """某主机上的盒子（id 升序）。"""
+    conn = None
+    try:
+        conn = get_conn()
+        with conn.cursor() as cur:
+            cur.execute(
+                "SELECT box_id,project_id,host_id,state,generation,memory_mb,"
+                "cpu_cores,disk_gb,last_heartbeat_at FROM boxes "
+                "WHERE host_id=%s ORDER BY box_id", (str(host_id),))
+            return cur.fetchall()
+    finally:
+        if conn:
+            conn.close()
+
+
+def set_host_status(host_id: str, status: str) -> bool:
+    """更新主机状态（drain/online），返回是否有行受影响。"""
+    conn = None
+    try:
+        conn = get_conn()
+        with conn.cursor() as cur:
+            conn.begin()
+            cur.execute("UPDATE hosts SET status=%s WHERE host_id=%s",
+                        (str(status)[:16], str(host_id)))
+            ok = int(cur.rowcount or 0) > 0
+            conn.commit()
+            return ok
+    finally:
+        if conn:
+            conn.close()
+
