@@ -12,6 +12,12 @@ class PlatformProjectsUnitTest(unittest.TestCase):
         exc = Exception("x")
         exc.code = "RESOURCE_INSUFFICIENT"
         self.assertEqual(platform_projects._error_status(exc), 503)
+        offline = Exception("x")
+        offline.code = "HOST_OFFLINE"
+        self.assertEqual(platform_projects._error_status(offline), 503)
+        timeout = Exception("x")
+        timeout.code = "COMMAND_TIMEOUT"
+        self.assertEqual(platform_projects._error_status(timeout), 504)
         self.assertEqual(platform_projects._error_status(Exception("y")), 500)
 
     def test_detail_shape(self):

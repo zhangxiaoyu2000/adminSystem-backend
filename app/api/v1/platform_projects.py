@@ -10,12 +10,14 @@
 非法迁移 409；无可用主机 503。所有写操作审计。
 """
 import asyncio
+import json
 from typing import Any, Dict, Optional
 
 from fastapi import APIRouter, Depends, HTTPException, Request
 
 from app.api.deps import check_rate_limit
-from app.core.security import get_client_ip, require_permission
+from app.core.security import (get_client_ip, require_any_permission,
+                               require_permission)
 from app.db import database as db
 from app.services import audit, box_lifecycle
 
@@ -73,13 +75,35 @@ def _audit(request: Request, user: Dict[str, Any], action: str,
 
 def _error_status(exc: Exception) -> int:
     code = str(getattr(exc, "code", "") or "")
-    return 503 if code == "RESOURCE_INSUFFICIENT" else 500
+    if code in ("RESOURCE_INSUFFICIENT", "HOST_OFFLINE"):
+        return 503
+    if code == "COMMAND_TIMEOUT":
+        return 504
+    return 500
+
+
+def _project_resource(project: Dict[str, Any], box: Optional[Dict[str, Any]]):
+    """重建资源：优先项目持久化 resource，其次现有盒子，最后默认值。"""
+    raw = project.get("resource")
+    res = raw if isinstance(raw, dict) else {}
+    if not res and isinstance(raw, str) and raw.strip():
+        try:
+            parsed = json.loads(raw)
+            res = parsed if isinstance(parsed, dict) else {}
+        except Exception:
+            res = {}
+    try:
+        return (int(res.get("memory_mb") or (box or {}).get("memory_mb") or 4096),
+                float(res.get("cpu_cores") or (box or {}).get("cpu_cores") or 2),
+                int(res.get("disk_gb") or (box or {}).get("disk_gb") or 10))
+    except (TypeError, ValueError):
+        return 4096, 2.0, 10
 
 
 @router.get("/v1/platform/projects/{project_id}", tags=["platform"])
 def get_project_detail(project_id: int, request: Request,
                        user: Dict[str, Any] = Depends(
-                           require_permission("cd:view"))):
+                           require_any_permission("cd:view", "project:read"))):
     check_rate_limit(request)
     project = _project_or_404(project_id)
     return _detail(project)
@@ -101,13 +125,19 @@ async def start_project(project_id: int, request: Request,
             await asyncio.to_thread(box_lifecycle.resume, box["box_id"])
         elif box and box_state == "stopped":
             await asyncio.to_thread(box_lifecycle.start, box["box_id"])
+        elif box and box_state == "offline":
+            # 旧主机离线：先清理旧盒子，再由调度器重新选主机（不钉死旧 host）
+            try:
+                await asyncio.to_thread(box_lifecycle.destroy, box["box_id"])
+            except Exception:  # noqa: BLE001
+                pass
+            memory, cpu, disk = _project_resource(project, box)
+            await asyncio.to_thread(box_lifecycle.create, project_id,
+                                    memory, cpu, disk, "", "", None)
         elif not box or box_state in ("failed", "destroyed", "none", ""):
-            await asyncio.to_thread(
-                box_lifecycle.create, project_id,
-                int((box or {}).get("memory_mb") or 4096),
-                float((box or {}).get("cpu_cores") or 2),
-                int((box or {}).get("disk_gb") or 10),
-                "", "", project.get("host_id") or None)
+            memory, cpu, disk = _project_resource(project, box)
+            await asyncio.to_thread(box_lifecycle.create, project_id,
+                                    memory, cpu, disk, "", "", None)
         else:
             raise HTTPException(status_code=409,
                                 detail="项目状态 %s/盒子 %s 不能启动"
@@ -150,7 +180,7 @@ async def destroy_project(project_id: int, request: Request,
     project = _project_or_404(project_id)
     status = str(project.get("status") or "")
     box = _box(project_id)
-    if status == "destroyed" or (box is None and status == "destroyed"):
+    if status == "destroyed":
         return {"project_id": project_id, "status": "destroyed"}
     try:
         if box:
