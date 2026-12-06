@@ -620,3 +620,22 @@ class HostRegisterRequest(BaseModel):
     total_disk_gb: Any = None
     csr_pem: Optional[str] = None
 
+
+# ---------------- 盒子事件中心（issue #119） ----------------
+
+class EventClaimRequest(BaseModel):
+    # POST /events/v1/claim（05 §6.2）；均 Optional 由路由层返回 INVALID_REQUEST
+    box_id: Optional[str] = None
+    project_id: Any = None
+    subscription_id: Optional[str] = None
+    lease_sec: Any = None
+
+
+class EventAckRequest(BaseModel):
+    # POST /events/v1/ack（05 §6.3）：五字段校验
+    box_id: Optional[str] = None
+    project_id: Any = None
+    subscription_id: Optional[str] = None
+    event_id: Optional[str] = None
+    claim_token: Optional[str] = None
+

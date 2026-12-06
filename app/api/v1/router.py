@@ -42,3 +42,9 @@ from . import host_agent  # noqa: E402
 
 api_router.include_router(host_agent.router)
 
+
+# issue #119：盒子事件中心 claim/ack（追加挂载）
+from . import event_center  # noqa: E402
+
+api_router.include_router(event_center.router)
+

@@ -3817,3 +3817,245 @@ def release_host_reservation(reservation_id: int) -> bool:
         if conn:
             conn.close()
 
+# ---------------- 事件中心（issue #119 / 05 §6） ----------------
+# event_id 为 evt_<uuid> 字符串；repo_id 为 project_repos.id（整数）；
+# 事件字段按 05 §6.4：namespace/type/project_id/repo_id/repo_full_name/
+# resource_kind/resource_number/occurred_at/payload。
+
+def create_event(event_id: str, event_code: str, namespace: str,
+                 event_type: str, project_id, repo_id, repo_full_name,
+                 resource_kind, resource_number, occurred_at,
+                 payload_json: str) -> str:
+    conn = None
+    try:
+        conn = get_conn()
+        with conn.cursor() as cur:
+            conn.begin()
+            cur.execute(
+                "INSERT INTO events (event_id,event_code,namespace,type,"
+                "project_id,repo_id,repo_full_name,resource_kind,"
+                "resource_number,occurred_at,payload) "
+                "VALUES (%s,%s,%s,%s,%s,%s,%s,%s,%s,%s,%s)",
+                (str(event_id)[:64], str(event_code or "")[:64],
+                 str(namespace or "")[:16], str(event_type)[:128],
+                 int(project_id) if project_id is not None else None,
+                 int(repo_id) if repo_id is not None else None,
+                 str(repo_full_name)[:255] if repo_full_name else None,
+                 str(resource_kind)[:16] if resource_kind else None,
+                 int(resource_number) if resource_number is not None else None,
+                 occurred_at, payload_json))
+            cur.execute(
+                "INSERT INTO outbox_events (event_type,payload,status) "
+                "VALUES (%s,%s,'pending')", (str(event_type)[:128], payload_json))
+            conn.commit()
+            return str(event_id)
+    except Exception:
+        if conn:
+            try:
+                conn.rollback()
+            except Exception:
+                pass
+        raise
+    finally:
+        if conn:
+            conn.close()
+
+
+def upsert_event_subscription(subscription_id: str, box_id: str,
+                              project_id: int, role, repo_id,
+                              event_types_json: str) -> None:
+    conn = None
+    try:
+        conn = get_conn()
+        with conn.cursor() as cur:
+            conn.begin()
+            cur.execute(
+                "INSERT INTO event_subscriptions "
+                "(subscription_id,box_id,project_id,role,repo_id,event_types) "
+                "VALUES (%s,%s,%s,%s,%s,%s) "
+                "ON DUPLICATE KEY UPDATE box_id=VALUES(box_id),"
+                "project_id=VALUES(project_id),role=VALUES(role),"
+                "repo_id=VALUES(repo_id),event_types=VALUES(event_types)",
+                (str(subscription_id)[:64], str(box_id)[:64], int(project_id),
+                 str(role)[:64] if role else None,
+                 int(repo_id) if repo_id is not None else None,
+                 event_types_json))
+            conn.commit()
+    except Exception:
+        if conn:
+            try:
+                conn.rollback()
+            except Exception:
+                pass
+        raise
+    finally:
+        if conn:
+            conn.close()
+
+
+def list_event_subscriptions(project_id: int):
+    conn = None
+    try:
+        conn = get_conn()
+        with conn.cursor() as cur:
+            cur.execute(
+                "SELECT subscription_id,box_id,project_id,role,repo_id,"
+                "event_types FROM event_subscriptions WHERE project_id=%s",
+                (int(project_id),))
+            return cur.fetchall()
+    finally:
+        if conn:
+            conn.close()
+
+
+def get_event_subscription(subscription_id: str):
+    conn = None
+    try:
+        conn = get_conn()
+        with conn.cursor() as cur:
+            cur.execute(
+                "SELECT subscription_id,box_id,project_id,role,repo_id,"
+                "event_types FROM event_subscriptions WHERE subscription_id=%s "
+                "LIMIT 1", (str(subscription_id),))
+            return cur.fetchone()
+    finally:
+        if conn:
+            conn.close()
+
+
+def resolve_project_repo_pk(project_id: int, repo_ref) -> Optional[int]:
+    """把 manifest 的 repo_id（整数主键 / repo_xxx / full_name）解析为 project_repos.id。"""
+    if repo_ref is None or repo_ref == "":
+        return None
+    try:
+        return int(repo_ref)
+    except (TypeError, ValueError):
+        pass
+    conn = None
+    try:
+        conn = get_conn()
+        with conn.cursor() as cur:
+            cur.execute(
+                "SELECT id FROM project_repos WHERE project_id=%s AND "
+                "(repo_id=%s OR full_name=%s) LIMIT 1",
+                (int(project_id), str(repo_ref), str(repo_ref)))
+            row = cur.fetchone()
+            return int(row["id"]) if row else None
+    finally:
+        if conn:
+            conn.close()
+
+
+def create_event_delivery(event_id: str, subscription_id: str,
+                          box_id: str) -> None:
+    conn = None
+    try:
+        conn = get_conn()
+        with conn.cursor() as cur:
+            conn.begin()
+            cur.execute(
+                "INSERT IGNORE INTO event_deliveries "
+                "(event_id,subscription_id,box_id,status) "
+                "VALUES (%s,%s,%s,'pending')",
+                (str(event_id)[:64], str(subscription_id)[:64],
+                 str(box_id)[:64]))
+            conn.commit()
+    except Exception:
+        if conn:
+            try:
+                conn.rollback()
+            except Exception:
+                pass
+        raise
+    finally:
+        if conn:
+            conn.close()
+
+
+def claim_event_delivery(subscription_id: str, box_id: str,
+                         claim_token: str, lease_sec: int):
+    """领取一条 pending/租约过期 delivery，返回 events 行 + lease_until（无则 None）。"""
+    conn = None
+    try:
+        conn = get_conn()
+        with conn.cursor() as cur:
+            conn.begin()
+            cur.execute(
+                "SELECT id,event_id FROM event_deliveries "
+                "WHERE subscription_id=%s AND box_id=%s AND "
+                "(status='pending' OR (status='claimed' AND lease_until<=NOW())) "
+                "ORDER BY id LIMIT 1 FOR UPDATE",
+                (str(subscription_id), str(box_id)))
+            row = cur.fetchone()
+            if not row:
+                conn.rollback()
+                return None
+            cur.execute(
+                "UPDATE event_deliveries SET status='claimed',claim_token=%s,"
+                "lease_until=DATE_ADD(NOW(), INTERVAL %s SECOND),"
+                "claimed_at=NOW() WHERE id=%s",
+                (str(claim_token), int(lease_sec), int(row["id"])))
+            cur.execute(
+                "SELECT e.event_id,e.namespace,e.type,e.project_id,e.repo_id,"
+                "e.repo_full_name,e.resource_kind,e.resource_number,"
+                "e.occurred_at,e.payload,d.lease_until "
+                "FROM events e JOIN event_deliveries d ON d.event_id=e.event_id "
+                "WHERE d.id=%s LIMIT 1", (int(row["id"]),))
+            event = cur.fetchone()
+            conn.commit()
+            return event
+    except Exception:
+        if conn:
+            try:
+                conn.rollback()
+            except Exception:
+                pass
+        raise
+    finally:
+        if conn:
+            conn.close()
+
+
+def ack_event_delivery(claim_token: str, box_id: str, project_id: int,
+                       subscription_id: str, event_id: str) -> str:
+    """ack：校验 token + box/project/subscription/event 归属；返回 acked|already|expired|invalid。"""
+    conn = None
+    try:
+        conn = get_conn()
+        with conn.cursor() as cur:
+            conn.begin()
+            cur.execute(
+                "SELECT d.id,d.status,(d.lease_until>NOW()) AS valid "
+                "FROM event_deliveries d JOIN event_subscriptions s "
+                "ON s.subscription_id=d.subscription_id "
+                "WHERE d.claim_token=%s AND d.box_id=%s AND d.event_id=%s "
+                "AND d.subscription_id=%s AND s.project_id=%s "
+                "ORDER BY d.id LIMIT 1 FOR UPDATE",
+                (str(claim_token), str(box_id), str(event_id),
+                 str(subscription_id), int(project_id)))
+            row = cur.fetchone()
+            if not row:
+                conn.rollback()
+                return "invalid"
+            if str(row.get("status")) == "acked":
+                conn.commit()
+                return "already"
+            if not int(row.get("valid") or 0):
+                conn.rollback()
+                return "expired"
+            cur.execute(
+                "UPDATE event_deliveries SET status='acked',acked_at=NOW() "
+                "WHERE id=%s", (int(row["id"]),))
+            conn.commit()
+            return "acked"
+    except Exception:
+        if conn:
+            try:
+                conn.rollback()
+            except Exception:
+                pass
+        raise
+    finally:
+        if conn:
+            conn.close()
+
