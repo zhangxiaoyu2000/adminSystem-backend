@@ -4241,3 +4241,39 @@ def commit_host_reservation(reservation_id: int) -> bool:
         if conn:
             conn.close()
 
+
+# ---------------- 项目级命名锁（issue #120，生命周期串行化） ----------------
+
+def acquire_named_lock(name: str, timeout: int = 10):
+    """GET_LOCK 获取命名锁；成功返回持有锁的连接（调用方负责 release），失败 None。"""
+    conn = None
+    try:
+        conn = get_conn()
+        with conn.cursor() as cur:
+            cur.execute("SELECT GET_LOCK(%s, %s) AS acquired",
+                        (str(name)[:64], int(timeout)))
+            if int((cur.fetchone() or {}).get("acquired") or 0) != 1:
+                conn.close()
+                return None
+        return conn
+    except Exception:
+        if conn:
+            conn.close()
+        raise
+
+
+def release_named_lock(conn, name: str) -> None:
+    """释放命名锁并关闭连接（幂等/异常兜底）。"""
+    if conn is None:
+        return
+    try:
+        with conn.cursor() as cur:
+            cur.execute("SELECT RELEASE_LOCK(%s)", (str(name)[:64],))
+    except Exception:
+        pass
+    finally:
+        try:
+            conn.close()
+        except Exception:
+            pass
+

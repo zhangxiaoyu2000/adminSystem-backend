@@ -1,16 +1,20 @@
 # -*- coding: utf-8 -*-
 """盒子生命周期编排（issue #120 / 04 §5、05 §13）。
 
-- 创建：host_scheduler 预占 → box_token/manifest 生成 → host-agent `box.create`
-  （env 注入 BOX_TOKEN/BOX_MANIFEST_KEY/BOX_ID/PROJECT_ID/PLATFORM_URL/
-  CONTRACT_VERSION）→ `box.inspect` 健康检查 → running；失败释放预占并落 failed。
-- 启停：box.start/resume/pause/stop；pause 同时让 box-agent drain（同一命令）。
-- 销毁：box.destroy（删 volume/网络）→ state=destroyed、generation+1（旧 box_token 失效）。
-- 迁移：migrate_prepare（旧机）→ 新机 box.create（generation+1）→ migrate_finalize；
-  防双活（先 prepare 再 create），失败释放新预占并落 failed。
-- 状态机与幂等：重复 create 有活动盒子 → BoxConflict；命令异常 → BoxLifecycleError。
+命令 args 严格按 04 §5：
+- box.create：box_id/project_id/generation/image/memory_mb/cpu_cores/disk_gb/
+  volume_name/network_name/runtime_dir/env/labels/healthcheck
+- box.start/resume：box_id/generation
+- box.pause/stop：box_id/generation/grace_period_sec
+- box.destroy：box_id/generation/remove_volume/remove_network
+- box.migrate_prepare：box_id/generation/target_host_id
+- box.migrate_finalize：box_id/generation/remove_volume
+
+并发：项目级命名锁（GET_LOCK）串行 create/migrate，防止同项目双盒子；
+失败清理：box.create 后 inspect/finalize 失败时 best-effort box.destroy。
 """
 import logging
+import os
 import uuid
 from typing import Any, Dict, Optional
 
@@ -21,9 +25,11 @@ from app.services import box_manifest, box_token, host_agent_hub, host_scheduler
 logger = logging.getLogger(__name__)
 
 CONTRACT_VERSION = "1.0"
+DEFAULT_BOX_IMAGE = "registry/ai-box:1.0.0"
 CREATE_TIMEOUT = 300.0
 CMD_TIMEOUT = 60.0
 DESTROY_TIMEOUT = 120.0
+GRACE_PERIOD_SEC = 30
 ACTIVE_STATES = ("creating", "running", "paused", "stopped", "migrating")
 
 
@@ -39,36 +45,52 @@ class BoxNotFound(BoxLifecycleError):
     code = "BOX_NOT_FOUND"
 
 
-def _platform_url() -> str:
+def _app_cfg() -> Dict[str, Any]:
     cfg = load_config() or {}
     app = cfg.get("app") if isinstance(cfg, dict) else None
-    app = app if isinstance(app, dict) else {}
-    return str(app.get("public_base_url") or "").rstrip("/")
+    return app if isinstance(app, dict) else {}
+
+
+def _platform_url() -> str:
+    url = (os.environ.get("PLATFORM_URL", "").strip()
+           or str(_app_cfg().get("public_base_url") or "").strip())
+    if not url:
+        raise BoxLifecycleError("PLATFORM_URL 未配置（env 或 app.public_base_url）")
+    return url.rstrip("/")
+
+
+def _box_image() -> str:
+    return (os.environ.get("AI_BOX_IMAGE", "").strip()
+            or str(_app_cfg().get("box_image") or "").strip()
+            or DEFAULT_BOX_IMAGE)
 
 
 def _command(host_id: str, action: str, args: Dict[str, Any],
              timeout: float = CMD_TIMEOUT) -> Dict[str, Any]:
     try:
         return host_agent_hub.HUB.request(host_id, action, args, timeout=timeout)
-    except Exception as exc:  # noqa: BLE001 统一转生命周期错误
+    except Exception as exc:  # noqa: BLE001
         logger.warning("box command failed: %s %s: %s", host_id, action, exc)
         err = BoxLifecycleError("命令 %s 失败: %s" % (action, exc))
-        err.code = str(getattr(exc, "code", "COMMAND_FAILED") or "COMMAND_FAILED")
+        err.code = str(getattr(exc, "code", "INTERNAL_ERROR") or "INTERNAL_ERROR")
         raise err
 
 
 def _create_args(project_id: int, box_id: str, generation: int,
                  memory_mb: int, cpu_cores: float, disk_gb: int,
-                 manifest: Dict[str, Any], token: str) -> Dict[str, Any]:
+                 token: str) -> Dict[str, Any]:
+    """04 §5.2 box.create args（manifest 不随 args，走 welcome/manifest 通道）。"""
     return {
         "box_id": box_id,
         "project_id": int(project_id),
         "generation": int(generation),
-        "resource": {"memory_mb": int(memory_mb),
-                     "cpu_cores": float(cpu_cores),
-                     "disk_gb": int(disk_gb)},
-        "container_name": "aibox-" + box_id,
-        "manifest": manifest,
+        "image": _box_image(),
+        "memory_mb": int(memory_mb),
+        "cpu_cores": float(cpu_cores),
+        "disk_gb": int(disk_gb),
+        "volume_name": "%s-workspace" % box_id,
+        "network_name": "%s-net" % box_id,
+        "runtime_dir": "/var/lib/ai-box/%s" % box_id,
         "env": {
             "BOX_TOKEN": token,
             "BOX_ID": box_id,
@@ -77,36 +99,56 @@ def _create_args(project_id: int, box_id: str, generation: int,
             "CONTRACT_VERSION": CONTRACT_VERSION,
             "BOX_MANIFEST_KEY": box_manifest.box_manifest_key(box_id),
         },
+        "labels": {"managed_by": "ai-platform", "project_id": str(project_id),
+                   "box_id": box_id},
+        "healthcheck": {"cmd": "curl -f http://localhost:8080/health",
+                        "interval": 30},
     }
+
+
+def _project_lock(project_id: int):
+    lock = db.acquire_named_lock("project-box:%d" % int(project_id), 10)
+    if lock is None:
+        raise BoxConflict("项目正在创建/迁移盒子，请稍后重试")
+    return lock
+
+
+def _unlock(project_id: int, conn) -> None:
+    db.release_named_lock(conn, "project-box:%d" % int(project_id))
 
 
 def create(project_id: int, memory_mb: int = 4096, cpu_cores: float = 2,
            disk_gb: int = 10, os_name: str = "", arch: str = "",
            host_id: Optional[str] = None) -> Dict[str, Any]:
-    """创建盒子并启动到 running；已有活动盒子抛 BoxConflict。"""
-    existing = db.get_box_by_project(int(project_id))
-    if existing and str(existing.get("state")) in ACTIVE_STATES:
-        raise BoxConflict("项目已有活动盒子: %s" % existing.get("box_id"))
-    reservation = host_scheduler.reserve_host(
-        memory_mb=memory_mb, cpu_cores=cpu_cores, disk_gb=disk_gb,
-        os_name=os_name, arch=arch, project_id=project_id, host_id=host_id)
-    target_host = reservation["host_id"]
+    lock = _project_lock(project_id)
+    reservation = None
     box_id = "box_" + uuid.uuid4().hex[:12]
+    created = False
+    target_host = ""
     generation = 1
     try:
-        manifest = box_manifest.generate_manifest(
+        existing = db.get_box_by_project(int(project_id))
+        if existing and str(existing.get("state")) in ACTIVE_STATES:
+            raise BoxConflict("项目已有活动盒子: %s" % existing.get("box_id"))
+        reservation = host_scheduler.reserve_host(
+            memory_mb=memory_mb, cpu_cores=cpu_cores, disk_gb=disk_gb,
+            os_name=os_name, arch=arch, project_id=project_id, host_id=host_id)
+        target_host = reservation["host_id"]
+        # 生成 manifest 用于版本历史；实际下发走 welcome/manifest 通道
+        box_manifest.generate_manifest(
             int(project_id), box_id,
             resource_profile={"memory_mb": memory_mb,
                               "cpu_cores": cpu_cores, "disk_gb": disk_gb})
         token = box_token.issue_box_token(box_id, int(project_id), generation)
         args = _create_args(project_id, box_id, generation, memory_mb,
-                            cpu_cores, disk_gb, manifest, token)
+                            cpu_cores, disk_gb, token)
         db.upsert_box(box_id, int(project_id), target_host, "creating",
                       generation, memory_mb, cpu_cores, disk_gb,
-                      args["container_name"])
+                      "aibox-" + box_id)
         db.update_cd_project_runtime(int(project_id), "provisioning",
                                      target_host, box_id, generation)
         _command(target_host, "box.create", args, CREATE_TIMEOUT)
+        created = True
         _command(target_host, "box.inspect", {"box_id": box_id}, CMD_TIMEOUT)
         db.update_box_fields(box_id, {"state": "running"})
         db.update_cd_project_runtime(int(project_id), "running", target_host,
@@ -117,17 +159,28 @@ def create(project_id: int, memory_mb: int = 4096, cpu_cores: float = 2,
                 "generation": generation}
     except Exception as exc:  # noqa: BLE001
         logger.exception("box create failed: project=%s", project_id)
+        if created and target_host:
+            try:
+                _command(target_host, "box.destroy", {
+                    "box_id": box_id, "generation": generation,
+                    "remove_volume": True, "remove_network": True},
+                    DESTROY_TIMEOUT)
+            except Exception:  # noqa: BLE001
+                logger.exception("cleanup box failed: %s", box_id)
         try:
             db.update_box_fields(box_id, {"state": "failed"})
             db.update_cd_project_runtime(int(project_id), "failed", target_host,
                                          box_id, generation)
         finally:
-            host_scheduler.release(reservation["reservation_id"])
+            if reservation:
+                host_scheduler.release(reservation["reservation_id"])
         if isinstance(exc, BoxLifecycleError):
             raise
         err = BoxLifecycleError("盒子创建失败: %s" % exc)
         err.code = "BOX_FAILED"
         raise err
+    finally:
+        _unlock(project_id, lock)
 
 
 def _require_box(box_id: str) -> Dict[str, Any]:
@@ -137,18 +190,22 @@ def _require_box(box_id: str) -> Dict[str, Any]:
     return box
 
 
+def _generation(box: Dict[str, Any]) -> int:
+    return int(box.get("generation") or 0)
+
+
 def _run_simple(box_id: str, action: str, from_states, to_state: str,
-                project_status: str, args: Optional[dict] = None) -> Dict[str, Any]:
+                project_status: str, extra: Optional[dict] = None
+                ) -> Dict[str, Any]:
     box = _require_box(box_id)
     if str(box.get("state")) not in from_states:
         raise BoxConflict("盒子状态 %s 不允许 %s" % (box.get("state"), action))
-    payload = {"box_id": box_id}
-    payload.update(args or {})
+    payload = {"box_id": box_id, "generation": _generation(box)}
+    payload.update(extra or {})
     _command(box["host_id"], action, payload)
     db.update_box_fields(box_id, {"state": to_state})
     db.update_cd_project_runtime(int(box["project_id"]), project_status,
-                                 box["host_id"], box_id,
-                                 int(box.get("generation") or 0))
+                                 box["host_id"], box_id, _generation(box))
     return {"box_id": box_id, "state": to_state}
 
 
@@ -162,77 +219,97 @@ def resume(box_id: str) -> Dict[str, Any]:
 
 
 def pause(box_id: str) -> Dict[str, Any]:
-    return _run_simple(box_id, "box.pause", ("running",), "paused", "paused")
+    return _run_simple(box_id, "box.pause", ("running",), "paused", "paused",
+                       {"grace_period_sec": GRACE_PERIOD_SEC})
 
 
 def stop(box_id: str) -> Dict[str, Any]:
     return _run_simple(box_id, "box.stop", ("running", "paused"), "stopped",
-                       "paused")
+                       "paused", {"grace_period_sec": GRACE_PERIOD_SEC})
 
 
 def destroy(box_id: str) -> Dict[str, Any]:
     box = _require_box(box_id)
     if str(box.get("state")) == "destroyed":
         return {"box_id": box_id, "state": "destroyed"}
-    _command(box["host_id"], "box.destroy",
-             {"box_id": box_id, "delete_volumes": True,
-              "delete_networks": True}, DESTROY_TIMEOUT)
-    generation = int(box.get("generation") or 0) + 1
+    generation = _generation(box)
+    _command(box["host_id"], "box.destroy", {
+        "box_id": box_id, "generation": generation,
+        "remove_volume": True, "remove_network": True}, DESTROY_TIMEOUT)
+    new_generation = generation + 1
     db.update_box_fields(box_id, {"state": "destroyed",
-                                  "generation": generation})
+                                  "generation": new_generation})
     db.update_cd_project_runtime(int(box["project_id"]), "destroyed",
-                                 box["host_id"], box_id, generation)
-    return {"box_id": box_id, "state": "destroyed", "generation": generation}
+                                 box["host_id"], box_id, new_generation)
+    return {"box_id": box_id, "state": "destroyed",
+            "generation": new_generation}
 
 
 def migrate(box_id: str, target_host_id: Optional[str] = None) -> Dict[str, Any]:
     box = _require_box(box_id)
-    if str(box.get("state")) != "running":
-        raise BoxConflict("仅 running 盒子可迁移")
-    old_host = box["host_id"]
-    reservation = host_scheduler.reserve_host(
-        memory_mb=int(box.get("memory_mb") or 4096),
-        cpu_cores=float(box.get("cpu_cores") or 2),
-        disk_gb=int(box.get("disk_gb") or 10),
-        project_id=int(box["project_id"]), host_id=target_host_id,
-        exclude_host_id=old_host)
-    target = reservation["host_id"]
-    generation = int(box.get("generation") or 0) + 1
+    project_id = int(box["project_id"])
+    lock = _project_lock(project_id)
+    reservation = None
+    target = ""
+    generation = _generation(box) + 1
+    new_created = False
     try:
-        manifest = box_manifest.generate_manifest(
-            int(box["project_id"]), box_id,
+        box = _require_box(box_id)
+        if str(box.get("state")) != "running":
+            raise BoxConflict("仅 running 盒子可迁移")
+        old_host = box["host_id"]
+        reservation = host_scheduler.reserve_host(
+            memory_mb=int(box.get("memory_mb") or 4096),
+            cpu_cores=float(box.get("cpu_cores") or 2),
+            disk_gb=int(box.get("disk_gb") or 10),
+            project_id=project_id, host_id=target_host_id,
+            exclude_host_id=old_host)
+        target = reservation["host_id"]
+        box_manifest.generate_manifest(
+            project_id, box_id,
             resource_profile={"memory_mb": int(box.get("memory_mb") or 4096),
                               "cpu_cores": float(box.get("cpu_cores") or 2),
                               "disk_gb": int(box.get("disk_gb") or 10)})
-        token = box_token.issue_box_token(box_id, int(box["project_id"]),
-                                          generation)
-        args = _create_args(box["project_id"], box_id, generation,
+        token = box_token.issue_box_token(box_id, project_id, generation)
+        args = _create_args(project_id, box_id, generation,
                             int(box.get("memory_mb") or 4096),
                             float(box.get("cpu_cores") or 2),
-                            int(box.get("disk_gb") or 10), manifest, token)
+                            int(box.get("disk_gb") or 10), token)
         db.update_box_fields(box_id, {"state": "migrating"})
-        _command(old_host, "box.migrate_prepare",
-                 {"box_id": box_id, "generation": generation},
-                 DESTROY_TIMEOUT)
+        _command(old_host, "box.migrate_prepare", {
+            "box_id": box_id, "generation": generation,
+            "target_host_id": target}, DESTROY_TIMEOUT)
         _command(target, "box.create", args, CREATE_TIMEOUT)
-        _command(old_host, "box.migrate_finalize",
-                 {"box_id": box_id, "generation": generation},
-                 DESTROY_TIMEOUT)
+        new_created = True
+        _command(old_host, "box.migrate_finalize", {
+            "box_id": box_id, "generation": generation,
+            "remove_volume": True}, DESTROY_TIMEOUT)
         db.update_box_fields(box_id, {"host_id": target, "state": "running",
                                       "generation": generation})
-        db.update_cd_project_runtime(int(box["project_id"]), "running",
-                                     target, box_id, generation)
+        db.update_cd_project_runtime(project_id, "running", target, box_id,
+                                     generation)
         db.commit_host_reservation(reservation["reservation_id"])
         return {"box_id": box_id, "host_id": target, "state": "running",
                 "generation": generation}
     except Exception as exc:  # noqa: BLE001
         logger.exception("box migrate failed: %s", box_id)
+        if new_created and target:
+            try:
+                _command(target, "box.destroy", {
+                    "box_id": box_id, "generation": generation,
+                    "remove_volume": True, "remove_network": True},
+                    DESTROY_TIMEOUT)
+            except Exception:  # noqa: BLE001
+                logger.exception("cleanup migrated box failed: %s", box_id)
         db.update_box_fields(box_id, {"state": "failed"})
-        db.update_cd_project_runtime(int(box["project_id"]), "failed",
-                                     old_host, box_id, generation)
-        host_scheduler.release(reservation["reservation_id"])
+        db.update_cd_project_runtime(project_id, "failed",
+                                     box.get("host_id"), box_id, generation)
+        if reservation:
+            host_scheduler.release(reservation["reservation_id"])
         if isinstance(exc, BoxLifecycleError):
             raise
         err = BoxLifecycleError("盒子迁移失败: %s" % exc)
         err.code = "BOX_FAILED"
         raise err
+    finally:
+        _unlock(project_id, lock)

@@ -1,4 +1,4 @@
-# -*- coding: utf-8 -*-
+﻿# -*- coding: utf-8 -*-
 """issue #120 生命周期单元测试（mock DB/HUB）。"""
 import unittest
 from unittest import mock
@@ -11,11 +11,17 @@ class LifecycleUnitTest(unittest.TestCase):
         with mock.patch.object(box_lifecycle, "_platform_url",
                                return_value="https://admin.example.com"):
             args = box_lifecycle._create_args(
-                7, "box_x", 3, 4096, 2, 10, {"m": 1}, "tok")
+                7, "box_x", 3, 4096, 2, 10, "tok")
         self.assertEqual(args["generation"], 3)
-        self.assertEqual(args["resource"], {"memory_mb": 4096,
-                                            "cpu_cores": 2.0, "disk_gb": 10})
-        self.assertEqual(args["container_name"], "aibox-box_x")
+        self.assertEqual(args["memory_mb"], 4096)
+        self.assertEqual(args["cpu_cores"], 2.0)
+        self.assertEqual(args["disk_gb"], 10)
+        for key in ("image", "volume_name", "network_name", "runtime_dir",
+                    "labels", "healthcheck"):
+            self.assertIn(key, args)
+        self.assertNotIn("resource", args)
+        self.assertNotIn("container_name", args)
+        self.assertNotIn("manifest", args)
         env = args["env"]
         for key in ("BOX_TOKEN", "BOX_MANIFEST_KEY", "BOX_ID", "PROJECT_ID",
                     "PLATFORM_URL", "CONTRACT_VERSION"):
