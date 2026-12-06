@@ -4113,3 +4113,131 @@ def set_host_status(host_id: str, status: str) -> bool:
         if conn:
             conn.close()
 
+
+# ---------------- 盒子生命周期（issue #120） ----------------
+
+_BOX_FIELDS = ("host_id", "state", "generation", "memory_mb", "cpu_cores",
+               "disk_gb", "container_name")
+
+
+def get_box_by_project(project_id: int):
+    """项目当前盒子（非 destroyed，最新一条）。"""
+    conn = None
+    try:
+        conn = get_conn()
+        with conn.cursor() as cur:
+            cur.execute(
+                "SELECT box_id,project_id,host_id,state,generation,memory_mb,"
+                "cpu_cores,disk_gb,container_name,last_heartbeat_at "
+                "FROM boxes WHERE project_id=%s AND state<>'destroyed' "
+                "ORDER BY created_at DESC LIMIT 1", (int(project_id),))
+            return cur.fetchone()
+    finally:
+        if conn:
+            conn.close()
+
+
+def upsert_box(box_id: str, project_id: int, host_id: str, state: str,
+               generation: int, memory_mb: int, cpu_cores: float, disk_gb: int,
+               container_name: str = "") -> None:
+    conn = None
+    try:
+        conn = get_conn()
+        with conn.cursor() as cur:
+            conn.begin()
+            cur.execute(
+                "INSERT INTO boxes (box_id,project_id,host_id,state,generation,"
+                "memory_mb,cpu_cores,disk_gb,container_name) "
+                "VALUES (%s,%s,%s,%s,%s,%s,%s,%s,%s) "
+                "ON DUPLICATE KEY UPDATE project_id=VALUES(project_id),"
+                "host_id=VALUES(host_id),state=VALUES(state),"
+                "generation=VALUES(generation),memory_mb=VALUES(memory_mb),"
+                "cpu_cores=VALUES(cpu_cores),disk_gb=VALUES(disk_gb),"
+                "container_name=VALUES(container_name)",
+                (str(box_id)[:64], int(project_id), str(host_id)[:64],
+                 str(state)[:32], int(generation), int(memory_mb),
+                 float(cpu_cores), int(disk_gb), str(container_name)[:128]))
+            conn.commit()
+    except Exception:
+        if conn:
+            try:
+                conn.rollback()
+            except Exception:
+                pass
+        raise
+    finally:
+        if conn:
+            conn.close()
+
+
+def update_box_fields(box_id: str, fields: Dict[str, Any]) -> bool:
+    items = [(k, v) for k, v in (fields or {}).items() if k in _BOX_FIELDS]
+    if not items:
+        return False
+    conn = None
+    try:
+        conn = get_conn()
+        with conn.cursor() as cur:
+            conn.begin()
+            sets = ",".join("%s=%%s" % k for k, _ in items)
+            cur.execute("UPDATE boxes SET " + sets + " WHERE box_id=%s",
+                        tuple(v for _, v in items) + (str(box_id),))
+            ok = int(cur.rowcount or 0) > 0
+            conn.commit()
+            return ok
+    except Exception:
+        if conn:
+            try:
+                conn.rollback()
+            except Exception:
+                pass
+        raise
+    finally:
+        if conn:
+            conn.close()
+
+
+def update_cd_project_runtime(project_id: int, status: str, host_id,
+                              box_id, generation: int) -> bool:
+    conn = None
+    try:
+        conn = get_conn()
+        with conn.cursor() as cur:
+            conn.begin()
+            cur.execute(
+                "UPDATE cd_projects SET status=%s,host_id=%s,box_id=%s,"
+                "generation=%s WHERE id=%s",
+                (str(status)[:32], str(host_id)[:64] if host_id else None,
+                 str(box_id)[:64] if box_id else None, int(generation),
+                 int(project_id)))
+            ok = int(cur.rowcount or 0) > 0
+            conn.commit()
+            return ok
+    except Exception:
+        if conn:
+            try:
+                conn.rollback()
+            except Exception:
+                pass
+        raise
+    finally:
+        if conn:
+            conn.close()
+
+
+def commit_host_reservation(reservation_id: int) -> bool:
+    conn = None
+    try:
+        conn = get_conn()
+        with conn.cursor() as cur:
+            conn.begin()
+            cur.execute(
+                "UPDATE host_reservations SET status='committed' "
+                "WHERE id=%s AND status='reserved'", (int(reservation_id),))
+            ok = int(cur.rowcount or 0) > 0
+            conn.commit()
+            return ok
+    finally:
+        if conn:
+            conn.close()
+
