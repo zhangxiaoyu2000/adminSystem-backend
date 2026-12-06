@@ -1,5 +1,5 @@
 # -*- coding: utf-8 -*-
-"""AI 需求分析 WebSocket 端点：/ws/ai-chat/{chat_id}?token=<JWT>（issue #63）
+"""AI 需求分析会话 WebSocket 端点：/v1/ws/ai-chat/{chat_id}?token=<JWT>（issue #63；兼容旧路径 /ws/ai-chat/{chat_id}，issue #110）。
 
 认证与角色判定（?token= 模式与 /events SSE 先例一致，浏览器无法设 WS 头）：
 - ?token= 携带 JWT（浏览器登录用户 / AI 服务账户），无效 → 4002 错误帧后关闭
@@ -131,6 +131,7 @@ async def _handle_frame(hub, chat_id: int, role: str, ws: WebSocket,
 
 
 @router.websocket("/v1/ws/ai-chat/{chat_id}")
+@router.websocket("/ws/ai-chat/{chat_id}")  # 兼容 #84 前旧客户端路径（issue #110）
 async def ai_chat_ws(websocket: WebSocket, chat_id: int,
                      token: str = Query("")):
     """需求分析聊天室 WS 端点：?token= 认证 → 会话校验 → 登记 hub → 双向中转。"""
