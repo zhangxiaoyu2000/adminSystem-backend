@@ -3,7 +3,7 @@
 import unittest
 from unittest import mock
 
-from app.services import box_lifecycle, box_manifest
+from app.services import box_lifecycle
 
 
 class LifecycleUnitTest(unittest.TestCase):
@@ -42,17 +42,6 @@ class LifecycleUnitTest(unittest.TestCase):
             self.assertIn(key, env)
         self.assertEqual(env["BOX_TOKEN"], "tok")
         self.assertEqual(env["PLATFORM_URL"], "https://admin.example.com")
-
-    def test_manifest_frame_contract_shape(self):
-        manifest = {"box_id": "box_x", "project_id": 7,
-                    "manifest_version": 1, "contract_version": "1.0",
-                    "signature": "hmac-sha256:abc"}
-        frame = box_manifest.manifest_frame(manifest)
-        self.assertEqual(frame["v"], 1)
-        self.assertEqual(frame["type"], "box.manifest")
-        self.assertTrue(frame["id"].startswith("manifest_"))
-        self.assertTrue(frame["ts"].endswith("Z"))
-        self.assertEqual(frame["payload"], manifest)
 
     def test_pause_wrong_state_conflict(self):
         with mock.patch.object(box_lifecycle.db, "get_box",

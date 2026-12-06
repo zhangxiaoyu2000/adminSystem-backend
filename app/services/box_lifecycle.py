@@ -114,18 +114,6 @@ def _create_args(project_id: int, box_id: str, generation: int,
     }
 
 
-def _push_manifest(host_id: str, manifest: Dict[str, Any]) -> None:
-    """通过 host-agent 通道下发 05 §3.1 box.manifest 帧（签名 manifest）。"""
-    try:
-        host_agent_hub.HUB.push_frame(
-            host_id, box_manifest.manifest_frame(manifest))
-    except Exception as exc:  # noqa: BLE001
-        logger.warning("box.manifest push failed: %s: %s", host_id, exc)
-        err = BoxLifecycleError("manifest 下发失败: %s" % exc)
-        err.code = str(getattr(exc, "code", "INTERNAL_ERROR") or "INTERNAL_ERROR")
-        raise err
-
-
 def _project_lock(project_id: int):
     lock = db.acquire_named_lock("project-box:%d" % int(project_id), 10)
     if lock is None:
@@ -154,7 +142,9 @@ def create(project_id: int, memory_mb: int = 4096, cpu_cores: float = 2,
             memory_mb=memory_mb, cpu_cores=cpu_cores, disk_gb=disk_gb,
             os_name=os_name, arch=arch, project_id=project_id, host_id=host_id)
         target_host = reservation["host_id"]
-        manifest = box_manifest.generate_manifest(
+        # 05 §3：生成并持久化签名 manifest；下发由 box 通道在 box.welcome 后
+        # 读取 box_manifests 最新版本完成（#124）。
+        box_manifest.generate_manifest(
             int(project_id), box_id,
             resource_profile={"memory_mb": memory_mb,
                               "cpu_cores": cpu_cores, "disk_gb": disk_gb})
@@ -168,9 +158,6 @@ def create(project_id: int, memory_mb: int = 4096, cpu_cores: float = 2,
                                      target_host, box_id, generation)
         _command(target_host, "box.create", args, CREATE_TIMEOUT)
         created = True
-        # 05 §3.1：box.create 成功后立即下发签名 manifest（含 roles/repos/
-        # subscriptions/model_policy），失败按创建失败回滚。
-        _push_manifest(target_host, manifest)
         _command(target_host, "box.inspect", {"box_id": box_id}, CMD_TIMEOUT)
         db.update_box_fields(box_id, {"state": "running"})
         db.update_cd_project_runtime(int(project_id), "running", target_host,
@@ -302,7 +289,7 @@ def migrate(box_id: str, target_host_id: Optional[str] = None) -> Dict[str, Any]
             project_id=project_id, host_id=target_host_id,
             exclude_host_id=old_host)
         target = reservation["host_id"]
-        manifest = box_manifest.generate_manifest(
+        box_manifest.generate_manifest(
             project_id, box_id,
             resource_profile={"memory_mb": int(box.get("memory_mb") or 4096),
                               "cpu_cores": float(box.get("cpu_cores") or 2),
@@ -318,7 +305,6 @@ def migrate(box_id: str, target_host_id: Optional[str] = None) -> Dict[str, Any]
             "target_host_id": target}, DESTROY_TIMEOUT)
         _command(target, "box.create", args, CREATE_TIMEOUT)
         new_created = True
-        _push_manifest(target, manifest)
         # 04 §5.11：迁移完成保留旧卷（remove_volume=false），便于回滚；
         # 旧卷/旧预占回收由 #123 盒子管理接口处理。
         _command(old_host, "box.migrate_finalize", {
