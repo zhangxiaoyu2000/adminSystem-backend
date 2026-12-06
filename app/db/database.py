@@ -2047,7 +2047,8 @@ def cleanup_executions(retain_days: int = 90, max_per_project: int = 500
 
 
 # ---------------- AI 进度事件（issue #66） ----------------
-def insert_progress_event(project: str, skill: str, stage: str, status: str,
+def insert_progress_event(project_id: int, project_name: str, skill: str,
+                          stage: str, status: str,
                           detail: Optional[Dict[str, Any]] = None,
                           created_at: Optional[str] = None) -> int:
     """写入一条 AI 进度事件，返回自增 id。
@@ -2074,10 +2075,11 @@ def insert_progress_event(project: str, skill: str, stage: str, status: str,
                            if isinstance(detail, dict) else None)
             cur.execute(
                 "INSERT INTO ai_progress_events "
-                "(project,skill,stage,status,detail,created_at) "
-                "VALUES (%s,%s,%s,%s,%s,%s)",
-                (str(project)[:128], str(skill)[:64], str(stage)[:32],
-                 str(status)[:32], detail_text, created_at or now_str()),
+                "(project_id,project_name,skill,stage,status,detail,created_at) "
+                "VALUES (%s,%s,%s,%s,%s,%s,%s)",
+                (int(project_id), str(project_name)[:128], str(skill)[:64],
+                 str(stage)[:32], str(status)[:32], detail_text,
+                 created_at or now_str()),
             )
             event_id = int(cur.lastrowid)
             conn.commit()
@@ -2101,8 +2103,8 @@ def get_progress_event(event_id: int) -> Optional[Dict[str, Any]]:
         conn = get_conn()
         with conn.cursor() as cur:
             cur.execute(
-                "SELECT id,project,skill,stage,status,detail,created_at "
-                "FROM ai_progress_events WHERE id=%s LIMIT 1",
+                "SELECT id,project_id,project_name,skill,stage,status,detail,"
+                "created_at FROM ai_progress_events WHERE id=%s LIMIT 1",
                 (int(event_id),),
             )
             return cur.fetchone()
@@ -2836,7 +2838,8 @@ def delete_cd_project_cascade(project_id: int) -> Dict[str, int]:
     finally:
         if conn:
             conn.close()
-def list_progress_events(project: str = "", limit: int = 50, offset: int = 0
+def list_progress_events(project_id: Optional[int] = None, limit: int = 50,
+                         offset: int = 0
                          ) -> Tuple[List[Dict[str, Any]], int]:
     """分页查询进度事件（issue #67，时间倒序），返回 (items, total)。
 
@@ -2848,9 +2851,9 @@ def list_progress_events(project: str = "", limit: int = 50, offset: int = 0
     """
     where = "WHERE 1=1"
     params: List[Any] = []
-    if project:
-        where += " AND project=%s"
-        params.append(str(project)[:128])
+    if project_id is not None:
+        where += " AND project_id=%s"
+        params.append(int(project_id))
     conn = None
     try:
         conn = get_conn()
@@ -2863,8 +2866,8 @@ def list_progress_events(project: str = "", limit: int = 50, offset: int = 0
             limit_i = max(1, min(int(limit or 50), 200))
             offset_i = max(0, int(offset or 0))
             cur.execute(
-                "SELECT id,project,skill,stage,status,detail,created_at "
-                "FROM ai_progress_events " + where +
+                "SELECT id,project_id,project_name,skill,stage,status,detail,"
+                "created_at FROM ai_progress_events " + where +
                 " ORDER BY created_at DESC, id DESC LIMIT %s OFFSET %s",
                 tuple(params) + (limit_i, offset_i),
             )
@@ -2896,19 +2899,20 @@ def progress_summary_raw() -> Tuple[List[Dict[str, Any]], List[Dict[str, Any]],
         conn = get_conn()
         with conn.cursor() as cur:
             cur.execute(
-                "SELECT project, MAX(created_at) AS last_event_at "
-                "FROM ai_progress_events GROUP BY project "
-                "ORDER BY last_event_at DESC, project"
+                "SELECT project_id, MAX(project_name) AS project_name, "
+                "MAX(created_at) AS last_event_at "
+                "FROM ai_progress_events GROUP BY project_id "
+                "ORDER BY last_event_at DESC, project_id"
             )
             projects = cur.fetchall()
             cur.execute(
-                "SELECT id,project,skill,stage,detail,created_at "
+                "SELECT id,project_id,project_name,skill,stage,detail,created_at "
                 "FROM ai_progress_events WHERE status='running' "
                 "ORDER BY created_at DESC, id DESC"
             )
             runnings = cur.fetchall()
             cur.execute(
-                "SELECT id,project,skill,stage,status,created_at "
+                "SELECT id,project_id,project_name,skill,stage,status,created_at "
                 "FROM ai_progress_events "
                 "ORDER BY created_at DESC, id DESC"
             )
