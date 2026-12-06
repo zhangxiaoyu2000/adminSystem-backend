@@ -16,6 +16,7 @@ import hashlib
 import hmac
 import json
 import os
+import uuid
 from datetime import datetime, timezone
 from typing import Any, Dict, List, Optional
 
@@ -156,6 +157,23 @@ def build_manifest(project_id: int, box_id: str,
         "model_policy": dict(model_policy or {}),
         "resource_profile": dict(resource_profile or {}),
         "issued_at": _now_rfc3339(),
+    }
+
+
+def manifest_frame(manifest: Dict[str, Any]) -> Dict[str, Any]:
+    """构造 05 §3.1 `box.manifest` 帧（v/type/id/ts/payload）。
+
+    payload 为签名后的 manifest 全文（roles/repos/subscriptions/model_policy/
+    resource_profile/issued_at/signature），由平台在 box.welcome 之后下发。
+    """
+    if not isinstance(manifest, dict) or not manifest.get("box_id"):
+        raise ManifestInvalid("manifest 缺少 box_id")
+    return {
+        "v": 1,
+        "type": "box.manifest",
+        "id": "manifest_" + uuid.uuid4().hex,
+        "ts": _now_rfc3339(),
+        "payload": dict(manifest),
     }
 
 

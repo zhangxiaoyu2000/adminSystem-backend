@@ -99,17 +99,37 @@ def _create_args(project_id: int, box_id: str, generation: int,
             "CONTRACT_VERSION": CONTRACT_VERSION,
             "BOX_MANIFEST_KEY": box_manifest.box_manifest_key(box_id),
         },
-        "labels": {"managed_by": "ai-platform", "project_id": str(project_id),
-                   "box_id": box_id},
-        "healthcheck": {"cmd": "curl -f http://localhost:8080/health",
-                        "interval": 30},
+        "labels": {
+            "managed-by": "platform",
+            "project-id": str(project_id),
+            "box-id": box_id,
+            "generation": str(generation),
+        },
+        "healthcheck": {
+            "interval_sec": 10,
+            "timeout_sec": 3,
+            "retries": 3,
+            "start_period_sec": 30,
+        },
     }
+
+
+def _push_manifest(host_id: str, manifest: Dict[str, Any]) -> None:
+    """通过 host-agent 通道下发 05 §3.1 box.manifest 帧（签名 manifest）。"""
+    try:
+        host_agent_hub.HUB.push_frame(
+            host_id, box_manifest.manifest_frame(manifest))
+    except Exception as exc:  # noqa: BLE001
+        logger.warning("box.manifest push failed: %s: %s", host_id, exc)
+        err = BoxLifecycleError("manifest 下发失败: %s" % exc)
+        err.code = str(getattr(exc, "code", "INTERNAL_ERROR") or "INTERNAL_ERROR")
+        raise err
 
 
 def _project_lock(project_id: int):
     lock = db.acquire_named_lock("project-box:%d" % int(project_id), 10)
     if lock is None:
-        raise BoxConflict("项目正在创建/迁移盒子，请稍后重试")
+        raise BoxConflict("项目正在创建/迁移/启停盒子，请稍后重试")
     return lock
 
 
@@ -134,8 +154,7 @@ def create(project_id: int, memory_mb: int = 4096, cpu_cores: float = 2,
             memory_mb=memory_mb, cpu_cores=cpu_cores, disk_gb=disk_gb,
             os_name=os_name, arch=arch, project_id=project_id, host_id=host_id)
         target_host = reservation["host_id"]
-        # 生成 manifest 用于版本历史；实际下发走 welcome/manifest 通道
-        box_manifest.generate_manifest(
+        manifest = box_manifest.generate_manifest(
             int(project_id), box_id,
             resource_profile={"memory_mb": memory_mb,
                               "cpu_cores": cpu_cores, "disk_gb": disk_gb})
@@ -149,6 +168,9 @@ def create(project_id: int, memory_mb: int = 4096, cpu_cores: float = 2,
                                      target_host, box_id, generation)
         _command(target_host, "box.create", args, CREATE_TIMEOUT)
         created = True
+        # 05 §3.1：box.create 成功后立即下发签名 manifest（含 roles/repos/
+        # subscriptions/model_policy），失败按创建失败回滚。
+        _push_manifest(target_host, manifest)
         _command(target_host, "box.inspect", {"box_id": box_id}, CMD_TIMEOUT)
         db.update_box_fields(box_id, {"state": "running"})
         db.update_cd_project_runtime(int(project_id), "running", target_host,
@@ -198,15 +220,22 @@ def _run_simple(box_id: str, action: str, from_states, to_state: str,
                 project_status: str, extra: Optional[dict] = None
                 ) -> Dict[str, Any]:
     box = _require_box(box_id)
-    if str(box.get("state")) not in from_states:
-        raise BoxConflict("盒子状态 %s 不允许 %s" % (box.get("state"), action))
-    payload = {"box_id": box_id, "generation": _generation(box)}
-    payload.update(extra or {})
-    _command(box["host_id"], action, payload)
-    db.update_box_fields(box_id, {"state": to_state})
-    db.update_cd_project_runtime(int(box["project_id"]), project_status,
-                                 box["host_id"], box_id, _generation(box))
-    return {"box_id": box_id, "state": to_state}
+    project_id = int(box["project_id"])
+    lock = _project_lock(project_id)
+    try:
+        box = _require_box(box_id)
+        if str(box.get("state")) not in from_states:
+            raise BoxConflict("盒子状态 %s 不允许 %s"
+                              % (box.get("state"), action))
+        payload = {"box_id": box_id, "generation": _generation(box)}
+        payload.update(extra or {})
+        _command(box["host_id"], action, payload)
+        db.update_box_fields(box_id, {"state": to_state})
+        db.update_cd_project_runtime(project_id, project_status,
+                                     box["host_id"], box_id, _generation(box))
+        return {"box_id": box_id, "state": to_state}
+    finally:
+        _unlock(project_id, lock)
 
 
 def start(box_id: str) -> Dict[str, Any]:
@@ -232,17 +261,25 @@ def destroy(box_id: str) -> Dict[str, Any]:
     box = _require_box(box_id)
     if str(box.get("state")) == "destroyed":
         return {"box_id": box_id, "state": "destroyed"}
-    generation = _generation(box)
-    _command(box["host_id"], "box.destroy", {
-        "box_id": box_id, "generation": generation,
-        "remove_volume": True, "remove_network": True}, DESTROY_TIMEOUT)
-    new_generation = generation + 1
-    db.update_box_fields(box_id, {"state": "destroyed",
-                                  "generation": new_generation})
-    db.update_cd_project_runtime(int(box["project_id"]), "destroyed",
-                                 box["host_id"], box_id, new_generation)
-    return {"box_id": box_id, "state": "destroyed",
-            "generation": new_generation}
+    project_id = int(box["project_id"])
+    lock = _project_lock(project_id)
+    try:
+        box = _require_box(box_id)
+        if str(box.get("state")) == "destroyed":
+            return {"box_id": box_id, "state": "destroyed"}
+        generation = _generation(box)
+        _command(box["host_id"], "box.destroy", {
+            "box_id": box_id, "generation": generation,
+            "remove_volume": True, "remove_network": True}, DESTROY_TIMEOUT)
+        new_generation = generation + 1
+        db.update_box_fields(box_id, {"state": "destroyed",
+                                      "generation": new_generation})
+        db.update_cd_project_runtime(project_id, "destroyed",
+                                     box["host_id"], box_id, new_generation)
+        return {"box_id": box_id, "state": "destroyed",
+                "generation": new_generation}
+    finally:
+        _unlock(project_id, lock)
 
 
 def migrate(box_id: str, target_host_id: Optional[str] = None) -> Dict[str, Any]:
@@ -265,7 +302,7 @@ def migrate(box_id: str, target_host_id: Optional[str] = None) -> Dict[str, Any]
             project_id=project_id, host_id=target_host_id,
             exclude_host_id=old_host)
         target = reservation["host_id"]
-        box_manifest.generate_manifest(
+        manifest = box_manifest.generate_manifest(
             project_id, box_id,
             resource_profile={"memory_mb": int(box.get("memory_mb") or 4096),
                               "cpu_cores": float(box.get("cpu_cores") or 2),
@@ -281,9 +318,12 @@ def migrate(box_id: str, target_host_id: Optional[str] = None) -> Dict[str, Any]
             "target_host_id": target}, DESTROY_TIMEOUT)
         _command(target, "box.create", args, CREATE_TIMEOUT)
         new_created = True
+        _push_manifest(target, manifest)
+        # 04 §5.11：迁移完成保留旧卷（remove_volume=false），便于回滚；
+        # 旧卷/旧预占回收由 #123 盒子管理接口处理。
         _command(old_host, "box.migrate_finalize", {
             "box_id": box_id, "generation": generation,
-            "remove_volume": True}, DESTROY_TIMEOUT)
+            "remove_volume": False}, DESTROY_TIMEOUT)
         db.update_box_fields(box_id, {"host_id": target, "state": "running",
                                       "generation": generation})
         db.update_cd_project_runtime(project_id, "running", target, box_id,

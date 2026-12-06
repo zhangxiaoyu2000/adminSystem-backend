@@ -3,11 +3,11 @@
 import unittest
 from unittest import mock
 
-from app.services import box_lifecycle
+from app.services import box_lifecycle, box_manifest
 
 
 class LifecycleUnitTest(unittest.TestCase):
-    def test_create_args_env_and_resource(self):
+    def test_create_args_contract_fields(self):
         with mock.patch.object(box_lifecycle, "_platform_url",
                                return_value="https://admin.example.com"):
             args = box_lifecycle._create_args(
@@ -22,6 +22,20 @@ class LifecycleUnitTest(unittest.TestCase):
         self.assertNotIn("resource", args)
         self.assertNotIn("container_name", args)
         self.assertNotIn("manifest", args)
+        # 04 §5.2 labels 精确键名/值
+        self.assertEqual(args["labels"], {
+            "managed-by": "platform",
+            "project-id": "7",
+            "box-id": "box_x",
+            "generation": "3",
+        })
+        # 04 §5.2 healthcheck 精确字段
+        self.assertEqual(args["healthcheck"], {
+            "interval_sec": 10,
+            "timeout_sec": 3,
+            "retries": 3,
+            "start_period_sec": 30,
+        })
         env = args["env"]
         for key in ("BOX_TOKEN", "BOX_MANIFEST_KEY", "BOX_ID", "PROJECT_ID",
                     "PLATFORM_URL", "CONTRACT_VERSION"):
@@ -29,9 +43,24 @@ class LifecycleUnitTest(unittest.TestCase):
         self.assertEqual(env["BOX_TOKEN"], "tok")
         self.assertEqual(env["PLATFORM_URL"], "https://admin.example.com")
 
+    def test_manifest_frame_contract_shape(self):
+        manifest = {"box_id": "box_x", "project_id": 7,
+                    "manifest_version": 1, "contract_version": "1.0",
+                    "signature": "hmac-sha256:abc"}
+        frame = box_manifest.manifest_frame(manifest)
+        self.assertEqual(frame["v"], 1)
+        self.assertEqual(frame["type"], "box.manifest")
+        self.assertTrue(frame["id"].startswith("manifest_"))
+        self.assertTrue(frame["ts"].endswith("Z"))
+        self.assertEqual(frame["payload"], manifest)
+
     def test_pause_wrong_state_conflict(self):
         with mock.patch.object(box_lifecycle.db, "get_box",
-                               return_value={"box_id": "b1", "state": "stopped"}):
+                               return_value={"box_id": "b1", "state": "stopped",
+                                             "project_id": 1}), \
+                mock.patch.object(box_lifecycle, "_project_lock",
+                                  return_value=object()), \
+                mock.patch.object(box_lifecycle, "_unlock"):
             with self.assertRaises(box_lifecycle.BoxConflict):
                 box_lifecycle.pause("b1")
 
@@ -39,6 +68,9 @@ class LifecycleUnitTest(unittest.TestCase):
         box = {"box_id": "b1", "host_id": "h1", "project_id": 1,
                "state": "running", "generation": 2}
         with mock.patch.object(box_lifecycle.db, "get_box", return_value=box), \
+                mock.patch.object(box_lifecycle, "_project_lock",
+                                  return_value=object()), \
+                mock.patch.object(box_lifecycle, "_unlock"), \
                 mock.patch.object(box_lifecycle, "_command", return_value={}) as cmd, \
                 mock.patch.object(box_lifecycle.db, "update_box_fields") as upd, \
                 mock.patch.object(box_lifecycle.db, "update_cd_project_runtime"):

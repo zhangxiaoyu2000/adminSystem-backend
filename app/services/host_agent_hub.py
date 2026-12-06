@@ -159,6 +159,14 @@ class HostAgentHub:
         future = asyncio.run_coroutine_threadsafe(ws.send_json(frame), loop)
         future.result(timeout=5)
 
+    def push_frame(self, host_id: str, frame: Dict[str, Any]) -> None:
+        """向在线 host-agent 推送非命令帧（如 box.manifest），失败按离线/网络错误抛出。"""
+        if not isinstance(frame, dict) or frame.get("v") != 1:
+            raise ValueError("帧格式无效：v 必须为整数 1")
+        if not str(frame.get("type") or ""):
+            raise ValueError("帧格式无效：type 不能为空")
+        self._send(host_id, frame)
+
     # ---------------- 帧处理 ----------------
     def handle_message(self, host_id: str, frame: Dict[str, Any]):
         if not isinstance(frame, dict) or frame.get("v") != 1:
