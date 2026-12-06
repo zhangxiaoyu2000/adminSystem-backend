@@ -2,7 +2,7 @@
 """v1 路由汇总：挂载到 FastAPI 应用"""
 from fastapi import APIRouter
 
-from . import admin, ai_chat, ai_chat_ws, ai_admin, assistant, auth, cd, cd_server, events, info, notifications, permissions, progress, roles, users, web
+from . import admin, ai_chat, ai_chat_ws, ai_admin, ai_context, assistant, auth, cd, cd_server, events, info, notifications, permissions, progress, roles, users, web
 
 api_router = APIRouter()
 api_router.include_router(info.router)
@@ -10,6 +10,8 @@ api_router.include_router(auth.router)
 api_router.include_router(assistant.router)
 api_router.include_router(admin.router)
 api_router.include_router(ai_admin.router)
+# issue #68：AI 项目上下文（仓库凭证下发，单段追加挂载）
+api_router.include_router(ai_context.router)
 api_router.include_router(users.router)
 api_router.include_router(roles.router)
 api_router.include_router(permissions.router)

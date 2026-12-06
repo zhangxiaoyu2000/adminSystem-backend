@@ -2870,3 +2870,28 @@ def progress_summary_raw() -> Tuple[List[Dict[str, Any]], List[Dict[str, Any]],
     finally:
         if conn:
             conn.close()
+
+
+# ---------------- ai-collab 项目上下文（issue #68） ----------------
+# AI 服务账户按项目名读 cd_projects 全列（含密文列），供 /v1/ai/project-context
+# 出参解密明文凭证；本层回传原始行（含密文），解密与出参组装在路由层。
+# name 同父唯一（#55 口径），跨文件夹可能重名——按 id 升序取首条（稳定口径）。
+
+def get_cd_project_context_by_name(name: str) -> Optional[Dict[str, Any]]:
+    """按项目名查询项目全列（issue #68，含 repo_secret 密文列），不存在返回 None。
+
+    异常向上抛。
+    """
+    conn = None
+    try:
+        conn = get_conn()
+        with conn.cursor() as cur:
+            cur.execute(
+                "SELECT " + _CD_PROJECT_COLUMNS + " FROM cd_projects "
+                "WHERE name=%s ORDER BY id LIMIT 1",
+                (str(name),),
+            )
+            return cur.fetchone()
+    finally:
+        if conn:
+            conn.close()
