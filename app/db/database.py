@@ -2592,3 +2592,200 @@ def update_cd_hook_last_check(hook_id: int, last_check: Dict[str, Any]) -> bool:
     finally:
         if conn:
             conn.close()
+# ---------------- project-cd 项目（issue #55） ----------------
+# 项目 CRUD 数据访问：敏感字段（repo_secret/password/sudo_password）在路由层
+# 经 app.core.crypto Fernet 加密后以密文传入，本层只负责落库/回读/级联删除；
+# name 同父唯一无 DB UNIQUE 约束（迁移口径），由应用层同事务校验兜底。
+# 出参组装与脱敏在路由层完成（本层回传原始行，含密文列）。
+
+_CD_PROJECT_COLUMNS = (
+    "id,folder_id,name,project_type,tech_stack,repo,is_private,"
+    "repo_secret,server_ip,ssh_port,username,password,sudo_password"
+)
+
+
+
+def get_cd_project_full(project_id: int) -> Optional[Dict[str, Any]]:
+    """按 id 查询单个项目（含密文列与 server 三列），不存在返回 None。异常向上抛。"""
+    conn = None
+    try:
+        conn = get_conn()
+        with conn.cursor() as cur:
+            cur.execute(
+                "SELECT " + _CD_PROJECT_COLUMNS + " FROM cd_projects "
+                "WHERE id=%s LIMIT 1",
+                (int(project_id),),
+            )
+            return cur.fetchone()
+    finally:
+        if conn:
+            conn.close()
+
+
+
+def get_cd_project_by_name(name: str, folder_id: int) -> Optional[Dict[str, Any]]:
+    """同父文件夹重名查询（name + folder_id 精确匹配），存在返回该行。异常向上抛。"""
+    conn = None
+    try:
+        conn = get_conn()
+        with conn.cursor() as cur:
+            cur.execute(
+                "SELECT " + _CD_PROJECT_COLUMNS + " FROM cd_projects "
+                "WHERE name=%s AND folder_id=%s LIMIT 1",
+                (str(name), int(folder_id)),
+            )
+            return cur.fetchone()
+    finally:
+        if conn:
+            conn.close()
+
+
+def create_cd_project(folder_id: int, name: str, project_type: str,
+                      tech_stack: str, repo: str, is_private: bool,
+                      repo_secret: Optional[str], server_ip: str, ssh_port: int,
+                      username: str, password: Optional[str],
+                      sudo_password: Optional[str]) -> Dict[str, Any]:
+    """新建项目：同事务重名检查 + INSERT + 回读，返回完整行（含密文列）。
+
+    重名检查与写入同一事务（InnoDB 默认 REPEATABLE READ，应用层兜底口径与
+    #54 文件夹一致）；tech_stack/repo 以 json.dumps 字符串落 JSON 列；
+    敏感字段为路由层已加密的密文（可空=None）。重名抛 ValueError 由路由层
+    映射 400。异常向上抛。
+    """
+    conn = None
+    try:
+        conn = get_conn()
+        with conn.cursor() as cur:
+            conn.begin()
+            cur.execute(
+                "SELECT id FROM cd_projects WHERE name=%s AND folder_id=%s LIMIT 1",
+                (str(name), int(folder_id)),
+            )
+            if cur.fetchone():
+                conn.rollback()
+                raise ValueError("同级已存在同名项目")
+            cur.execute(
+                "INSERT INTO cd_projects "
+                "(folder_id,name,project_type,tech_stack,repo,is_private,"
+                "repo_secret,server_ip,ssh_port,username,password,sudo_password) "
+                "VALUES (%s,%s,%s,%s,%s,%s,%s,%s,%s,%s,%s,%s)",
+                (int(folder_id), str(name), str(project_type), str(tech_stack),
+                 str(repo), bool(is_private), repo_secret, (server_ip or "")[:64],
+                 int(ssh_port), (username or "")[:64], password, sudo_password),
+            )
+            cur.execute(
+                "SELECT " + _CD_PROJECT_COLUMNS + " FROM cd_projects "
+                "WHERE id=%s LIMIT 1",
+                (int(cur.lastrowid),),
+            )
+            row = cur.fetchone()
+            conn.commit()
+            return row
+    except ValueError:
+        if conn:
+            try:
+                conn.rollback()
+            except Exception:
+                pass
+        raise
+    finally:
+        if conn:
+            conn.close()
+
+
+def update_cd_project(project_id: int, updates: Dict[str, Any]) -> Any:
+    """按提交字段增量更新项目并同事务回读（update_role 先例），返回更新后行。
+
+    updates 为「最终值」字典（未提交字段=回读原值，敏感字段空值=回读原密文，
+    组装在路由层完成），可含键：name/folder_id/project_type/tech_stack/repo/
+    is_private/repo_secret/server_ip/ssh_port/username/password/sudo_password；
+    空字典=仅回读。不依赖 UPDATE rowcount 判断存在性（值未变化时为 0），
+    以同事务回读为准；不存在返回 "not_found" 哨兵。异常向上抛。
+    """
+    allowed = {
+        "name": lambda v: str(v),
+        "folder_id": lambda v: int(v),
+        "project_type": lambda v: str(v),
+        "tech_stack": lambda v: str(v),
+        "repo": lambda v: str(v),
+        "is_private": lambda v: bool(v),
+        "repo_secret": lambda v: v,
+        "server_ip": lambda v: (str(v) or "")[:64],
+        "ssh_port": lambda v: int(v),
+        "username": lambda v: (str(v) or "")[:64],
+        "password": lambda v: v,
+        "sudo_password": lambda v: v,
+    }
+    sets: List[str] = []
+    params: List[Any] = []
+    for key, value in (updates or {}).items():
+        if key not in allowed:
+            continue
+        sets.append("%s=%%s" % key)
+        params.append(allowed[key](value))
+    conn = None
+    try:
+        conn = get_conn()
+        with conn.cursor() as cur:
+            conn.begin()
+            if sets:
+                cur.execute(
+                    "UPDATE cd_projects SET " + ",".join(sets) + " WHERE id=%s",
+                    tuple(params) + (int(project_id),),
+                )
+            cur.execute(
+                "SELECT " + _CD_PROJECT_COLUMNS + " FROM cd_projects "
+                "WHERE id=%s LIMIT 1",
+                (int(project_id),),
+            )
+            row = cur.fetchone()
+            conn.commit()
+            if not row:
+                return "not_found"
+            return row
+    except Exception:
+        if conn:
+            try:
+                conn.rollback()
+            except Exception:
+                pass
+        return None
+    finally:
+        if conn:
+            conn.close()
+
+
+def delete_cd_project_cascade(project_id: int) -> Dict[str, int]:
+    """级联删除项目及其钩子/执行记录/日志行（单事务，子表在前），返回逐表删除行数。
+
+    顺序：cd_deployment_logs（经 cd_deployments 关联 project_id）→ cd_deployments
+    → cd_hooks → cd_projects；日志先于执行记录删（依赖 deployment_id 外联），
+    执行记录先于项目删（依赖 project_id/hook_id）。全部同一事务，任一步失败
+    整体回滚。项目不存在时各表均为 0 行、整体空转提交，counts.projects=0
+    由路由层映射 404。异常向上抛。
+    """
+    conn = None
+    try:
+        conn = get_conn()
+        with conn.cursor() as cur:
+            conn.begin()
+            cur.execute(
+                "DELETE FROM cd_deployment_logs WHERE deployment_id IN "
+                "(SELECT id FROM cd_deployments WHERE project_id=%s)",
+                (int(project_id),),
+            )
+            logs = int(cur.rowcount or 0)
+            cur.execute("DELETE FROM cd_deployments WHERE project_id=%s",
+                        (int(project_id),))
+            deployments = int(cur.rowcount or 0)
+            cur.execute("DELETE FROM cd_hooks WHERE project_id=%s",
+                        (int(project_id),))
+            hooks = int(cur.rowcount or 0)
+            cur.execute("DELETE FROM cd_projects WHERE id=%s", (int(project_id),))
+            projects = int(cur.rowcount or 0)
+            conn.commit()
+            return {"projects": projects, "hooks": hooks,
+                    "deployments": deployments, "logs": logs}
+    finally:
+        if conn:
+            conn.close()
