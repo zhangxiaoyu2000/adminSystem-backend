@@ -2,7 +2,7 @@
 """v1 路由汇总：挂载到 FastAPI 应用"""
 from fastapi import APIRouter
 
-from . import admin, ai_chat, ai_chat_ws, ai_admin, ai_context, assistant, auth, cd, cd_server, events, info, notifications, permissions, progress, roles, users, web
+from . import admin, ai_chat, ai_chat_ws, ai_admin, ai_context, assistant, auth, cd, cd_hooks, cd_server, events, info, notifications, permissions, progress, roles, users, web
 
 api_router = APIRouter()
 api_router.include_router(info.router)
@@ -21,6 +21,8 @@ api_router.include_router(ai_chat.router)
 api_router.include_router(notifications.router)
 api_router.include_router(cd.router)
 api_router.include_router(cd_server.router)
+# issue #57：钩子 CRUD 与 webhook 生成（单段追加挂载）
+api_router.include_router(cd_hooks.router)
 api_router.include_router(progress.router)
 api_router.include_router(web.router)
 

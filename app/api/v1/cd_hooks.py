@@ -1,0 +1,295 @@
+# -*- coding: utf-8 -*-
+"""project-cd 钩子 CRUD 与 webhook 生成（issue #57）
+
+端点（契约为准，/v1 口径）：
+- GET    /v1/cd/projects/{project_id}/hooks      钩子列表
+- POST   /v1/cd/projects/{project_id}/hooks      创建钩子
+- PUT    /v1/cd/hooks/{hook_id}                  修改钩子
+- DELETE /v1/cd/hooks/{hook_id}                  删除钩子
+- POST   /v1/cd/hooks/{hook_id}/webhook-reset    重置 webhook
+
+鉴权口径：cd:manage 权限点守护（require_permission 工厂，admin 角色代码内天然
+放行），限流统一 check_rate_limit。
+
+核心口径：
+- webhook_url = "/v1/cd/webhook/{token}"（#58 webhook 端点路径，相对路径与契约
+  一致）；token 为 secrets.token_hex(24)（48 位十六进制随机），重置后旧 token
+  随覆盖失效（唯一键兜底）。
+- container_name 同一目标服务器维度全局唯一（跨项目校验，server_ip NULL 安全
+  比较，冲突 400）；name 项目内唯一（冲突 400）。
+- config_extra 保存时经 cd_deployer.parse_config_extra 校验（与部署渲染同一套
+  「扩展字段标准」四键规则），类型不符/未知键 → 400 中文 detail。
+- 创建/更新成功后 fire-and-forget 异步触发一次环境检查执行器（#53）：响应不
+  等待检查完成，last_check 由执行器回写；执行器异常吞掉记日志（SSH 类异常不
+  回写 last_check，见 #53 模块口径）。空请求体 PUT（无字段更新）不触发。
+
+独立路由文件说明：cd.py 为项目 CRUD 主文件，本张新建 cd_hooks.py 挂载路由，
+与 #58（webhook/手动部署）文件互不叠加。
+"""
+import asyncio
+import json
+import logging
+import secrets
+from typing import Any, Dict, List, Optional
+
+from fastapi import APIRouter, Depends, HTTPException, Request
+
+from app.api.deps import check_rate_limit
+from app.core.security import require_permission
+from app.db import database as db
+from app.models.schemas import (CdDeleteResponse, CdHookCreateRequest,
+                                CdHookOut, CdHookUpdateRequest,
+                                CdWebhookResetOut)
+from app.services import cd_deployer, cd_env_check
+
+router = APIRouter()
+logger = logging.getLogger(__name__)
+
+# webhook_url 相对路径前缀（#58 端点 POST /v1/cd/webhook/{token}）
+_WEBHOOK_PREFIX = "/v1/cd/webhook/"
+# 权威字段必填项标签与长度上限（数据库列 VARCHAR 宽度）
+_REQUIRED_LABELS = {
+    "name": "钩子名称 name",
+    "container_name": "容器名称 container_name",
+    "registry": "镜像仓库 registry",
+    "tag": "镜像 tag",
+}
+_MAX_LEN = {"name": 128, "container_name": 128, "registry": 255, "tag": 128}
+# 后台环境检查任务句柄（防 GC，完成即移除）
+_BG_TASKS: set = set()
+
+
+def _gen_token() -> str:
+    """48 位十六进制随机 webhook token（secrets.token_hex(24)）。"""
+    return secrets.token_hex(24)
+
+
+def _webhook_url(token: str) -> str:
+    return _WEBHOOK_PREFIX + token
+
+
+def _fmt_time(value: Any) -> Optional[str]:
+    """created_at 统一 %Y-%m-%d %H:%M:%S 字符串（None 原样返回）。"""
+    if value is None:
+        return None
+    if hasattr(value, "strftime"):
+        return value.strftime("%Y-%m-%d %H:%M:%S")
+    return str(value) or None
+
+
+def _parse_last_check(raw: Any) -> Optional[Dict[str, Any]]:
+    """last_check JSON 列解析：dict 原样；字符串 json.loads（非 dict 兜底 None）。"""
+    if isinstance(raw, dict):
+        return raw
+    if isinstance(raw, str) and raw.strip():
+        try:
+            parsed = json.loads(raw)
+        except Exception:
+            return None
+        return parsed if isinstance(parsed, dict) else None
+    return None
+
+
+def _hook_out(row: Dict[str, Any]) -> Dict[str, Any]:
+    """cd_hooks 行 → 契约出参（webhook_url 由 webhook_token 组装）。"""
+    return {
+        "id": int(row["id"]),
+        "name": row.get("name") or "",
+        "container_name": row.get("container_name") or "",
+        "registry": row.get("registry") or "",
+        "tag": row.get("tag") or "",
+        "config_extra": row.get("config_extra") or None,
+        "webhook_url": _webhook_url(row.get("webhook_token") or ""),
+        "created_at": _fmt_time(row.get("created_at")),
+        "last_check": _parse_last_check(row.get("last_check")),
+    }
+
+
+def _check_text(field: str, value: Any) -> str:
+    """权威字段取值校验：非空字符串且不超长；返回去首尾空白值，失败 400 中文。"""
+    label = _REQUIRED_LABELS[field]
+    if not isinstance(value, str) or not value.strip():
+        raise HTTPException(status_code=400, detail="%s 不能为空" % label)
+    text = value.strip()
+    if len(text) > _MAX_LEN[field]:
+        raise HTTPException(status_code=400,
+                            detail="%s 长度不得超过 %d 个字符"
+                                   % (label, _MAX_LEN[field]))
+    return text
+
+
+def _check_config_extra(value: Any) -> Optional[str]:
+    """config_extra schema 校验（复用部署渲染 parse_config_extra 四键标准）。
+
+    None/空串 → None（无扩展项）；非字符串 → 400；类型不符/未知键/缺 cmd 等
+    → 400 中文 detail（ValueError 由解析器抛出）。返回去首尾空白原文，渲染侧
+    再次解析。
+    """
+    if value is None:
+        return None
+    if not isinstance(value, str):
+        raise HTTPException(status_code=400,
+                            detail="config_extra 必须为 YAML 字符串")
+    text = value.strip()
+    if not text:
+        return None
+    try:
+        cd_deployer.parse_config_extra(text)
+    except ValueError as exc:
+        raise HTTPException(status_code=400,
+                            detail="config_extra 校验失败：%s" % exc)
+    return text
+
+
+async def _run_env_check_bg(hook_id: int) -> None:
+    """后台执行一次环境检查：联查钩子+项目服务器行，丢线程执行（SSH/HTTP 阻塞）。
+
+    异常一律吞掉记日志（fire-and-forget 口径；SSH 类异常执行器自身不回写
+    last_check，见 #53 模块口径）。
+    """
+    try:
+        row = await db.async_call(db.get_cd_hook_with_project, hook_id)
+        if not row:
+            return
+        await asyncio.to_thread(cd_env_check.run_env_check, row, row)
+    except Exception as exc:  # noqa: BLE001 后台任务必须吞异常
+        logger.warning("环境检查异步执行失败 hook_id=%s: %s", hook_id, exc)
+
+
+def _spawn_env_check(hook_id: int) -> None:
+    """fire-and-forget 触发后台环境检查（句柄入集合防 GC，完成即移除）。"""
+    task = asyncio.create_task(_run_env_check_bg(hook_id))
+    _BG_TASKS.add(task)
+    task.add_done_callback(_BG_TASKS.discard)
+
+
+@router.get("/v1/cd/projects/{project_id}/hooks",
+            response_model=List[CdHookOut], tags=["cd"])
+async def list_cd_hooks(project_id: int, request: Request,
+                        user: Dict[str, Any] = Depends(
+                            require_permission("cd:manage"))):
+    """钩子列表：项目不存在 404；空项目返回 []。"""
+    check_rate_limit(request)
+    project = await db.async_call(db.get_cd_project_server, project_id)
+    if not project:
+        raise HTTPException(status_code=404, detail="项目不存在")
+    rows = await db.async_call(db.list_cd_hooks_by_project, project_id)
+    return [_hook_out(r) for r in rows]
+
+
+@router.post("/v1/cd/projects/{project_id}/hooks",
+             response_model=CdHookOut, tags=["cd"])
+async def create_cd_hook(project_id: int, payload: CdHookCreateRequest,
+                         request: Request,
+                         user: Dict[str, Any] = Depends(
+                             require_permission("cd:manage"))):
+    """创建钩子：必填中文 400（model_fields_set 口径）；name 项目内唯一、
+    container_name 同服务器全局唯一（冲突 400）；成功后异步触发环境检查
+    （出参 last_check=null，检查结果由执行器稍后回写）。"""
+    check_rate_limit(request)
+    project = await db.async_call(db.get_cd_project_server, project_id)
+    if not project:
+        raise HTTPException(status_code=404, detail="项目不存在")
+
+    submitted = set(payload.model_fields_set or [])
+    for field, label in _REQUIRED_LABELS.items():
+        if field not in submitted:
+            raise HTTPException(status_code=400, detail="%s 必填" % label)
+
+    name = _check_text("name", payload.name)
+    container_name = _check_text("container_name", payload.container_name)
+    registry = _check_text("registry", payload.registry)
+    tag = _check_text("tag", payload.tag)
+    config_extra = (_check_config_extra(payload.config_extra)
+                    if "config_extra" in submitted else None)
+
+    if await db.async_call(db.count_cd_hook_name, project_id, name):
+        raise HTTPException(status_code=400,
+                            detail="钩子名称 name 在项目内已存在：%s" % name)
+    conflict = await db.async_call(db.find_cd_hook_container_conflict,
+                                   container_name, project_id, 0)
+    if conflict:
+        raise HTTPException(
+            status_code=400,
+            detail="容器名称 container_name 与同服务器既有钩子冲突"
+                   "（hook id=%d）" % conflict)
+
+    token = _gen_token()
+    hook_id = await db.async_call(
+        db.create_cd_hook, project_id, name, container_name, registry, tag,
+        config_extra, token)
+    row = await db.async_call(db.get_cd_hook_output_row, hook_id)
+    _spawn_env_check(hook_id)
+    return _hook_out(row)
+
+
+@router.put("/v1/cd/hooks/{hook_id}", response_model=CdHookOut, tags=["cd"])
+async def update_cd_hook(hook_id: int, payload: CdHookUpdateRequest,
+                         request: Request,
+                         user: Dict[str, Any] = Depends(
+                             require_permission("cd:manage"))):
+    """修改钩子：入参全部可选（未提交保持原值）；有字段更新才触发环境检查
+    （空请求体不触发）；钩子不存在 404。"""
+    check_rate_limit(request)
+    existing = await db.async_call(db.get_cd_hook_output_row, hook_id)
+    if not existing:
+        raise HTTPException(status_code=404, detail="钩子不存在")
+
+    submitted = set(payload.model_fields_set or [])
+    updates: Dict[str, Any] = {}
+    for field in ("name", "container_name", "registry", "tag"):
+        if field in submitted:
+            updates[field] = _check_text(field, getattr(payload, field))
+    if "config_extra" in submitted:
+        updates["config_extra"] = _check_config_extra(payload.config_extra)
+
+    project_id = int(existing["project_id"])
+    if "name" in updates:
+        if await db.async_call(db.count_cd_hook_name, project_id,
+                               updates["name"], hook_id):
+            raise HTTPException(status_code=400,
+                                detail="钩子名称 name 在项目内已存在：%s"
+                                       % updates["name"])
+    if "container_name" in updates:
+        conflict = await db.async_call(db.find_cd_hook_container_conflict,
+                                       updates["container_name"], project_id,
+                                       hook_id)
+        if conflict:
+            raise HTTPException(
+                status_code=400,
+                detail="容器名称 container_name 与同服务器既有钩子冲突"
+                       "（hook id=%d）" % conflict)
+
+    if updates:
+        await db.async_call(db.update_cd_hook_fields, hook_id, updates)
+        _spawn_env_check(hook_id)
+    row = await db.async_call(db.get_cd_hook_output_row, hook_id)
+    return _hook_out(row)
+
+
+@router.delete("/v1/cd/hooks/{hook_id}", response_model=CdDeleteResponse,
+               tags=["cd"])
+async def delete_cd_hook(hook_id: int, request: Request,
+                         user: Dict[str, Any] = Depends(
+                             require_permission("cd:manage"))):
+    """删除钩子：不存在 404；成功 {deleted:true}（部署记录无外键随钩子保留）。"""
+    check_rate_limit(request)
+    ok = await db.async_call(db.delete_cd_hook, hook_id)
+    if not ok:
+        raise HTTPException(status_code=404, detail="钩子不存在")
+    return {"deleted": True}
+
+
+@router.post("/v1/cd/hooks/{hook_id}/webhook-reset",
+             response_model=CdWebhookResetOut, tags=["cd"])
+async def reset_webhook(hook_id: int, request: Request,
+                        user: Dict[str, Any] = Depends(
+                            require_permission("cd:manage"))):
+    """重置 webhook：生成新 token（48 位随机）覆盖落库，旧 token 即刻失效；
+    出参仅新 webhook_url。钩子不存在 404。"""
+    check_rate_limit(request)
+    token = _gen_token()
+    ok = await db.async_call(db.reset_cd_hook_webhook_token, hook_id, token)
+    if not ok:
+        raise HTTPException(status_code=404, detail="钩子不存在")
+    return {"webhook_url": _webhook_url(token)}

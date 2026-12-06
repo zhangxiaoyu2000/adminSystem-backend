@@ -489,6 +489,49 @@ class ProgressProjectSummary(BaseModel):
     recent: List[ProgressRecentItem]
 
 
+# ---------------- project-cd：钩子 CRUD（issue #57） ----------------
+
+class CdHookOut(BaseModel):
+    # GET/POST /cd/projects/{project_id}/hooks 与 PUT /cd/hooks/{hook_id}
+    # 出参契约；webhook_url 由 webhook_token 组装为 "/v1/cd/webhook/{token}"
+    # 相对路径（#58 端点）；last_check 为 #53 环境检查四键结果或 null
+    id: int
+    name: str
+    container_name: str
+    registry: str
+    tag: str
+    config_extra: Optional[str] = None
+    webhook_url: str
+    created_at: Optional[str] = None
+    last_check: Any = None
+
+
+class CdHookCreateRequest(BaseModel):
+    # POST /cd/projects/{project_id}/hooks 入参：name/container_name/registry/
+    # tag 必填、config_extra 可选；字段均声明为可选，必填校验由路由层经
+    # model_fields_set 做（中文 400 而非 422），与 CdProjectCreateRequest 同口径
+    name: Optional[str] = None
+    container_name: Optional[str] = None
+    registry: Optional[str] = None
+    tag: Optional[str] = None
+    config_extra: Optional[str] = None
+
+
+class CdHookUpdateRequest(BaseModel):
+    # PUT /cd/hooks/{hook_id} 入参：同 POST 全部可选；未提交字段保持原值，
+    # 提交的 config_extra 空串/None 视为清空（存 NULL）
+    name: Optional[str] = None
+    container_name: Optional[str] = None
+    registry: Optional[str] = None
+    tag: Optional[str] = None
+    config_extra: Optional[str] = None
+
+
+class CdWebhookResetOut(BaseModel):
+    # POST /cd/hooks/{hook_id}/webhook-reset 出参契约：新 webhook_url（旧 token 失效）
+    webhook_url: str
+
+
 
 # ---------------- ai-collab：AI 项目上下文（issue #68） ----------------
 
