@@ -3209,3 +3209,133 @@ def get_cd_deploy_context_by_hook(hook_id: int) -> Optional[Dict[str, Any]]:
         if conn:
             conn.close()
 
+
+# ---------------- host-agent mTLS CA / 注册令牌（issue #113） ----------------
+# bootstrap_token 只存 sha256；消费用原子 UPDATE（一次性 + 24h 过期）。
+# 客户端证书按序列号登记与吊销，host_ca 服务负责密码学签发/校验。
+
+def insert_bootstrap_token(token_hash: str, note: str, created_by: str,
+                           expires_at: str) -> int:
+    """写入一次性 bootstrap_token（只存 hash），返回 id；异常向上抛。"""
+    conn = None
+    try:
+        conn = get_conn()
+        with conn.cursor() as cur:
+            conn.begin()
+            cur.execute(
+                "INSERT INTO host_bootstrap_tokens "
+                "(token_hash,note,created_by,expires_at) VALUES (%s,%s,%s,%s)",
+                (str(token_hash), str(note or "")[:255],
+                 str(created_by or "")[:128], expires_at))
+            token_id = int(cur.lastrowid)
+            conn.commit()
+            return token_id
+    except Exception:
+        if conn:
+            try:
+                conn.rollback()
+            except Exception:
+                pass
+        raise
+    finally:
+        if conn:
+            conn.close()
+
+
+def consume_bootstrap_token(token_hash: str) -> bool:
+    """原子消费令牌：未使用且未过期才置 used_at，返回是否成功。"""
+    conn = None
+    try:
+        conn = get_conn()
+        with conn.cursor() as cur:
+            conn.begin()
+            cur.execute(
+                "UPDATE host_bootstrap_tokens SET used_at=NOW() "
+                "WHERE token_hash=%s AND used_at IS NULL AND expires_at>NOW()",
+                (str(token_hash),))
+            ok = int(cur.rowcount or 0) > 0
+            conn.commit()
+            return ok
+    except Exception:
+        if conn:
+            try:
+                conn.rollback()
+            except Exception:
+                pass
+        raise
+    finally:
+        if conn:
+            conn.close()
+
+
+def insert_host_certificate(host_id: str, serial: str, subject_cn: str,
+                            cert_pem: str, issued_at: str,
+                            expires_at: str) -> int:
+    """登记签发的客户端证书，返回 id；serial 唯一键冲突向上抛。"""
+    conn = None
+    try:
+        conn = get_conn()
+        with conn.cursor() as cur:
+            conn.begin()
+            cur.execute(
+                "INSERT INTO host_certificates "
+                "(host_id,serial,subject_cn,cert_pem,issued_at,expires_at) "
+                "VALUES (%s,%s,%s,%s,%s,%s)",
+                (str(host_id)[:64], str(serial)[:64], str(subject_cn)[:128],
+                 str(cert_pem), issued_at, expires_at))
+            cert_id = int(cur.lastrowid)
+            conn.commit()
+            return cert_id
+    except Exception:
+        if conn:
+            try:
+                conn.rollback()
+            except Exception:
+                pass
+        raise
+    finally:
+        if conn:
+            conn.close()
+
+
+def get_host_certificate(serial: str) -> Optional[Dict[str, Any]]:
+    """按序列号查询证书登记/吊销状态，不存在返回 None。"""
+    conn = None
+    try:
+        conn = get_conn()
+        with conn.cursor() as cur:
+            cur.execute(
+                "SELECT id,host_id,serial,subject_cn,issued_at,expires_at,"
+                "revoked_at,revoke_reason FROM host_certificates "
+                "WHERE serial=%s LIMIT 1", (str(serial),))
+            return cur.fetchone()
+    finally:
+        if conn:
+            conn.close()
+
+
+def revoke_host_certificate(serial: str, reason: str = "") -> bool:
+    """吊销证书（写 revoked_at）；已吊销/不存在返回 False。"""
+    conn = None
+    try:
+        conn = get_conn()
+        with conn.cursor() as cur:
+            conn.begin()
+            cur.execute(
+                "UPDATE host_certificates SET revoked_at=NOW(), revoke_reason=%s "
+                "WHERE serial=%s AND revoked_at IS NULL",
+                (str(reason or "")[:255], str(serial)))
+            ok = int(cur.rowcount or 0) > 0
+            conn.commit()
+            return ok
+    except Exception:
+        if conn:
+            try:
+                conn.rollback()
+            except Exception:
+                pass
+        raise
+    finally:
+        if conn:
+            conn.close()
+
