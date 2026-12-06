@@ -646,3 +646,8 @@ class HostRegisterTokenRequest(BaseModel):
     # POST /v1/platform/hosts/register-token：note 可选
     note: Optional[str] = None
 
+
+class HostDrainRequest(BaseModel):
+    # POST /v1/platform/hosts/{host_id}/drain：drain 必须为布尔（路由层校验）
+    drain: Any = True
+

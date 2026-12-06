@@ -9,8 +9,9 @@
 写操作经 app.services.audit.write_audit 审计；drain 时若主机在线，best-effort
 下发 host.drain 命令（失败不影响 DB 状态与响应）。
 """
+import asyncio
 import logging
-from datetime import datetime
+from datetime import datetime, timezone
 from typing import Any, Dict, Optional
 
 from fastapi import APIRouter, Depends, HTTPException, Request
@@ -18,7 +19,7 @@ from fastapi import APIRouter, Depends, HTTPException, Request
 from app.api.deps import check_rate_limit
 from app.core.security import get_client_ip, require_permission
 from app.db import database as db
-from app.models.schemas import HostRegisterTokenRequest
+from app.models.schemas import HostDrainRequest, HostRegisterTokenRequest
 from app.services import audit, host_agent_hub, host_ca
 
 router = APIRouter()
@@ -29,16 +30,24 @@ def _fmt_time(value: Any) -> Optional[str]:
     if value is None:
         return None
     if isinstance(value, datetime):
-        return value.strftime("%Y-%m-%d %H:%M:%S")
+        moment = value.replace(tzinfo=timezone.utc) if value.tzinfo is None else value
+        return moment.astimezone(timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ")
     return str(value) or None
 
 
 def _host_out(row: Dict[str, Any]) -> Dict[str, Any]:
     used_mem = int(row.get("used_memory_mb") or 0)
     total_mem = int(row.get("total_memory_mb") or 0)
+    reserved_mem = int(row.get("reserved_memory_mb") or 0)
     available = row.get("available_memory_mb")
     if available in (None, 0) and total_mem:
-        available = max(total_mem - used_mem, 0)
+        # 04 §3.1：available = total - reserved - used（不能用 total-used 漏掉预留）
+        available = max(total_mem - reserved_mem - used_mem, 0)
+    used_disk = int(row.get("used_disk_gb") or 0)
+    total_disk = int(row.get("total_disk_gb") or 0)
+    available_disk = row.get("available_disk_gb")
+    if available_disk in (None, 0) and total_disk:
+        available_disk = max(total_disk - used_disk, 0)
     return {
         "host_id": row.get("host_id"),
         "host_name": row.get("host_name") or "",
@@ -53,7 +62,7 @@ def _host_out(row: Dict[str, Any]) -> Dict[str, Any]:
         "used_memory_mb": used_mem,
         "available_memory_mb": int(available or 0),
         "total_disk_gb": int(row.get("total_disk_gb") or 0),
-        "available_disk_gb": int(row.get("available_disk_gb") or 0),
+        "available_disk_gb": int(available_disk or 0),
         "box_count": int(row.get("box_count") or 0),
         "last_heartbeat_at": _fmt_time(row.get("last_heartbeat_at")),
     }
@@ -128,31 +137,49 @@ async def get_host_detail(host_id: str, request: Request,
 
 @router.post("/v1/platform/hosts/{host_id}/drain", tags=["platform"])
 async def drain_host(host_id: str, request: Request,
-                     payload: Optional[Dict[str, Any]] = None,
+                     payload: HostDrainRequest,
                      user: Dict[str, Any] = Depends(
                          require_permission("host:drain"))):
-    """drain（停止接受新盒子）或恢复；写 DB 状态并审计，在线时 best-effort 下发命令。"""
+    """drain（停止接受新盒子）或恢复；校验状态与入参，写 DB 并审计。
+
+    - drain=true：online/draining → draining；离线主机 409；
+    - drain=false：仅 draining → online，其它状态 409；
+    - 在线时命令下发放线程执行（asyncio.to_thread），不阻塞事件循环。
+    """
     check_rate_limit(request)
-    drain = True if payload is None else bool(payload.get("drain", True))
-    status = "draining" if drain else "online"
+    drain = payload.drain
+    if not isinstance(drain, bool):
+        raise HTTPException(status_code=400, detail="drain 必须为布尔值")
     try:
         host = await db.async_call(db.get_host, host_id)
-        if not host:
-            raise HTTPException(status_code=404, detail="主机不存在")
+    except Exception:  # noqa: BLE001
+        logger.exception("get host failed: %s", host_id)
+        raise HTTPException(status_code=500, detail="主机详情读取失败")
+    if not host:
+        raise HTTPException(status_code=404, detail="主机不存在")
+    current = str(host.get("status") or "offline")
+    if drain:
+        if current == "offline":
+            raise HTTPException(status_code=409, detail="主机离线，无法 drain")
+        status = "draining"
+    else:
+        if current != "draining":
+            raise HTTPException(status_code=409,
+                                detail="仅 draining 状态的主机可恢复 online")
+        status = "online"
+    try:
         await db.async_call(db.set_host_status, host_id, status)
-    except HTTPException:
-        raise
-    except Exception as exc:  # noqa: BLE001
-        raise HTTPException(status_code=500, detail="主机状态更新失败: %s"
-                            % str(exc)[:200])
+    except Exception:  # noqa: BLE001
+        logger.exception("set host status failed: %s", host_id)
+        raise HTTPException(status_code=500, detail="主机状态更新失败")
     actor = user.get("username") or user.get("sub") or "unknown"
     audit.write_audit(actor, "host.drain" if drain else "host.undrain",
                       "host", host_id, result="success",
                       ip=get_client_ip(request), detail={"drain": drain})
     try:
         if host_agent_hub.HUB.online(host_id):
-            host_agent_hub.HUB.request(host_id, "host.drain",
-                                       {"drain": drain}, timeout=5)
+            await asyncio.to_thread(host_agent_hub.HUB.request, host_id,
+                                    "host.drain", {"drain": drain}, 5)
     except Exception:  # noqa: BLE001 命令失败不影响状态
         logger.warning("host.drain command failed: %s", host_id)
     return {"host_id": host_id, "status": status}
