@@ -60,7 +60,8 @@ def _public_host(host: Dict[str, Any]) -> Dict[str, Any]:
 def reserve_host(memory_mb: int = 4096, cpu_cores: float = 2,
                  disk_gb: int = 10, os_name: str = "", arch: str = "",
                  project_id: Optional[int] = None,
-                 host_id: Optional[str] = None) -> Dict[str, Any]:
+                 host_id: Optional[str] = None,
+                 exclude_host_id: Optional[str] = None) -> Dict[str, Any]:
     """选择主机并原子预占资源；成功返回 host/reservation，失败抛 ResourceInsufficient。"""
     memory_mb = max(1, int(memory_mb or 1))
     disk_gb = max(0, int(disk_gb or 0))
@@ -69,6 +70,9 @@ def reserve_host(memory_mb: int = 4096, cpu_cores: float = 2,
     if host_id:
         candidates = [h for h in candidates
                       if str(h.get("host_id")) == str(host_id)]
+    if exclude_host_id:
+        candidates = [h for h in candidates
+                      if str(h.get("host_id")) != str(exclude_host_id)]
     candidates = sorted(candidates, key=_candidate_score)
     for host in candidates:
         try:
