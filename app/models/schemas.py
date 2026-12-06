@@ -602,3 +602,21 @@ class AiProjectItem(BaseModel):
     repo: Any = {}
     is_private: bool
     project_type: str
+
+
+# ---------------- host-agent 注册（issue #116） ----------------
+
+class HostRegisterRequest(BaseModel):
+    # POST /agent/v1/register 入参（04 §2.1）；全部 Optional 以由路由层返回
+    # INVALID_REQUEST 400（而非 Pydantic 422）
+    bootstrap_token: Optional[str] = None
+    host_name: Optional[str] = None
+    os: Optional[str] = None
+    arch: Optional[str] = None
+    agent_version: Optional[str] = None
+    docker_version: Optional[str] = None
+    total_cpu_cores: Any = None
+    total_memory_mb: Any = None
+    total_disk_gb: Any = None
+    csr_pem: Optional[str] = None
+
