@@ -48,3 +48,9 @@ from . import event_center  # noqa: E402
 
 api_router.include_router(event_center.router)
 
+
+# issue #121：主机管理平台 API（追加挂载）
+from . import platform_hosts  # noqa: E402
+
+api_router.include_router(platform_hosts.router)
+
