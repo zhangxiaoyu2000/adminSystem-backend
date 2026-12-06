@@ -1,4 +1,4 @@
-# -*- coding: utf-8 -*-
+﻿# -*- coding: utf-8 -*-
 """盒子生命周期编排（issue #120 / 04 §5、05 §13）。
 
 命令 args 严格按 04 §5：
@@ -32,6 +32,7 @@ CREATE_TIMEOUT = 300.0
 CMD_TIMEOUT = 60.0
 DESTROY_TIMEOUT = 120.0
 GRACE_PERIOD_SEC = 30
+READY_TIMEOUT_SEC = 60.0
 ACTIVE_STATES = ("creating", "running", "paused", "stopped", "migrating")
 
 
@@ -117,8 +118,9 @@ def _create_args(project_id: int, box_id: str, generation: int,
 
 
 def _wait_box_ready(box_id: str, manifest_version: int,
-                    timeout: float = 60.0) -> Dict[str, Any]:
+                    timeout: Optional[float] = None) -> Dict[str, Any]:
     """等待新盒在 box 通道完成 hello 并 applied 新版本 manifest_ack。"""
+    timeout = READY_TIMEOUT_SEC if timeout is None else timeout
     deadline = time.time() + float(timeout)
     while time.time() < deadline:
         ack = box_channel.HUB.manifest_ack(box_id)
