@@ -179,7 +179,8 @@ async def drain_host(host_id: str, request: Request,
     try:
         if host_agent_hub.HUB.online(host_id):
             await asyncio.to_thread(host_agent_hub.HUB.request, host_id,
-                                    "host.drain", {"drain": drain}, 5)
+                                    "host.drain", {"drain": drain},
+                                    timeout=5)
     except Exception:  # noqa: BLE001 命令失败不影响状态
         logger.warning("host.drain command failed: %s", host_id)
     return {"host_id": host_id, "status": status}
