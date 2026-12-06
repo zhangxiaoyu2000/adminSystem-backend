@@ -3595,7 +3595,9 @@ def revoke_host_certificates_by_host(host_id: str, reason: str = "") -> int:
 # 心跳更新 hosts 资源（04 §3.1 字段），45s 无心跳由 Hub 判离线写 status=offline。
 
 _HEARTBEAT_INT_FIELDS = ("total_memory_mb", "used_memory_mb",
-                         "total_disk_gb", "used_disk_gb", "box_count")
+                         "total_disk_gb", "used_disk_gb", "box_count",
+                         "reserved_memory_mb", "available_memory_mb",
+                         "available_disk_gb")
 _HEARTBEAT_NUM_FIELDS = ("total_cpu_cores", "used_cpu_cores")
 _HEARTBEAT_STR_FIELDS = ("docker_version", "agent_version", "arch", "os")
 
@@ -3621,8 +3623,11 @@ def get_host(host_id: str) -> Optional[Dict[str, Any]]:
 def update_host_heartbeat(host_id: str, payload: Dict[str, Any]) -> bool:
     """心跳落库：更新提供的资源字段 + status=online + last_heartbeat_at。"""
     payload = payload or {}
-    sets = ["status='online'", "last_heartbeat_at=NOW()"]
-    params: List[Any] = []
+    status = str(payload.get("status") or "online")
+    if status not in ("online", "offline", "draining", "maintenance"):
+        status = "online"
+    sets = ["status=%s", "last_heartbeat_at=NOW()"]
+    params: List[Any] = [status]
     for name in _HEARTBEAT_INT_FIELDS:
         if name in payload:
             try:

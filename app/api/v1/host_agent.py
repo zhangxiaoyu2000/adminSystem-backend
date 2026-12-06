@@ -13,6 +13,7 @@ POST /agent/v1/register（bootstrap_token 鉴权，注册阶段不走 mTLS）：
 import asyncio
 import base64
 import logging
+import os
 import secrets
 import uuid
 from typing import Any, Dict, Optional
@@ -149,7 +150,21 @@ logger = logging.getLogger("host_agent_ws")
 
 
 def _extract_client_cert(websocket: WebSocket) -> Optional[str]:
-    """取客户端证书：X-Client-Cert（PEM）> X-Client-Cert-B64 > ASGI tls 扩展。"""
+    """取客户端证书：ASGI tls 扩展优先；仅当显式允许时才信任代理转发头。
+
+    - `AGENT_WS_TRUST_PROXY_HEADERS=1` 时接受 X-Client-Cert(-B64)（生产由 nginx
+      覆盖并剥离客户端自带头）；否则忽略头，避免仅凭公开 PEM 冒充主机。
+    """
+    tls = (websocket.scope.get("extensions") or {}).get("tls") or {}
+    chain = tls.get("client_cert_chain")
+    if chain:
+        first = chain[0] if isinstance(chain, (list, tuple)) else chain
+        if isinstance(first, bytes):
+            first = first.decode("utf-8", "replace")
+        if isinstance(first, str) and "BEGIN CERTIFICATE" in first:
+            return first
+    if os.environ.get("AGENT_WS_TRUST_PROXY_HEADERS", "") != "1":
+        return None
     raw = websocket.headers.get("x-client-cert")
     if raw and "BEGIN CERTIFICATE" in raw:
         return raw
@@ -161,24 +176,17 @@ def _extract_client_cert(websocket: WebSocket) -> Optional[str]:
                 return decoded
         except Exception:
             return None
-    tls = (websocket.scope.get("extensions") or {}).get("tls") or {}
-    chain = tls.get("client_cert_chain")
-    if chain:
-        first = chain[0] if isinstance(chain, (list, tuple)) else chain
-        if isinstance(first, bytes):
-            first = first.decode("utf-8", "replace")
-        if isinstance(first, str) and "BEGIN CERTIFICATE" in first:
-            return first
     return None
 
 
 async def _ws_reject(websocket: WebSocket, message: str,
-                     code: int = 4002) -> None:
-    """握手拒绝：连接已 accept，回 error 帧并关闭（便于客户端读取原因）。"""
+                     code_name: str = "INVALID_REQUEST",
+                     close_code: int = 4002) -> None:
+    """连接已 accept：回 04 §7 error 帧并关闭。"""
     try:
         await websocket.send_json(host_agent_hub._frame(
-            "error", {"code": "UNAUTHORIZED", "message": message}))
-        await websocket.close(code=code)
+            "error", {"code": code_name, "message": message}))
+        await websocket.close(code=close_code)
     except Exception:
         pass
 
@@ -193,30 +201,29 @@ async def host_agent_ws(websocket: WebSocket):
     await websocket.accept()
     cert_pem = _extract_client_cert(websocket)
     if not cert_pem:
-        await _ws_reject(websocket, "缺少客户端证书")
+        await _ws_reject(websocket, "缺少客户端证书", "CERT_INVALID")
         return
     try:
         cert_info = host_ca.verify_client_certificate(cert_pem)
     except ValueError as exc:
-        await _ws_reject(websocket, str(exc))
+        await _ws_reject(websocket, str(exc), "CERT_INVALID")
         return
 
     try:
-        hello = await asyncio.wait_for(websocket.receive_json(),
-                                       timeout=host_agent_hub.HEARTBEAT_INTERVAL_SEC / 3)
+        hello = await asyncio.wait_for(websocket.receive_json(), timeout=5.0)
     except Exception:
-        await _ws_reject(websocket, "hello 超时（5s）")
+        await _ws_reject(websocket, "hello 超时（5s）", "INVALID_REQUEST")
         return
     if not isinstance(hello, dict) or hello.get("type") != "hello":
-        await _ws_reject(websocket, "首帧必须为 hello")
+        await _ws_reject(websocket, "首帧必须为 hello", "INVALID_REQUEST")
         return
     payload = hello.get("payload") if isinstance(hello.get("payload"), dict) else {}
     host_id = str(payload.get("host_id") or "")
     if not host_id or host_id != cert_info.get("host_id"):
-        await _ws_reject(websocket, "host_id 与证书 CN 不一致")
+        await _ws_reject(websocket, "host_id 与证书 CN 不一致", "INVALID_REQUEST")
         return
     if not db.get_host(host_id):
-        await _ws_reject(websocket, "主机未注册: %s" % host_id)
+        await _ws_reject(websocket, "主机未注册: %s" % host_id, "INVALID_REQUEST")
         return
 
     try:
@@ -225,9 +232,9 @@ async def host_agent_ws(websocket: WebSocket):
         logger.exception("mark host online failed: %s", host_id)
     await host_agent_hub.HUB.join(host_id, websocket)
     await websocket.send_json(host_agent_hub._frame("welcome", {
-        "contract_version": host_agent_hub.CONTRACT_VERSION,
+        "host_id": host_id,
+        "server_time": host_agent_hub.rfc3339(),
         "heartbeat_interval_sec": host_agent_hub.HEARTBEAT_INTERVAL_SEC,
-        "offline_timeout_sec": host_agent_hub.HEARTBEAT_TIMEOUT_SEC,
     }, hello.get("id")))
     try:
         while True:

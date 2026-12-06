@@ -1,14 +1,17 @@
 # -*- coding: utf-8 -*-
 """host-agent 长连接与命令通道（issue #117 / 04 §2~§6、§8）。
 
-平台侧内存 Hub：
-- 连接注册：host_id → WebSocket/事件循环/last_seen；
-- 心跳：host.heartbeat 更新 hosts 资源与 last_heartbeat；45s 无心跳判离线；
-- host.ping → pong；
-- 命令下发：白名单命令（04 §5），command_id 幂等 24h（同 id 不同 args →
-  IDEMPOTENCY_CONFLICT），默认超时 60s；result/command.progress 回填；
-- 不提供任意 shell（非白名单命令拒绝）。
-帧格式（04）：`{"v":"1","type":...,"id":...,"ts":...,"payload":{...}}`。
+协议严格按 04 契约：
+- 帧：`{"v": 1, "type": ..., "id": ..., "ts": "<RFC3339>", "payload": {...}}`；
+- command：`payload = {"action": "box.create", "deadline_at": "<RFC3339>", "args": {}}`，
+  帧 `id` 即 command_id（`cmd_...`）；
+- result：帧 `id` 回填 command_id，`payload = {"action": ..., "status": "ok|error",
+  "data": {}, "error": null}`；
+- welcome：`payload = {"host_id", "server_time", "heartbeat_interval_sec"}`；
+- 错误码：CERT_INVALID / INVALID_REQUEST / UNSUPPORTED_ENUM / HOST_OFFLINE /
+  COMMAND_TIMEOUT / IDEMPOTENCY_CONFLICT / INTERNAL_ERROR；
+- 命令 ID 以 (host_id, command_id) 隔离，结果只回填到目标主机；
+- 心跳 45s 超时判离线（hosts.status=offline）；命令幂等 24h。
 """
 import asyncio
 import hashlib
@@ -17,13 +20,13 @@ import logging
 import threading
 import time
 import uuid
-from typing import Any, Dict, Optional
+from datetime import datetime, timezone
+from typing import Any, Dict, Optional, Tuple
 
 from app.db import database as db
 
 logger = logging.getLogger(__name__)
 
-CONTRACT_VERSION = "1.0"
 HEARTBEAT_INTERVAL_SEC = 15
 HEARTBEAT_TIMEOUT_SEC = 45
 IDEMPOTENCY_TTL_SEC = 24 * 3600
@@ -38,11 +41,11 @@ COMMAND_WHITELIST = {
 
 
 class AgentCommandError(Exception):
-    code = "COMMAND_FAILED"
+    code = "INTERNAL_ERROR"
 
 
 class AgentOffline(AgentCommandError):
-    code = "AGENT_OFFLINE"
+    code = "HOST_OFFLINE"
 
 
 class IdempotencyConflict(AgentCommandError):
@@ -57,10 +60,16 @@ def _now() -> float:
     return time.time()
 
 
+def rfc3339(ts: Optional[float] = None) -> str:
+    moment = datetime.fromtimestamp(_now() if ts is None else float(ts),
+                                    tz=timezone.utc)
+    return moment.strftime("%Y-%m-%dT%H:%M:%SZ")
+
+
 def _frame(type_name: str, payload: Dict[str, Any],
            frame_id: Optional[str] = None) -> Dict[str, Any]:
-    return {"v": "1", "type": type_name, "id": frame_id or uuid.uuid4().hex,
-            "ts": int(_now()), "payload": payload}
+    return {"v": 1, "type": type_name, "id": frame_id or uuid.uuid4().hex,
+            "ts": rfc3339(), "payload": payload}
 
 
 def _args_hash(args: Any) -> str:
@@ -75,8 +84,9 @@ class HostAgentHub:
         self._connections: Dict[str, Any] = {}
         self._loops: Dict[str, Any] = {}
         self._last_seen: Dict[str, float] = {}
-        self._pending: Dict[str, Dict[str, Any]] = {}
-        self._history: Dict[str, Dict[str, Any]] = {}
+        # key = (host_id, command_id)
+        self._pending: Dict[Tuple[str, str], Dict[str, Any]] = {}
+        self._history: Dict[Tuple[str, str], Dict[str, Any]] = {}
         self._watchdog: Optional[threading.Thread] = None
 
     # ---------------- 连接生命周期 ----------------
@@ -92,7 +102,7 @@ class HostAgentHub:
             if websocket is None or self._connections.get(host_id) is websocket:
                 self._connections.pop(host_id, None)
                 self._loops.pop(host_id, None)
-                self._last_seen[host_id] = _now()  # 保留给离线判定
+                self._last_seen[host_id] = _now()
 
     def online(self, host_id: str) -> bool:
         with self._lock:
@@ -112,11 +122,10 @@ class HostAgentHub:
             time.sleep(5)
             try:
                 self.check_offline()
-            except Exception:  # noqa: BLE001 后台线程不退出
+            except Exception:  # noqa: BLE001
                 logger.exception("host-agent watchdog failed")
 
     def check_offline(self, now: Optional[float] = None) -> list:
-        """判离线：连接或断线超过 45s 未心跳 → hosts.status=offline；返回 host_id 列表。"""
         moment = _now() if now is None else float(now)
         offline = []
         with self._lock:
@@ -152,119 +161,120 @@ class HostAgentHub:
 
     # ---------------- 帧处理 ----------------
     def handle_message(self, host_id: str, frame: Dict[str, Any]):
-        """处理 agent 上行帧；返回需要回给 agent 的帧（None=无需回复）。"""
-        if not isinstance(frame, dict) or str(frame.get("v") or "") != "1":
+        if not isinstance(frame, dict) or frame.get("v") != 1:
             return _frame("error", {"code": "INVALID_REQUEST",
-                                    "message": "帧格式无效（v 必须为 1）"})
+                                    "message": "帧格式无效（v 必须为整数 1）"})
         ftype = str(frame.get("type") or "")
         payload = frame.get("payload")
         payload = payload if isinstance(payload, dict) else {}
-        fid = frame.get("id")
         with self._lock:
             self._last_seen[host_id] = _now()
         if ftype == "host.heartbeat":
             try:
                 db.update_host_heartbeat(host_id, payload)
-            except Exception:  # noqa: BLE001 心跳失败不回断连接
+            except Exception:  # noqa: BLE001
                 logger.exception("update heartbeat failed: %s", host_id)
             return None
         if ftype == "host.ping":
-            return _frame("host.pong", {"ping_id": fid}, fid)
+            return _frame("host.pong", {"status": "ok"}, frame.get("id"))
         if ftype == "result":
-            self.resolve_result(host_id, payload)
+            self.resolve_result(host_id, frame)
             return None
         if ftype == "command.progress":
-            # 进度仅记录日志（上层可通过执行记录查询）
-            logger.info("host-agent command progress: %s %s", host_id,
-                        payload.get("command_id"))
+            logger.info("host-agent command progress: %s action=%s id=%s",
+                        host_id, payload.get("action"), frame.get("id"))
             return None
-        return _frame("error", {"code": "UNSUPPORTED_TYPE",
-                                "message": "不支持的消息类型: %s" % ftype}, fid)
+        return _frame("error", {"code": "UNSUPPORTED_ENUM",
+                                "message": "不支持的消息类型: %s" % ftype},
+                      frame.get("id"))
 
-    # ---------------- 命令下发（幂等 + 超时） ----------------
+    # ---------------- 命令下发（按主机隔离 + 幂等 + 超时） ----------------
     def _prune_history(self) -> None:
         cutoff = _now() - IDEMPOTENCY_TTL_SEC
-        for cid, item in list(self._history.items()):
+        for key, item in list(self._history.items()):
             if item.get("ts", 0) < cutoff:
-                self._history.pop(cid, None)
+                self._history.pop(key, None)
 
-    def request(self, host_id: str, command_type: str, args: Optional[dict] = None,
+    def request(self, host_id: str, action: str, args: Optional[dict] = None,
                 command_id: Optional[str] = None,
                 timeout: float = DEFAULT_COMMAND_TIMEOUT) -> Dict[str, Any]:
-        """下发命令并同步等待 result；返回 payload.data（失败抛 AgentCommandError）。
-
-        - 白名单外命令拒绝（ValueError）；host 不在线 → AgentOffline；
-        - command_id 幂等 24h：同 id 同 args 返回缓存结果，同 id 不同 args →
-          IdempotencyConflict；超时 → CommandTimeout。
-        """
-        if command_type not in COMMAND_WHITELIST:
-            raise ValueError("命令不在白名单: %s" % command_type)
-        cid = str(command_id or uuid.uuid4().hex)
+        """下发命令并同步等待 result；返回 payload.data（失败抛 AgentCommandError）。"""
+        if action not in COMMAND_WHITELIST:
+            raise ValueError("命令不在白名单: %s" % action)
+        cid = str(command_id or ("cmd_" + uuid.uuid4().hex))
+        key = (str(host_id), cid)
         args_hash = _args_hash(args)
         self._prune_history()
         with self._lock:
-            pending = self._pending.get(cid)
-            if pending is not None:
-                if (pending["type"] != command_type
-                        or pending["args_hash"] != args_hash):
+            waiter = self._pending.get(key)
+            if waiter is not None:
+                if (waiter["action"] != action
+                        or waiter["args_hash"] != args_hash):
                     raise IdempotencyConflict(
                         "command_id 已存在且参数不同: %s" % cid)
-                event = pending["event"]
-                waiter = pending
+                event = waiter["event"]
+                new_waiter = False
             else:
-                cached = self._history.get(cid)
+                cached = self._history.get(key)
                 if cached is not None:
-                    if (cached["type"] != command_type
+                    if (cached["action"] != action
                             or cached["args_hash"] != args_hash):
                         raise IdempotencyConflict(
                             "command_id 已执行且参数不同: %s" % cid)
                     return cached["data"]
-                waiter = {"event": threading.Event(), "type": command_type,
-                          "args_hash": args_hash, "result": None, "ts": _now()}
-                self._pending[cid] = waiter
+                waiter = {"event": threading.Event(), "action": action,
+                          "args_hash": args_hash, "result": None,
+                          "ts": _now(), "sent": False}
+                self._pending[key] = waiter
                 event = waiter["event"]
+                new_waiter = True
 
-        if "result" not in waiter or not waiter.get("sent"):
-            waiter["sent"] = True
+        if new_waiter:
             frame = _frame("command", {
-                "command_id": cid, "type": command_type,
+                "action": action,
+                "deadline_at": rfc3339(_now() + float(timeout)),
                 "args": args or {},
-                "deadline_at": int(_now() + float(timeout)),
-            })
+            }, cid)
             try:
                 self._send(host_id, frame)
             except Exception:
                 with self._lock:
-                    self._pending.pop(cid, None)
+                    self._pending.pop(key, None)
                 raise
 
         if not event.wait(float(timeout)):
             with self._lock:
-                self._pending.pop(cid, None)
-            raise CommandTimeout("命令超时: %s (%s)" % (command_type, cid))
+                self._pending.pop(key, None)
+            raise CommandTimeout("命令超时: %s (%s)" % (action, cid))
 
         with self._lock:
-            self._pending.pop(cid, None)
-            result = waiter.get("result") or {}
-            data = result.get("data") if isinstance(result.get("data"), dict) else {}
-            if result.get("ok") is False:
-                error = result.get("error") or {}
+            self._pending.pop(key, None)
+            frame = waiter.get("result") or {}
+            payload = frame.get("payload") if isinstance(
+                frame.get("payload"), dict) else {}
+            if str(payload.get("status") or "") != "ok":
+                error = payload.get("error") if isinstance(
+                    payload.get("error"), dict) else {}
+                code = str(error.get("code") or "INTERNAL_ERROR")
                 exc = AgentCommandError(str(error.get("message") or "命令失败"))
-                exc.code = str(error.get("code") or "COMMAND_FAILED")
+                exc.code = code
                 raise exc
-            self._history[cid] = {"type": command_type, "args_hash": args_hash,
+            data = payload.get("data") if isinstance(payload.get("data"), dict) else {}
+            self._history[key] = {"action": action, "args_hash": args_hash,
                                   "data": data, "ts": _now()}
             return data
 
-    def resolve_result(self, host_id: str, payload: Dict[str, Any]) -> None:
-        cid = str(payload.get("command_id") or "")
+    def resolve_result(self, host_id: str, frame: Dict[str, Any]) -> None:
+        """result 帧回填：key=(host_id, frame.id)，只允许目标主机解析。"""
+        cid = str(frame.get("id") or "")
         if not cid:
             return
+        key = (str(host_id), cid)
         with self._lock:
-            waiter = self._pending.get(cid)
+            waiter = self._pending.get(key)
             if waiter is None:
                 return
-            waiter["result"] = payload
+            waiter["result"] = frame
             waiter["event"].set()
 
 
