@@ -3451,7 +3451,7 @@ def list_project_repos(project_id: int) -> List[Dict[str, Any]]:
         with conn.cursor() as cur:
             cur.execute(
                 "SELECT id,repo_id,full_name,default_branch,private,"
-                "deploy_key_ref FROM project_repos WHERE project_id=%s "
+                "deploy_key_ref,deploy_key_public FROM project_repos WHERE project_id=%s "
                 "ORDER BY repo_id",
                 (int(project_id),))
             return cur.fetchall()
