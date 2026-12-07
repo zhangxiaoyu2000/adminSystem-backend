@@ -85,7 +85,7 @@ def verify_state(token: str) -> Dict[str, Any]:
         raise InstallStateError("state 载荷无效")
     if int(payload.get("exp") or 0) <= int(time.time()):
         raise InstallStateError("state 已过期")
-    row = db.get_github_app_state(payload["nonce"])
+    row = db.consume_github_app_state(payload["nonce"])
     if not row:
         raise InstallStateError("state 已使用或不存在")
     payload["project_id"] = row.get("project_id")
@@ -96,14 +96,17 @@ def consume_state(payload: Dict[str, Any]) -> None:
     db.delete_github_app_state(payload.get("nonce") or "")
 
 
-def install_url(project_id: Optional[int] = None) -> str:
+def install_url(project_id: Optional[int] = None) -> Dict[str, str]:
     slug = github_app.app_slug()
     if not slug:
         raise InstallStateError("GitHub App 未配置 app_slug")
     state = issue_state(project_id)
-    return ("https://github.com/apps/%s/installations/new?state=%s"
-            % (urllib.parse.quote(slug, safe=""),
-               urllib.parse.quote(state, safe="")))
+    return {
+        "url": ("https://github.com/apps/%s/installations/new?state=%s"
+                % (urllib.parse.quote(slug, safe=""),
+                   urllib.parse.quote(state, safe=""))),
+        "state": state,
+    }
 
 
 def _app_auth_headers() -> Dict[str, str]:
@@ -131,23 +134,33 @@ def fetch_installation(installation_id: int) -> Dict[str, Any]:
 
 
 def fetch_installation_repos(installation_id: int) -> list:
+    """用 installation token 分页拉取全部授权仓库（issue #184 返工）。"""
     token = github_app.installation_token(int(installation_id))
     if not token:
         raise GitHubInstallError("installation token 不可用")
-    url = "%s/installation/repositories?per_page=100" % (
+    base = "%s/installation/repositories" % (
         os.environ.get("GITHUB_API_BASE", "https://api.github.com").rstrip("/"))
-    status, data = github_app._http_json("GET", url, {
-        "Authorization": "Bearer " + token,
-        "Accept": "application/vnd.github+json",
-        "X-GitHub-Api-Version": "2022-11-28",
-        "User-Agent": "adminSystem-ai-platform",
-    })
-    if status != 200:
-        raise GitHubInstallError("GitHub 授权仓库查询失败（HTTP %s）" % status)
-    rows = data.get("repositories") if isinstance(
-        data.get("repositories"), list) else []
-    return [str(item.get("full_name")) for item in rows
-            if isinstance(item, dict) and item.get("full_name")]
+    result = []
+    page = 1
+    while page <= 100:
+        status, data, headers = github_app._http_json_full(
+            "GET", "%s?per_page=100&page=%d" % (base, page), {
+                "Authorization": "Bearer " + token,
+                "Accept": "application/vnd.github+json",
+                "X-GitHub-Api-Version": "2022-11-28",
+                "User-Agent": "adminSystem-ai-platform",
+            })
+        if status != 200:
+            raise GitHubInstallError("GitHub 授权仓库查询失败（HTTP %s）" % status)
+        rows = data.get("repositories") if isinstance(
+            data.get("repositories"), list) else []
+        result.extend(str(item.get("full_name")) for item in rows
+                      if isinstance(item, dict) and item.get("full_name"))
+        link = headers.get("link") or headers.get("Link") or ""
+        if 'rel="next"' not in link:
+            break
+        page += 1
+    return result
 
 
 def callback(installation_id: int, setup_action: str, state: str) -> str:
@@ -162,7 +175,6 @@ def callback(installation_id: int, setup_action: str, state: str) -> str:
         raise GitHubInstallError("GitHub installation owner 为空")
     db.upsert_github_installation(int(installation_id), owner,
                                   json.dumps(repos, ensure_ascii=False), "active")
-    consume_state(payload)
     project_id = payload.get("project_id")
     if project_id:
         return REDIRECT_PROJECT % int(project_id)

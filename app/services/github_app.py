@@ -137,8 +137,8 @@ class _NoRedirect(urllib.request.HTTPRedirectHandler):
 _OPENER = urllib.request.build_opener(_NoRedirect)
 
 
-def _http_json(method: str, url: str, headers: Dict[str, str],
-               body: Optional[dict] = None, timeout: float = 30.0):
+def _http_json_full(method: str, url: str, headers: Dict[str, str],
+                    body: Optional[dict] = None, timeout: float = 30.0):
     data = (json.dumps(body or {}, ensure_ascii=False).encode("utf-8")
             if body is not None else None)
     if data is not None and not any(k.lower() == "content-type"
@@ -151,16 +151,26 @@ def _http_json(method: str, url: str, headers: Dict[str, str],
         with _OPENER.open(request, timeout=timeout) as resp:
             raw = resp.read()
             status = int(resp.status)
+            resp_headers = {str(k).lower(): str(v)
+                            for k, v in resp.headers.items()}
     except urllib.error.HTTPError as exc:
         status = int(exc.code)
         raw = exc.read()
+        resp_headers = {str(k).lower(): str(v)
+                        for k, v in exc.headers.items()}
     except Exception as exc:  # noqa: BLE001
         raise GitHubAppTokenError("GitHub 请求失败: %s" % exc)
     try:
         parsed = json.loads(raw.decode("utf-8")) if raw else {}
     except Exception:
         parsed = {}
-    return status, (parsed if isinstance(parsed, dict) else {})
+    return status, (parsed if isinstance(parsed, dict) else {}), resp_headers
+
+
+def _http_json(method: str, url: str, headers: Dict[str, str],
+               body: Optional[dict] = None, timeout: float = 30.0):
+    status, data, _ = _http_json_full(method, url, headers, body, timeout)
+    return status, data
 
 
 def _expires_epoch(value: str) -> int:

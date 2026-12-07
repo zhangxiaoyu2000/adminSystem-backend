@@ -6537,3 +6537,35 @@ def delete_github_app_state(nonce: str) -> None:
         if conn:
             conn.close()
 
+
+# ---------------- GitHub App state 原子消费（issue #184 返工） ----------------
+
+def consume_github_app_state(nonce: str):
+    """原子消费一次性 state：存在且未过期时删除并返回行，否则返回 None。"""
+    conn = None
+    try:
+        conn = get_conn()
+        with conn.cursor() as cur:
+            conn.begin()
+            cur.execute(
+                "SELECT nonce,project_id,expires_at FROM github_app_auth_states "
+                "WHERE nonce=%s AND expires_at>UTC_TIMESTAMP() FOR UPDATE",
+                (str(nonce)[:64],))
+            row = cur.fetchone()
+            if row:
+                cur.execute(
+                    "DELETE FROM github_app_auth_states WHERE nonce=%s",
+                    (str(nonce)[:64],))
+            conn.commit()
+            return row
+    except Exception:
+        if conn:
+            try:
+                conn.rollback()
+            except Exception:
+                pass
+        raise
+    finally:
+        if conn:
+            conn.close()
+

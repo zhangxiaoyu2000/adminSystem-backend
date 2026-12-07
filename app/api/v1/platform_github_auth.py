@@ -18,10 +18,9 @@ def github_install_url(request: Request, project_id: Optional[int] = None,
                            require_any_permission("platform:admin", "cd:manage"))):
     check_rate_limit(request)
     try:
-        url = github_app_install.install_url(project_id)
+        return github_app_install.install_url(project_id)
     except github_app_install.InstallStateError as exc:
         raise HTTPException(status_code=400, detail=str(exc))
-    return {"url": url}
 
 
 @router.get("/v1/platform/github/callback", tags=["platform"])
