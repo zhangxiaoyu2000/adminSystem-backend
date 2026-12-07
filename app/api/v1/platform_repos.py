@@ -20,7 +20,7 @@ from app.api.deps import check_rate_limit
 from app.core.security import get_client_ip, require_any_permission
 from app.db import database as db
 from app.models.schemas import ProjectRepoRequest
-from app.services import audit, github_api, repo_sync
+from app.services import audit, github_api, github_app_install, repo_sync
 
 router = APIRouter()
 
@@ -81,6 +81,36 @@ def _check_project(project_id: int, user: Dict[str, Any]) -> Dict[str, Any]:
     if not db.get_project_member(project_id, uid):
         raise HTTPException(status_code=403, detail="非项目成员")
     return project
+
+
+def _authorized_repo_allowed(full_name: str) -> bool:
+    """仓库是否在当前 active installation 的授权列表中（issue #185）。"""
+    target = str(full_name or "").strip().lower()
+    if not target:
+        return False
+    for item in db.list_github_installations() or []:
+        if str(item.get("status") or "") != "active":
+            continue
+        repos = item.get("repos")
+        if isinstance(repos, str):
+            try:
+                repos = json.loads(repos)
+            except Exception:
+                repos = []
+        if not isinstance(repos, list):
+            continue
+        for value in repos:
+            if repo_sync.normalize_full_name(value).lower() == target:
+                return True
+    return False
+
+
+def _existing_project_repo(project_id: int,
+                           full_name: str) -> Optional[Dict[str, Any]]:
+    target = repo_sync.normalize_full_name(full_name).lower()
+    return next((item for item in db.list_project_repos(project_id) or []
+                 if repo_sync.normalize_full_name(
+                     item.get("full_name")).lower() == target), None)
 
 
 def _resolve_repo(project_id: int, repo_ref: str) -> Dict[str, Any]:
@@ -146,7 +176,7 @@ def create_project_repo(project_id: int, payload: ProjectRepoRequest,
                             require_any_permission("cd:manage", "platform:admin"))):
     """新增项目仓库（P0-03）；full_name 支持多种 GitHub 地址格式。"""
     check_rate_limit(request)
-    _project_or_404(project_id)
+    _check_project(project_id, user)
     full_name = repo_sync.normalize_full_name(payload.full_name)
     if not full_name:
         raise HTTPException(status_code=400,
@@ -154,9 +184,13 @@ def create_project_repo(project_id: int, payload: ProjectRepoRequest,
     branch = str(payload.default_branch or "main").strip() or "main"
     if len(branch) > 128:
         raise HTTPException(status_code=400, detail="default_branch 过长")
-    clone_url = str(payload.clone_url or "").strip()[:512]
-    if not clone_url:
-        clone_url = "https://github.com/%s.git" % full_name
+    existing = _existing_project_repo(project_id, full_name)
+    if existing:
+        raise HTTPException(status_code=409, detail="该仓库已绑定到当前项目")
+    if not _authorized_repo_allowed(full_name):
+        raise HTTPException(status_code=400,
+                            detail="仓库未授权，请重新授权")
+    clone_url = github_app_install.ssh_clone_url(full_name)
     try:
         db.upsert_project_repo(repo_sync.repo_id(project_id, full_name),
                                project_id, full_name, branch,
