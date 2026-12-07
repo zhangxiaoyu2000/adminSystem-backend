@@ -1,4 +1,4 @@
-# -*- coding: utf-8 -*-
+﻿# -*- coding: utf-8 -*-
 """issue #137 进度合并单元测试。"""
 import unittest
 
@@ -16,8 +16,8 @@ class ProgressMergeUnitTest(unittest.TestCase):
         self.assertEqual(item.skill, "backend_dev")
         self.assertEqual(item.source, "box")
         self.assertEqual(item.role, "backend_dev")
-        self.assertEqual(item.repo_id, "1")
-        self.assertEqual(item.issue, "59")
+        self.assertEqual(item.repo_id, 1)
+        self.assertEqual(item.issue, 59)
 
 
 if __name__ == "__main__":
