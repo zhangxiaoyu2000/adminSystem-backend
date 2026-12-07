@@ -259,11 +259,6 @@ class ProgressPushRequest(BaseModel):
     stage: str = ""
     status: str = ""
     detail: Any = None
-    source: Optional[str] = None
-    role: Optional[str] = None
-    repo_id: Optional[Any] = None
-    issue: Optional[Any] = None
-    pr: Optional[Any] = None
 
 
 class ProgressPushResponse(BaseModel):

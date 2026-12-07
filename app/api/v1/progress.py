@@ -1,4 +1,4 @@
-# -*- coding: utf-8 -*-
+﻿# -*- coding: utf-8 -*-
 """AI 进度上报与查询接口：POST /progress（AI 账户上报，#66）+ GET /progress、
 GET /progress/summary（进度列表与按项目聚合，#67；issue #103 改 project_id）。
 
@@ -30,12 +30,8 @@ router = APIRouter()
 
 # 枚举口径（契约原文）：skill 技能 / stage 阶段 / status 状态
 SKILLS = ("frontend-pipeline", "backend-pipeline", "issue-split", "pr-review")
-ROLE_KEYS = ("requirement_analyst", "frontend_dev", "backend_dev",
-             "code_reviewer", "release_manager")
-STAGES = ("requirement", "develop", "review", "merge", "release",
-          "done", "failed")
-STATUSES = ("started", "running", "waiting", "finished", "failed",
-            "blocked")
+STAGES = ("requirement", "develop", "review", "merge", "done", "failed")
+STATUSES = ("started", "running", "finished", "failed")
 
 # 查询口径：limit 默认 50、最大 200；越过 400（与 list_notifications 一致）
 PROGRESS_LIMIT_DEFAULT = 50
@@ -64,13 +60,7 @@ async def push_progress(request: Request, payload: ProgressPushRequest,
         project_id = int(payload.project_id)
     except (TypeError, ValueError):
         raise HTTPException(status_code=400, detail="project_id 必须为整数")
-    source = str(payload.source or "")
-    if source not in ("", "skill", "box"):
-        raise HTTPException(status_code=400, detail="source 必须为 box|skill")
-    if source == "box":
-        if payload.role not in ROLE_KEYS:
-            raise HTTPException(status_code=400, detail="role 非法")
-    elif payload.skill not in SKILLS:
+    if payload.skill not in SKILLS:
         raise HTTPException(status_code=400, detail="skill 非法，允许值: %s"
                             % ", ".join(SKILLS))
     if payload.stage not in STAGES:
@@ -92,11 +82,10 @@ async def push_progress(request: Request, payload: ProgressPushRequest,
     # 3) 落库（created_at 与 SSE payload 同源）
     created_at = db.now_str()
     try:
-        event_id = await db.async_call(
-            db.insert_progress_event, project_id, project_name,
-            payload.skill, payload.stage, payload.status, detail, created_at,
-            payload.source or "", payload.role, payload.repo_id,
-            payload.issue, payload.pr)
+        event_id = await db.async_call(db.insert_progress_event,
+                                       project_id, project_name,
+                                       payload.skill, payload.stage,
+                                       payload.status, detail, created_at)
     except Exception as e:
         raise HTTPException(status_code=500, detail="进度事件写入失败: %s" % str(e)[:200])
 
@@ -107,7 +96,7 @@ async def push_progress(request: Request, payload: ProgressPushRequest,
         "type": "progress",
         "project_id": project_id,
         "project_name": project_name,
-        "skill": payload.skill or payload.role or "",
+        "skill": payload.skill,
         "stage": payload.stage,
         "status": payload.status,
         "detail": detail if detail is not None else {},
@@ -120,7 +109,7 @@ async def push_progress(request: Request, payload: ProgressPushRequest,
     notified = await db.async_call(db.broadcast_notification_to_all, "ai", "pipeline", {
         "project_id": project_id,
         "project_name": project_name,
-        "skill": payload.skill or payload.role or "",
+        "skill": payload.skill,
         "stage": payload.stage,
         "status": payload.status,
         "message": message,
@@ -155,6 +144,10 @@ def _parse_detail(raw):
     return {"raw": str(parsed)}
 
 
+def _source(row: Dict[str, Any]) -> str:
+    return row.get("source") or ("skill" if row.get("skill") else "box")
+
+
 def _to_item(row: Dict[str, Any]) -> ProgressEventItem:
     """DB 行 → ProgressEventItem 出参（detail 恒为 object）。"""
     pid = row.get("project_id")
@@ -167,7 +160,7 @@ def _to_item(row: Dict[str, Any]) -> ProgressEventItem:
         status=row.get("status") or "",
         detail=_parse_detail(row.get("detail")),
         created_at=_fmt_created(row.get("created_at")),
-        source=row.get("source") or "",
+        source=_source(row),
         role=row.get("role"),
         repo_id=row.get("repo_id"),
         issue=row.get("issue"),
@@ -230,7 +223,7 @@ async def progress_summary(request: Request,
     for row in runnings or []:
         pid = row.get("project_id")
         skill = row.get("skill") or row.get("role") or ""
-        key = (pid, row.get("source") or "", skill)
+        key = (pid, _source(row), skill)
         if key in seen_skill:
             continue
         seen_skill.add(key)
@@ -238,7 +231,7 @@ async def progress_summary(request: Request,
             skill=skill,
             stage=row.get("stage") or "",
             detail=_parse_detail(row.get("detail")),
-            source=row.get("source") or "",
+            source=_source(row),
             role=row.get("role"),
             repo_id=row.get("repo_id"),
             issue=row.get("issue"),
@@ -258,7 +251,7 @@ async def progress_summary(request: Request,
                 stage=row.get("stage") or "",
                 status=row.get("status") or "",
                 created_at=_fmt_created(row.get("created_at")),
-                source=row.get("source") or "",
+                source=_source(row),
                 role=row.get("role"),
             ))
 
