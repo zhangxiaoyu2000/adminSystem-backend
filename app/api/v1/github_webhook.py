@@ -17,7 +17,8 @@ from app.services import github_webhook
 router = APIRouter()
 logger = logging.getLogger("github_webhook")
 
-SUPPORTED = {"issues", "pull_request", "push", "workflow_run", "release"}
+SUPPORTED = {"issues", "pull_request", "push", "workflow_run", "release",
+             "installation", "installation_repositories"}
 
 
 @router.post("/v1/platform/github/webhook", tags=["platform"])
