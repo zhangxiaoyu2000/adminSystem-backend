@@ -273,6 +273,14 @@ def create_deploy_key(repo: Dict[str, Any], public_key: str, title: str,
     return key_id
 
 
+def list_deploy_keys(repo: Dict[str, Any]) -> list:
+    """列出仓库 deploy keys（用于清理迁移前无 github id 的旧 key）。"""
+    data = _call(repo, "GET", _repo_path(repo) + "/keys")
+    if isinstance(data.get("data"), list):
+        return data["data"]
+    return data if isinstance(data, list) else []
+
+
 def delete_deploy_key(repo: Dict[str, Any], key_id: int) -> None:
     """删除 GitHub 上的 deploy key（204 无响应体）。"""
     _call(repo, "DELETE", _repo_path(repo) + "/keys/%d" % int(key_id))

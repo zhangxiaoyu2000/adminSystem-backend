@@ -265,13 +265,61 @@ class DeployKeyError(Exception):
     status = 502
 
 
+def _same_public_key(left: str, right: str) -> bool:
+    def _core(value):
+        parts = str(value or "").strip().split()
+        return " ".join(parts[:2])
+
+    a = _core(left)
+    b = _core(right)
+    return bool(a and b and a == b)
+
+
+def _cleanup_old_github_key(repo: Dict[str, Any], actor: str, repo_pk: int,
+                            project_id: int, old_github_id: Optional[int],
+                            old_public: str, new_github_id: int) -> None:
+    from app.services import github_api
+
+    if old_github_id and int(old_github_id) != int(new_github_id):
+        try:
+            github_api.delete_deploy_key(repo, int(old_github_id))
+            audit.write_audit(actor, "github.deploy_key.github_delete", "repo",
+                              repo_pk, detail={"project_id": int(project_id),
+                                               "github_key_id": int(old_github_id)})
+        except Exception:  # noqa: BLE001 删除旧 key 失败不阻断
+            audit.write_audit(actor, "github.deploy_key.github_delete_failed",
+                              "repo", repo_pk, result="failed",
+                              detail={"project_id": int(project_id),
+                                      "github_key_id": int(old_github_id)})
+        return
+    if not old_public:
+        return
+    # 迁移前生成的旧 key 没有 github id：按公钥匹配清理
+    try:
+        for item in github_api.list_deploy_keys(repo):
+            if not isinstance(item, dict) or not item.get("id"):
+                continue
+            if _same_public_key(item.get("key"), old_public):
+                github_api.delete_deploy_key(repo, int(item["id"]))
+                audit.write_audit(actor, "github.deploy_key.github_delete",
+                                  "repo", repo_pk,
+                                  detail={"project_id": int(project_id),
+                                          "github_key_id": int(item["id"]),
+                                          "matched_by": "public_key"})
+    except Exception:  # noqa: BLE001 旧 key 清理失败不阻断
+        audit.write_audit(actor, "github.deploy_key.github_delete_failed",
+                          "repo", repo_pk, result="failed",
+                          detail={"project_id": int(project_id),
+                                  "matched_by": "public_key"})
+
+
 def generate_deploy_key(project_id: int, repo_id,
                         actor: str = "system") -> Dict[str, Any]:
     """生成并登记 deploy key（issue #186）；返回不含私钥的公开元数据。
 
-    - 每次调用视为轮换：先删除 GitHub 旧 key（失败不阻断，写审计）；
-    - 生成新 Ed25519 密钥，私钥 Fernet 加密后入库；
-    - GitHub 登记失败回滚本地（不落库），返回 502。
+    - 先登记新 key，成功后再清理旧 GitHub key（失败不阻断，写审计）；
+    - 私钥 Fernet 加密后入库；
+    - 新 key 登记失败时旧 key 完全不动，返回 502。
     """
     from app.services import github_api
 
@@ -287,18 +335,9 @@ def generate_deploy_key(project_id: int, repo_id,
         format=serialization.PublicFormat.OpenSSH).decode("utf-8")
     ref = "dk_" + uuid.uuid4().hex[:16]
     encrypted = crypto.encrypt_text(private_pem)
-    old_github_id = db.get_deploy_key_github_id(repo_pk)
-    if old_github_id:
-        try:
-            github_api.delete_deploy_key(repo, old_github_id)
-            audit.write_audit(actor, "github.deploy_key.github_delete", "repo",
-                              repo_pk, detail={"project_id": int(project_id),
-                                               "github_key_id": old_github_id})
-        except Exception:  # noqa: BLE001 删除旧 key 失败不阻断轮换
-            audit.write_audit(actor, "github.deploy_key.github_delete_failed",
-                              "repo", repo_pk, result="failed",
-                              detail={"project_id": int(project_id),
-                                      "github_key_id": old_github_id})
+    old_row = db.get_deploy_key(repo_pk) or {}
+    old_github_id = old_row.get("deploy_key_github_id")
+    old_public = str(old_row.get("deploy_key_public") or "").strip()
     title = "ai-platform:%d/%s" % (int(project_id),
                                    repo.get("repo_id") or repo_pk)
     try:
@@ -315,14 +354,22 @@ def generate_deploy_key(project_id: int, repo_id,
         try:
             github_api.delete_deploy_key(repo, github_key_id)
         except Exception:
-            pass
+            audit.write_audit(actor, "github.deploy_key.cleanup_failed",
+                              "repo", repo_pk, result="failed",
+                              detail={"project_id": int(project_id),
+                                      "github_key_id": github_key_id})
         raise DeployKeyError("deploy key 写入失败: %s" % str(exc)[:200])
     if not ok:
         try:
             github_api.delete_deploy_key(repo, github_key_id)
         except Exception:
-            pass
+            audit.write_audit(actor, "github.deploy_key.cleanup_failed",
+                              "repo", repo_pk, result="failed",
+                              detail={"project_id": int(project_id),
+                                      "github_key_id": github_key_id})
         raise DeployKeyError("deploy key 写入失败: %s" % repo_id)
+    _cleanup_old_github_key(repo, actor, repo_pk, int(project_id),
+                            old_github_id, old_public, github_key_id)
     audit.write_audit(actor, "github.deploy_key.create", "repo", repo_pk,
                       detail={"project_id": int(project_id),
                               "deploy_key_ref": ref,
