@@ -58,6 +58,25 @@ def _box_or_404(box_id: str) -> Dict[str, Any]:
     return box
 
 
+def _ensure_inspectable(box: Dict[str, Any]) -> None:
+    state = str(box.get("state") or "")
+    if state in ("destroyed", "destroying"):
+        raise HTTPException(status_code=409, detail="盒子已销毁，无法读取")
+    if state not in ("running", "paused", "stopped"):
+        raise HTTPException(status_code=409,
+                            detail="盒子状态 %s 不支持读取" % state)
+
+
+def _validate_since(value: Optional[str]) -> Optional[str]:
+    if not value:
+        return None
+    try:
+        datetime.fromisoformat(str(value).replace("Z", "+00:00"))
+    except ValueError:
+        raise HTTPException(status_code=400, detail="since 必须为 RFC3339")
+    return str(value)
+
+
 def _host_online(box: Dict[str, Any]) -> bool:
     host_id = str(box.get("host_id") or "")
     if not host_id:
@@ -116,9 +135,12 @@ def box_logs(box_id: str, request: Request, tail: int = 200,
              user: Dict[str, Any] = Depends(require_permission("hosts"))):
     check_rate_limit(request)
     box = _box_or_404(box_id)
+    _ensure_inspectable(box)
     if not _host_online(box):
         raise HTTPException(status_code=503, detail="AI Box 所在主机离线")
-    args = {"box_id": box_id, "tail": max(0, min(int(tail or 200), 10000))}
+    args = {"box_id": box_id, "tail": max(0, min(int(tail or 200), 10000)),
+            "follow": False}
+    since = _validate_since(since)
     if since:
         args["since"] = since
     try:
@@ -135,6 +157,7 @@ def box_stats(box_id: str, request: Request,
               user: Dict[str, Any] = Depends(require_permission("hosts"))):
     check_rate_limit(request)
     box = _box_or_404(box_id)
+    _ensure_inspectable(box)
     if not _host_online(box):
         raise HTTPException(status_code=503, detail="AI Box 所在主机离线")
     try:
