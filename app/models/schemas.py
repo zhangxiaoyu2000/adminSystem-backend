@@ -789,3 +789,9 @@ class SkillCreateRequest(BaseModel):
 class ReleaseCreateRequest(BaseModel):
     repos: Optional[Any] = None
     note: Optional[str] = None
+
+
+class ReleaseCallbackRequest(BaseModel):
+    status: Optional[str] = None
+    repos: Optional[Any] = None
+

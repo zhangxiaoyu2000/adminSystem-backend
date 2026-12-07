@@ -1,5 +1,6 @@
 ﻿# -*- coding: utf-8 -*-
 """发版记录与事件（issue #136 / contracts-api 三·发版，05 §13.4）。"""
+import logging
 import re
 from datetime import datetime, timezone
 from typing import Any, Dict
@@ -9,10 +10,12 @@ from fastapi import APIRouter, Depends, HTTPException, Request
 from app.api.deps import check_rate_limit
 from app.core.security import get_client_ip, require_auth
 from app.db import database as db
-from app.models.schemas import ReleaseCreateRequest
+from app.models.schemas import (ReleaseCallbackRequest,
+                                ReleaseCreateRequest)
 from app.services import audit, event_center
 
 router = APIRouter()
+logger = logging.getLogger("platform_releases")
 SEMVER_RE = re.compile(r"^v(\d+)\.(\d+)\.(\d+)$")
 
 
@@ -85,6 +88,7 @@ def create_release(project_id: int, payload: ReleaseCreateRequest,
     if not isinstance(repos, list) or not repos:
         raise HTTPException(status_code=400, detail="repos 必须为非空数组")
     resolved = []
+    seen = set()
     for item in repos:
         if not isinstance(item, dict):
             raise HTTPException(status_code=400, detail="repos 项必须为对象")
@@ -96,6 +100,9 @@ def create_release(project_id: int, payload: ReleaseCreateRequest,
         repo_row = db.get_project_repo(int(repo_pk)) if repo_pk else None
         if not repo_row or int(repo_row.get("project_id") or 0) != int(project_id):
             raise HTTPException(status_code=400, detail="repo 不属于项目: %s" % ref)
+        if int(repo_pk) in seen:
+            raise HTTPException(status_code=400, detail="repos 重复: %s" % ref)
+        seen.add(int(repo_pk))
         resolved.append({"repo_id": int(repo_pk), "commit": commit})
     lock_name = "release-version:%d" % project_id
     lock = db.acquire_named_lock(lock_name, 10)
@@ -104,30 +111,35 @@ def create_release(project_id: int, payload: ReleaseCreateRequest,
     try:
         version = _next_version(db.latest_release_version(project_id))
         try:
-            release_id = db.create_release(project_id, version,
-                                           payload.note or "")
+            release_id = db.create_release_with_repos(
+                project_id, version, payload.note or "", resolved)
         except Exception as exc:  # noqa: BLE001
             if "Duplicate" in str(exc) or "1062" in str(exc):
                 raise HTTPException(status_code=400, detail="版本冲突")
             raise HTTPException(status_code=500, detail="发版创建失败: %s"
                                 % str(exc)[:200])
-        for item in resolved:
-            db.create_release_repo(release_id, item["repo_id"], item["commit"])
     finally:
         db.release_named_lock(lock, lock_name)
-    event_payload = {
-        "release_id": release_id,
-        "project_id": project_id,
-        "version": version,
-        "repos": resolved,
-        "note": payload.note or "",
-        "resource": {"kind": "release", "number": None},
-    }
-    try:
-        event_center.publish_event("platform.release.requested", event_payload,
-                                   project_id)
-    except Exception:  # noqa: BLE001
-        pass
+    # 每个仓库发一条事件：兼容 repo_id=NULL 的项目级订阅与按仓库订阅；
+    # role 固定 release_manager（publish_event 会按 role/repo 过滤生成 delivery）。
+    for item in resolved:
+        event_payload = {
+            "release_id": release_id,
+            "project_id": project_id,
+            "version": version,
+            "repo_id": item["repo_id"],
+            "commit": item["commit"],
+            "repos": resolved,
+            "note": payload.note or "",
+            "resource": {"kind": "release", "number": None},
+        }
+        try:
+            event_center.publish_event(
+                "platform.release.requested", event_payload, project_id,
+                repo_id=item["repo_id"], role="release_manager")
+        except Exception:  # noqa: BLE001
+            logger.exception("release event publish failed: release=%s repo=%s",
+                             release_id, item["repo_id"])
     audit.write_audit(user.get("sub") or "unknown", "release.create", "release",
                       release_id, ip=get_client_ip(request),
                       detail={"project_id": project_id, "version": version})
@@ -157,3 +169,28 @@ def get_release(release_id: int, request: Request,
         raise HTTPException(status_code=404, detail="发版记录不存在")
     _admin(int(row.get("project_id") or 0), user)
     return _release_out(row)
+
+
+
+@router.post("/v1/platform/releases/{release_id}/callback", tags=["platform"])
+def release_callback(release_id: int, payload: ReleaseCallbackRequest,
+                     request: Request,
+                     user: Dict[str, Any] = Depends(require_auth)):
+    """发版结果回调（GitHub tag/部署结果）：更新 release 状态与 repo tag/status。"""
+    check_rate_limit(request)
+    row = db.get_release(release_id)
+    if not row:
+        raise HTTPException(status_code=404, detail="发版记录不存在")
+    project_id = int(row.get("project_id") or 0)
+    _admin(project_id, user)
+    status = str(payload.status or "").strip()
+    if status not in ("requested", "running", "success", "failed"):
+        raise HTTPException(status_code=400, detail="status 非法")
+    repos = payload.repos
+    if repos is not None and not isinstance(repos, list):
+        raise HTTPException(status_code=400, detail="repos 必须为数组")
+    db.update_release_result(release_id, status, repos or [])
+    audit.write_audit(user.get("sub") or "unknown", "release.callback",
+                      "release", release_id, ip=get_client_ip(request),
+                      detail={"project_id": project_id, "status": status})
+    return {"release_id": release_id, "status": status}
