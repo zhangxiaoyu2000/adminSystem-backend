@@ -101,6 +101,14 @@ def sync_project_repos(project_id: int, repo_json: Any,
     return count
 
 
+def _db_time(value: Any) -> Optional[str]:
+    """GitHub RFC3339 → MySQL DATETIME；无法解析返回 None。"""
+    text = str(value or "").strip().replace("T", " ").replace("Z", "")
+    if not text:
+        return None
+    return text[:19]
+
+
 def sync_repo_snapshots(repo: Dict[str, Any]) -> Dict[str, Any]:
     """拉取仓库 issues/pulls 并写入快照。
 
@@ -111,6 +119,8 @@ def sync_repo_snapshots(repo: Dict[str, Any]) -> Dict[str, Any]:
 
     issues = github_api.list_issues(repo, state="all")
     pulls = github_api.list_pulls(repo, state="all")
+    limit = int(getattr(github_api, "MAX_LIST_ITEMS", 1000))
+    truncated = len(issues) >= limit or len(pulls) >= limit
     repo_key = str(repo.get("id") or 0)
     issue_count = 0
     for item in issues:
@@ -124,7 +134,8 @@ def sync_repo_snapshots(repo: Dict[str, Any]) -> Dict[str, Any]:
             str(item.get("state") or "open"),
             json.dumps(item.get("labels") or [], ensure_ascii=False),
             json.dumps(item.get("assignees") or [], ensure_ascii=False),
-            item.get("updated_at"), json.dumps(item, ensure_ascii=False))
+            _db_time(item.get("updated_at")),
+            json.dumps(item, ensure_ascii=False))
         issue_count += 1
     pull_count = 0
     for item in pulls:
@@ -141,9 +152,11 @@ def sync_repo_snapshots(repo: Dict[str, Any]) -> Dict[str, Any]:
             json.dumps(item.get("labels") or [], ensure_ascii=False),
             json.dumps(item.get("assignees") or [], ensure_ascii=False),
             json.dumps({}, ensure_ascii=False),
-            item.get("updated_at"), json.dumps(item, ensure_ascii=False))
+            _db_time(item.get("updated_at")),
+            json.dumps(item, ensure_ascii=False))
         pull_count += 1
-    return {"issues": issue_count, "pulls": pull_count}
+    return {"issues": issue_count, "pulls": pull_count,
+            "truncated": bool(truncated)}
 
 
 def installation_repos(project_id: int, owner: Optional[str] = None) -> int:

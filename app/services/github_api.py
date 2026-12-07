@@ -52,19 +52,28 @@ class _NoRedirect(urllib.request.HTTPRedirectHandler):
 _OPENER = urllib.request.build_opener(_NoRedirect)
 
 
-def _http(method: str, url: str, headers: Dict[str, str],
-          body: Optional[bytes] = None, timeout: float = 30.0):
-    """返回 (status, body_bytes)；HTTPError 也按状态返回，网络错误抛异常。"""
+def _http_full(method: str, url: str, headers: Dict[str, str],
+               body: Optional[bytes] = None, timeout: float = 30.0):
+    """返回 (status, body_bytes, response_headers)。"""
     request = urllib.request.Request(url, data=body, headers=headers,
                                      method=str(method).upper())
     try:
         with _OPENER.open(request, timeout=timeout) as resp:
-            return int(resp.status), resp.read()
+            return (int(resp.status), resp.read(),
+                    {str(k).lower(): str(v) for k, v in resp.headers.items()})
     except urllib.error.HTTPError as exc:
-        return int(exc.code), exc.read()
+        return (int(exc.code), exc.read(),
+                {str(k).lower(): str(v) for k, v in exc.headers.items()})
     except urllib.error.URLError as exc:
         raise GitHubAPIError(502, "GITHUB_UNAVAILABLE",
                              "GitHub 不可用: %s" % exc.reason)
+
+
+def _http(method: str, url: str, headers: Dict[str, str],
+          body: Optional[bytes] = None, timeout: float = 30.0):
+    """返回 (status, body_bytes)；HTTPError 也按状态返回，网络错误抛异常。"""
+    status, raw, _ = _http_full(method, url, headers, body, timeout)
+    return status, raw
 
 
 def _token_for_repo(repo: Dict[str, Any]) -> str:
@@ -92,6 +101,12 @@ def _token_for_repo(repo: Dict[str, Any]) -> str:
 
 def _call(repo: Dict[str, Any], method: str, path: str,
           payload: Optional[dict] = None, params: Optional[dict] = None):
+    body, _ = _request(repo, method, path, payload, params)
+    return body
+
+
+def _request(repo: Dict[str, Any], method: str, path: str,
+             payload: Optional[dict] = None, params: Optional[dict] = None):
     token = _token_for_repo(repo)
     url = API_BASE.rstrip("/") + path
     if params:
@@ -109,7 +124,7 @@ def _call(repo: Dict[str, Any], method: str, path: str,
         data = json.dumps(payload, ensure_ascii=False).encode("utf-8")
         headers["Content-Type"] = "application/json"
     try:
-        status, raw = _http(method, url, headers, data)
+        status, raw, resp_headers = _http_full(method, url, headers, data)
     except GitHubAPIError:
         raise
     except Exception as exc:  # noqa: BLE001
@@ -132,7 +147,7 @@ def _call(repo: Dict[str, Any], method: str, path: str,
         code = ERROR_CODES.get(status, "GITHUB_UNAVAILABLE")
         raise GitHubAPIError(status if status in ERROR_CODES else 502, code,
                              str(body.get("message") or "GitHub 请求失败")[:500])
-    return body
+    return body, resp_headers
 
 
 _REPO_NAME = re.compile(r"^[A-Za-z0-9_.-]+/[A-Za-z0-9_.-]+$")
@@ -181,14 +196,39 @@ def create_pull(repo: Dict[str, Any], payload: Dict[str, Any]) -> Dict[str, Any]
             "base": base.get("ref") or ""}
 
 
+MAX_LIST_ITEMS = 1000
+
+
+def _has_next_page(link_header: str) -> bool:
+    return 'rel="next"' in str(link_header or "")
+
+
 def _list_paged(repo: Dict[str, Any], path: str, state: str = "all",
-                per_page: int = 100) -> list:
-    """拉取列表接口（当前只取第一页，足够手工补偿同步验收）。"""
-    data = _call(repo, "GET", path,
-                 params={"state": state or "all", "per_page": int(per_page)})
-    if isinstance(data.get("data"), list):
-        return data["data"]
-    return data if isinstance(data, list) else []
+                per_page: int = 100, max_items: int = MAX_LIST_ITEMS) -> list:
+    """按 Link 头翻页拉取列表，最多 max_items 条（issue #187）。"""
+    items = []
+    page = 1
+    while len(items) < max_items:
+        body, headers = _request(
+            repo, "GET", path,
+            params={"state": state or "all", "per_page": int(per_page),
+                    "page": page})
+        if isinstance(body.get("data"), list):
+            page_items = body["data"]
+        elif isinstance(body, list):
+            page_items = body
+        else:
+            page_items = []
+        if not page_items:
+            break
+        items.extend(page_items)
+        link = headers.get("link") or headers.get("Link") or ""
+        if not _has_next_page(link) and len(page_items) < int(per_page):
+            break
+        if not _has_next_page(link):
+            break
+        page += 1
+    return items[:max_items]
 
 
 def list_issues(repo: Dict[str, Any], state: str = "all") -> list:
