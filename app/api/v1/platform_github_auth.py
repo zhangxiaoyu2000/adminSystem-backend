@@ -8,7 +8,7 @@ from fastapi.responses import RedirectResponse
 from app.api.deps import check_rate_limit
 from app.core.security import require_any_permission
 from app.db import database as db
-from app.services import github_app_install
+from app.services import github_app, github_app_install
 
 router = APIRouter()
 
@@ -30,6 +30,10 @@ def github_installation_repos(installation_id: int, request: Request,
     try:
         repos = github_app_install.fetch_installation_repos_detail(
             int(installation_id))
+    except github_app.GitHubAppTokenError as exc:
+        raise HTTPException(status_code=502,
+                            detail="GitHub 授权仓库查询失败: %s"
+                                   % str(exc)[:200])
     except github_app_install.GitHubInstallError as exc:
         raise HTTPException(status_code=502, detail=str(exc)[:300])
     return {"repos": repos}

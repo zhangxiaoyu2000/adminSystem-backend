@@ -99,6 +99,9 @@ def _authorized_repo_allowed(full_name: str) -> bool:
                 repos = []
         if not isinstance(repos, list):
             continue
+        if not repos:
+            # 空数组表示 installation 选择全部仓库（与前端语义一致）
+            return True
         for value in repos:
             if repo_sync.normalize_full_name(value).lower() == target:
                 return True

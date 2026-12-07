@@ -28,6 +28,13 @@ class AuthorizedReposTest(unittest.TestCase):
                                return_value=rows):
             self.assertFalse(platform_repos._authorized_repo_allowed("evil/x"))
 
+    def test_active_empty_repos_means_all(self):
+        rows = [{"status": "active", "repos": "[]"}]
+        with mock.patch.object(platform_repos.db, "list_github_installations",
+                               return_value=rows):
+            self.assertTrue(platform_repos._authorized_repo_allowed(
+                "anything/at-all"))
+
     def test_duplicate_detection_normalizes(self):
         rows = [{"id": 3, "full_name": "acme/a"}]
         with mock.patch.object(platform_repos.db, "list_project_repos",
