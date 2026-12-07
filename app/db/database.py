@@ -6475,3 +6475,65 @@ def update_github_app_settings(app_id: int, app_slug: str,
         if conn:
             conn.close()
 
+
+# ---------------- GitHub App 安装 state（issue #184） ----------------
+
+def create_github_app_state(nonce: str, project_id, expires_at) -> None:
+    conn = None
+    try:
+        conn = get_conn()
+        with conn.cursor() as cur:
+            conn.begin()
+            cur.execute(
+                "INSERT INTO github_app_auth_states (nonce,project_id,expires_at) "
+                "VALUES (%s,%s,%s)",
+                (str(nonce)[:64],
+                 int(project_id) if project_id is not None else None,
+                 expires_at))
+            conn.commit()
+    except Exception:
+        if conn:
+            try:
+                conn.rollback()
+            except Exception:
+                pass
+        raise
+    finally:
+        if conn:
+            conn.close()
+
+
+def get_github_app_state(nonce: str):
+    conn = None
+    try:
+        conn = get_conn()
+        with conn.cursor() as cur:
+            cur.execute(
+                "SELECT nonce,project_id,expires_at FROM github_app_auth_states "
+                "WHERE nonce=%s AND expires_at>NOW() LIMIT 1", (str(nonce)[:64],))
+            return cur.fetchone()
+    finally:
+        if conn:
+            conn.close()
+
+
+def delete_github_app_state(nonce: str) -> None:
+    conn = None
+    try:
+        conn = get_conn()
+        with conn.cursor() as cur:
+            conn.begin()
+            cur.execute("DELETE FROM github_app_auth_states WHERE nonce=%s",
+                        (str(nonce)[:64],))
+            conn.commit()
+    except Exception:
+        if conn:
+            try:
+                conn.rollback()
+            except Exception:
+                pass
+        raise
+    finally:
+        if conn:
+            conn.close()
+

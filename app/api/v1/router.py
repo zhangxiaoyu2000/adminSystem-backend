@@ -151,3 +151,9 @@ api_router.include_router(platform_events.router)
 from . import platform_github_app  # noqa: E402
 
 api_router.include_router(platform_github_app.router)
+
+
+# issue #184：GitHub App 安装授权（追加挂载）
+from . import platform_github_auth  # noqa: E402
+
+api_router.include_router(platform_github_auth.router)
