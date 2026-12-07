@@ -117,6 +117,13 @@ def _existing_project_repo(project_id: int,
                      item.get("full_name")).lower() == target), None)
 
 
+def _detail_extras(row: Dict[str, Any]) -> Dict[str, str]:
+    """从快照 raw 中取出正文与 GitHub 链接（issue #201）。"""
+    raw = _json_obj(row.get("raw"))
+    return {"body": str(raw.get("body") or ""),
+            "html_url": str(raw.get("html_url") or "")}
+
+
 def _resolve_repo(project_id: int, repo_ref: str) -> Dict[str, Any]:
     pk = db.resolve_project_repo_pk(project_id, repo_ref)
     if not pk:
@@ -382,6 +389,7 @@ def get_issue(project_id: int, repo_id: str, number: int, request: Request,
         "fetched_at": _fmt_time(row.get("fetched_at")),
         "agent": {"role": agent.get("role"), "state": agent.get("state")}
         if agent else None,
+        **_detail_extras(row),
     }
 
 
@@ -438,4 +446,5 @@ def get_pull(project_id: int, repo_id: str, number: int, request: Request,
         "fetched_at": _fmt_time(row.get("fetched_at")),
         "agent": {"role": agent.get("role"), "state": agent.get("state")}
         if agent else None,
+        **_detail_extras(row),
     }
