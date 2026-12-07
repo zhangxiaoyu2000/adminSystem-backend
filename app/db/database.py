@@ -5865,10 +5865,15 @@ def delete_box_record(box_id: str):
             if not row:
                 conn.rollback()
                 return None
-            cur.execute("DELETE FROM agent_states WHERE session_id IN "
-                        "(SELECT session_id FROM agent_sessions WHERE box_id=%s)",
-                        (str(box_id),))
+            project_id = int(row.get("project_id") or 0)
+            # 一项目一盒子：直接按项目清理角色状态（agent_sessions 当前无写入链路）
+            cur.execute("DELETE FROM agent_states WHERE project_id=%s",
+                        (project_id,))
             cur.execute("DELETE FROM agent_sessions WHERE box_id=%s",
+                        (str(box_id),))
+            cur.execute("DELETE FROM event_deliveries WHERE box_id=%s",
+                        (str(box_id),))
+            cur.execute("DELETE FROM event_subscriptions WHERE box_id=%s",
                         (str(box_id),))
             cur.execute("DELETE FROM box_manifests WHERE box_id=%s",
                         (str(box_id),))
