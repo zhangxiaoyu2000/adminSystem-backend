@@ -5643,3 +5643,200 @@ def create_skill_version(skill_id: str, version: str, checksum: str,
         if conn:
             conn.close()
 
+
+# ---------------- 发版记录（issue #136） ----------------
+
+def latest_release_version(project_id: int) -> str:
+    conn = None
+    try:
+        conn = get_conn()
+        with conn.cursor() as cur:
+            cur.execute(
+                "SELECT version FROM releases WHERE project_id=%s "
+                "ORDER BY id DESC LIMIT 1", (int(project_id),))
+            row = cur.fetchone()
+            return str((row or {}).get("version") or "")
+    finally:
+        if conn:
+            conn.close()
+
+
+def create_release(project_id: int, version: str, note: str,
+                   status: str = "requested") -> int:
+    conn = None
+    try:
+        conn = get_conn()
+        with conn.cursor() as cur:
+            conn.begin()
+            cur.execute(
+                "INSERT INTO releases (project_id,version,status,note) "
+                "VALUES (%s,%s,%s,%s)",
+                (int(project_id), str(version)[:64], str(status)[:32],
+                 str(note or "")[:2000]))
+            release_id = int(cur.lastrowid)
+            conn.commit()
+            return release_id
+    except Exception:
+        if conn:
+            try:
+                conn.rollback()
+            except Exception:
+                pass
+        raise
+    finally:
+        if conn:
+            conn.close()
+
+
+def create_release_repo(release_id: int, repo_id: int, commit_sha: str,
+                        tag: str = "", status: str = "requested") -> None:
+    conn = None
+    try:
+        conn = get_conn()
+        with conn.cursor() as cur:
+            conn.begin()
+            cur.execute(
+                "INSERT INTO release_repos (release_id,repo_id,tag,commit_sha,"
+                "status) VALUES (%s,%s,%s,%s,%s)",
+                (int(release_id), str(repo_id), str(tag or "")[:128],
+                 str(commit_sha or "")[:64], str(status)[:32]))
+            conn.commit()
+    except Exception:
+        if conn:
+            try:
+                conn.rollback()
+            except Exception:
+                pass
+        raise
+    finally:
+        if conn:
+            conn.close()
+
+
+def list_project_releases(project_id: int):
+    conn = None
+    try:
+        conn = get_conn()
+        with conn.cursor() as cur:
+            cur.execute(
+                "SELECT id,project_id,version,status,note,created_at,updated_at "
+                "FROM releases WHERE project_id=%s ORDER BY id DESC",
+                (int(project_id),))
+            return cur.fetchall()
+    finally:
+        if conn:
+            conn.close()
+
+
+def get_release(release_id: int):
+    conn = None
+    try:
+        conn = get_conn()
+        with conn.cursor() as cur:
+            cur.execute(
+                "SELECT id,project_id,version,status,note,created_at,updated_at "
+                "FROM releases WHERE id=%s LIMIT 1", (int(release_id),))
+            return cur.fetchone()
+    finally:
+        if conn:
+            conn.close()
+
+
+def list_release_repos(release_id: int):
+    conn = None
+    try:
+        conn = get_conn()
+        with conn.cursor() as cur:
+            cur.execute(
+                "SELECT repo_id,tag,commit_sha,status FROM release_repos "
+                "WHERE release_id=%s ORDER BY id", (int(release_id),))
+            return cur.fetchall()
+    finally:
+        if conn:
+            conn.close()
+
+
+def update_release_status(release_id: int, status: str) -> bool:
+    conn = None
+    try:
+        conn = get_conn()
+        with conn.cursor() as cur:
+            conn.begin()
+            cur.execute("UPDATE releases SET status=%s WHERE id=%s",
+                        (str(status)[:32], int(release_id)))
+            ok = int(cur.rowcount or 0) > 0
+            conn.commit()
+            return ok
+    except Exception:
+        if conn:
+            try:
+                conn.rollback()
+            except Exception:
+                pass
+        raise
+    finally:
+        if conn:
+            conn.close()
+
+
+def create_release_with_repos(project_id: int, version: str, note: str,
+                              repos) -> int:
+    """releases + 全部 release_repos 同一事务。"""
+    conn = None
+    try:
+        conn = get_conn()
+        with conn.cursor() as cur:
+            conn.begin()
+            cur.execute(
+                "INSERT INTO releases (project_id,version,status,note) "
+                "VALUES (%s,%s,'requested',%s)",
+                (int(project_id), str(version)[:64], str(note or "")[:2000]))
+            release_id = int(cur.lastrowid)
+            for item in repos or []:
+                cur.execute(
+                    "INSERT INTO release_repos (release_id,repo_id,tag,"
+                    "commit_sha,status) VALUES (%s,%s,%s,%s,'requested')",
+                    (release_id, str(item["repo_id"]), "", str(item["commit"])[:64]))
+            conn.commit()
+            return release_id
+    except Exception:
+        if conn:
+            try:
+                conn.rollback()
+            except Exception:
+                pass
+        raise
+    finally:
+        if conn:
+            conn.close()
+
+
+def update_release_result(release_id: int, status: str, repos) -> bool:
+    """回调结果：release 状态 + 各 repo tag/status 同事务更新。"""
+    conn = None
+    try:
+        conn = get_conn()
+        with conn.cursor() as cur:
+            conn.begin()
+            cur.execute("UPDATE releases SET status=%s WHERE id=%s",
+                        (str(status)[:32], int(release_id)))
+            for item in repos or []:
+                cur.execute(
+                    "UPDATE release_repos SET tag=%s,status=%s WHERE "
+                    "release_id=%s AND repo_id=%s",
+                    (str(item.get("tag") or "")[:128],
+                     str(item.get("status") or status)[:32],
+                     int(release_id), str(item.get("repo_id"))))
+            conn.commit()
+            return True
+    except Exception:
+        if conn:
+            try:
+                conn.rollback()
+            except Exception:
+                pass
+        raise
+    finally:
+        if conn:
+            conn.close()
+
