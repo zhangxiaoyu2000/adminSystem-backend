@@ -5401,3 +5401,149 @@ def approve_project_application(application_id: int, role: str,
         if conn:
             conn.close()
 
+
+# ---------------- 角色模板与项目角色（issue #134） ----------------
+
+def list_role_templates():
+    conn = None
+    try:
+        conn = get_conn()
+        with conn.cursor() as cur:
+            cur.execute(
+                "SELECT id,`key`,name,skills,`session`,model_policy,permissions "
+                "FROM role_templates ORDER BY id")
+            return cur.fetchall()
+    finally:
+        if conn:
+            conn.close()
+
+
+def get_role_template_by_key(key: str):
+    conn = None
+    try:
+        conn = get_conn()
+        with conn.cursor() as cur:
+            cur.execute(
+                "SELECT id,`key`,name,skills,`session`,model_policy,permissions "
+                "FROM role_templates WHERE `key`=%s LIMIT 1", (str(key),))
+            return cur.fetchone()
+    finally:
+        if conn:
+            conn.close()
+
+
+def create_role_template(key: str, name: str, skills_json: str,
+                         session_json: str, model_policy_json: str,
+                         permissions_json: str) -> int:
+    conn = None
+    try:
+        conn = get_conn()
+        with conn.cursor() as cur:
+            conn.begin()
+            cur.execute(
+                "INSERT INTO role_templates (`key`,name,skills,`session`,"
+                "model_policy,permissions) VALUES (%s,%s,%s,%s,%s,%s)",
+                (str(key)[:64], str(name)[:128], skills_json, session_json,
+                 model_policy_json, permissions_json))
+            template_id = int(cur.lastrowid)
+            conn.commit()
+            return template_id
+    except Exception:
+        if conn:
+            try:
+                conn.rollback()
+            except Exception:
+                pass
+        raise
+    finally:
+        if conn:
+            conn.close()
+
+
+def get_project_role_by_key(project_id: int, key: str):
+    conn = None
+    try:
+        conn = get_conn()
+        with conn.cursor() as cur:
+            cur.execute(
+                "SELECT role_id,project_id,`key`,enabled,skills,repos,`session`,"
+                "model_policy,resource FROM project_roles WHERE project_id=%s "
+                "AND `key`=%s LIMIT 1", (int(project_id), str(key)))
+            return cur.fetchone()
+    finally:
+        if conn:
+            conn.close()
+
+
+def get_project_role(role_id: int):
+    conn = None
+    try:
+        conn = get_conn()
+        with conn.cursor() as cur:
+            cur.execute(
+                "SELECT role_id,project_id,`key`,enabled,skills,repos,`session`,"
+                "model_policy,resource FROM project_roles WHERE role_id=%s LIMIT 1",
+                (int(role_id),))
+            return cur.fetchone()
+    finally:
+        if conn:
+            conn.close()
+
+
+def create_project_role(project_id: int, key: str, enabled: bool,
+                        skills_json: str, repos_json: str, session_json: str,
+                        model_policy_json: str, resource_json: str) -> int:
+    conn = None
+    try:
+        conn = get_conn()
+        with conn.cursor() as cur:
+            conn.begin()
+            cur.execute(
+                "INSERT INTO project_roles (project_id,`key`,enabled,skills,repos,"
+                "`session`,model_policy,resource) VALUES (%s,%s,%s,%s,%s,%s,%s,%s)",
+                (int(project_id), str(key)[:64], 1 if enabled else 0,
+                 skills_json, repos_json, session_json, model_policy_json,
+                 resource_json))
+            role_id = int(cur.lastrowid)
+            conn.commit()
+            return role_id
+    except Exception:
+        if conn:
+            try:
+                conn.rollback()
+            except Exception:
+                pass
+        raise
+    finally:
+        if conn:
+            conn.close()
+
+
+def update_project_role(role_id: int, fields: Dict[str, Any]) -> bool:
+    allowed = {"enabled", "skills", "repos", "session", "model_policy",
+               "resource"}
+    items = [(k, v) for k, v in (fields or {}).items() if k in allowed]
+    if not items:
+        return False
+    conn = None
+    try:
+        conn = get_conn()
+        with conn.cursor() as cur:
+            conn.begin()
+            sets = ",".join("`%s`=%%s" % k for k, _ in items)
+            cur.execute("UPDATE project_roles SET " + sets + " WHERE role_id=%s",
+                        tuple(v for _, v in items) + (int(role_id),))
+            ok = int(cur.rowcount or 0) > 0
+            conn.commit()
+            return ok
+    except Exception:
+        if conn:
+            try:
+                conn.rollback()
+            except Exception:
+                pass
+        raise
+    finally:
+        if conn:
+            conn.close()
+

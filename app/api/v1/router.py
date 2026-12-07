@@ -120,3 +120,9 @@ api_router.include_router(box_credentials.router)
 from . import platform_members  # noqa: E402
 
 api_router.include_router(platform_members.router)
+
+
+# issue #134：角色模板与项目角色（追加挂载）
+from . import platform_roles  # noqa: E402
+
+api_router.include_router(platform_roles.router)
