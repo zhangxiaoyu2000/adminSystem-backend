@@ -1,4 +1,4 @@
-# -*- coding: utf-8 -*-
+﻿# -*- coding: utf-8 -*-
 """GitHub API 代理（issue #127 / 05 §8）。
 
 - 盒子不持有 installation token：平台用 github_installations + github_app 读取 token，

@@ -8,11 +8,19 @@
 - deploy key：Ed25519 生成、公钥入库、私钥 Fernet 加密入库（只写不读）；
   吊销清空；操作写审计。私钥仅通过内部 `get_deploy_key_private` 供凭证接口使用。
 """
+import base64
+import json
 import os
+import threading
+import time
+import urllib.error
+import urllib.request
 import uuid
+from datetime import datetime, timezone
 from typing import Any, Dict, Optional
 
-from cryptography.hazmat.primitives import serialization
+from cryptography.hazmat.primitives import hashes, serialization
+from cryptography.hazmat.primitives.asymmetric import padding
 from cryptography.hazmat.primitives.asymmetric import ed25519
 
 from app.core import crypto
@@ -85,8 +93,73 @@ def private_key_pem() -> str:
     return _normalize_pem(str(_app_cfg().get("github_app_private_key") or ""))
 
 
-def installation_token(installation_id: int) -> Optional[str]:
-    """installation token 读取封装；本轮未实现 JWT 换取，未配置返回 None。"""
+class GitHubAppTokenError(Exception):
+    code = "GITHUB_UNAVAILABLE"
+
+
+_TOKEN_CACHE: Dict[int, Dict[str, Any]] = {}
+_TOKEN_LOCK = threading.Lock()
+TOKEN_REFRESH_SKEW_SEC = 60
+JWT_TTL_SEC = 540
+
+
+def _b64url(raw: bytes) -> str:
+    return base64.urlsafe_b64encode(raw).rstrip(b"=").decode("ascii")
+
+
+def _app_jwt(app_id_value: int, pem: str) -> str:
+    """生成 GitHub App JWT（RS256，iat-60s/exp+540s）。"""
+    now = int(time.time())
+    header = {"alg": "RS256", "typ": "JWT"}
+    payload = {"iat": now - 60, "exp": now + JWT_TTL_SEC,
+               "iss": str(int(app_id_value))}
+    signing = (_b64url(json.dumps(header, separators=(",", ":")).encode()) + "." +
+               _b64url(json.dumps(payload, separators=(",", ":")).encode()))
+    key = serialization.load_pem_private_key(pem.encode("utf-8"), password=None)
+    signature = key.sign(signing.encode("ascii"), padding.PKCS1v15(),
+                         hashes.SHA256())
+    return signing + "." + _b64url(signature)
+
+
+class _NoRedirect(urllib.request.HTTPRedirectHandler):
+    def redirect_request(self, req, fp, code, msg, headers, newurl):
+        return None
+
+
+_OPENER = urllib.request.build_opener(_NoRedirect)
+
+
+def _http_json(method: str, url: str, headers: Dict[str, str],
+               body: Optional[dict] = None, timeout: float = 30.0):
+    data = (json.dumps(body or {}, ensure_ascii=False).encode("utf-8")
+            if body is not None else None)
+    request = urllib.request.Request(url, data=data, headers=headers,
+                                     method=str(method).upper())
+    try:
+        with _OPENER.open(request, timeout=timeout) as resp:
+            raw = resp.read()
+            status = int(resp.status)
+    except urllib.error.HTTPError as exc:
+        status = int(exc.code)
+        raw = exc.read()
+    except Exception as exc:  # noqa: BLE001
+        raise GitHubAppTokenError("GitHub 请求失败: %s" % exc)
+    try:
+        parsed = json.loads(raw.decode("utf-8")) if raw else {}
+    except Exception:
+        parsed = {}
+    return status, (parsed if isinstance(parsed, dict) else {})
+
+
+def _expires_epoch(value: str) -> int:
+    text = str(value or "").replace("Z", "+00:00")
+    try:
+        return int(datetime.fromisoformat(text).timestamp())
+    except Exception:
+        return int(time.time()) + 3300
+
+
+def _fallback_token(installation_id: int) -> Optional[str]:
     env = os.environ.get("GITHUB_INSTALLATION_TOKEN", "").strip()
     if env:
         return env
@@ -96,6 +169,61 @@ def installation_token(installation_id: int) -> Optional[str]:
         if value:
             return str(value)
     return None
+
+
+def installation_token(installation_id: int, force: bool = False) -> Optional[str]:
+    """换取/复用 installation token；未配置 App 时回退环境变量。
+
+    - DB/环境 App ID + 私钥 → POST /app/installations/{id}/access_tokens；
+    - 缓存到过期前 60s；force=True 或 401 时刷新一次；
+    - 私钥/token 不写日志、不进入异常消息。
+    """
+    app_id_value = app_id()
+    pem = private_key_pem()
+    if not app_id_value or not pem:
+        return _fallback_token(installation_id)
+    now = int(time.time())
+    key = int(installation_id)
+    with _TOKEN_LOCK:
+        cached = _TOKEN_CACHE.get(key)
+        if cached and not force and int(cached.get("expires_at") or 0) > now +                 TOKEN_REFRESH_SKEW_SEC:
+            return str(cached.get("token") or "")
+    url = "%s/app/installations/%d/access_tokens" % (
+        os.environ.get("GITHUB_API_BASE", "https://api.github.com").rstrip("/"),
+        key)
+    last_status = 0
+    for attempt in (1, 2):
+        jwt_value = _app_jwt(app_id_value, pem)
+        status, data = _http_json("POST", url, {
+            "Authorization": "Bearer " + jwt_value,
+            "Accept": "application/vnd.github+json",
+            "X-GitHub-Api-Version": "2022-11-28",
+            "User-Agent": "adminSystem-ai-platform",
+        }, {})
+        last_status = status
+        if status in (200, 201):
+            token = str(data.get("token") or "")
+            if not token:
+                raise GitHubAppTokenError("GitHub 未返回 token")
+            expires_at = _expires_epoch(str(data.get("expires_at") or ""))
+            with _TOKEN_LOCK:
+                _TOKEN_CACHE[key] = {"token": token,
+                                     "expires_at": expires_at}
+            return token
+        if status == 401 and attempt == 1:
+            continue
+        raise GitHubAppTokenError("GitHub App 鉴权失败（HTTP %s）" % status)
+    raise GitHubAppTokenError("GitHub App 鉴权失败（HTTP %s）" % last_status)
+
+
+def invalidate_installation_token(installation_id: int) -> None:
+    with _TOKEN_LOCK:
+        _TOKEN_CACHE.pop(int(installation_id), None)
+
+
+def clear_token_cache() -> None:
+    with _TOKEN_LOCK:
+        _TOKEN_CACHE.clear()
 
 
 def _resolve_owned_repo(project_id: int, repo_ref) -> Dict[str, Any]:
