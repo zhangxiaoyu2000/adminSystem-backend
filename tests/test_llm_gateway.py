@@ -22,6 +22,12 @@ class LlmGatewayUnitTest(unittest.TestCase):
                                     "api_key": "secret"}])
         self.assertEqual(out[0]["api_key"], "******")
         self.assertNotIn("secret", str(out))
+        self.assertNotIn("api_key_present", out[0])
+
+    def test_base_url_requires_https(self):
+        with self.assertRaises(llm_gateway.LLMSettingsInvalid):
+            llm_gateway._validate_providers([
+                {"name": "p", "base_url": "http://x"}])
 
     def test_record_usage_delegates(self):
         with mock.patch.object(llm_gateway.db, "record_llm_usage",

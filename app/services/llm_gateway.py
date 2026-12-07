@@ -1,4 +1,4 @@
-# -*- coding: utf-8 -*-
+﻿# -*- coding: utf-8 -*-
 """LLM 网关设置骨架（issue #130 / contracts-api 三·平台设置）。
 
 - providers（name/base_url/api_key/models）中 api_key 只写不读：
@@ -7,6 +7,7 @@
 - 用量记录骨架写 llm_usage。
 """
 import json
+from datetime import datetime, timezone
 from typing import Any, Dict, List, Optional
 
 from app.core import crypto
@@ -48,6 +49,8 @@ def _validate_providers(items: Any) -> List[Dict[str, Any]]:
         if name in names:
             raise LLMSettingsInvalid("provider.name 重复: %s" % name)
         names.add(name)
+        if not base_url.startswith("https://"):
+            raise LLMSettingsInvalid("provider.base_url 必须为 https")
         models = item.get("models")
         if models is not None and not isinstance(models, list):
             raise LLMSettingsInvalid("provider.models 必须为数组")
@@ -55,7 +58,8 @@ def _validate_providers(items: Any) -> List[Dict[str, Any]]:
             "name": name,
             "base_url": base_url,
             "models": [str(m) for m in (models or [])],
-            "api_key": str(item.get("api_key") or ""),
+            "api_key": item.get("api_key"),
+            "api_key_present": "api_key" in item,
         })
     return result
 
@@ -63,7 +67,8 @@ def _validate_providers(items: Any) -> List[Dict[str, Any]]:
 def _public(providers: List[Dict[str, Any]]) -> List[Dict[str, Any]]:
     out = []
     for item in providers:
-        row = {k: v for k, v in item.items() if k != "api_key"}
+        row = {k: v for k, v in item.items()
+               if k not in ("api_key", "api_key_present")}
         row["api_key"] = MASK if item.get("api_key") else ""
         out.append(row)
     return out
@@ -83,37 +88,77 @@ def get_settings() -> Dict[str, Any]:
     }
 
 
+def _fmt_time(value: Any) -> Optional[str]:
+    if value is None:
+        return None
+    if isinstance(value, datetime):
+        moment = value.replace(tzinfo=timezone.utc) if value.tzinfo is None else value
+        return moment.astimezone(timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ")
+    return str(value)
+
+
 def public_settings() -> Dict[str, Any]:
     data = get_settings()
     data["providers"] = _public(data["providers"])
+    data["updated_at"] = _fmt_time(data.get("updated_at"))
     return data
 
 
 def save_settings(payload: Dict[str, Any]) -> Dict[str, Any]:
-    providers = _validate_providers(payload.get("providers"))
-    models = payload.get("models")
-    if models is not None and not isinstance(models, list):
-        raise LLMSettingsInvalid("models 必须为数组")
-    budgets = payload.get("budgets")
-    if budgets is not None and not isinstance(budgets, dict):
-        raise LLMSettingsInvalid("budgets 必须为对象")
-    policies = payload.get("policies")
-    if policies is not None and not isinstance(policies, dict):
-        raise LLMSettingsInvalid("policies 必须为对象")
-    stored = []
-    for item in providers:
-        stored.append({
-            "name": item["name"],
-            "base_url": item["base_url"],
-            "models": item["models"],
-            "api_key": crypto.encrypt_text(item["api_key"])
-            if item.get("api_key") else "",
-        })
+    """保存设置；未提交的顶层字段保留原值（partial update）。
+
+    provider.api_key 语义：
+    - 字段缺失 / "" / "******" → 保留库中已有密文；
+    - null → 显式清空；
+    - 其它非空 → 加密覆盖；
+    - 新 provider 未提供 key → ""。
+    """
+    current = get_settings()
+    existing_keys = {str(item.get("name")): (item.get("api_key") or "")
+                     for item in current.get("providers", [])}
+
+    if "providers" in payload:
+        providers = _validate_providers(payload.get("providers"))
+        stored = []
+        for item in providers:
+            name = item["name"]
+            raw_key = item.get("api_key")
+            if (not item.get("api_key_present")
+                    or raw_key in ("", MASK)):
+                encrypted = existing_keys.get(name, "")
+            elif raw_key is None:
+                encrypted = ""
+            else:
+                encrypted = crypto.encrypt_text(str(raw_key))
+            stored.append({"name": name, "base_url": item["base_url"],
+                           "models": item["models"], "api_key": encrypted})
+    else:
+        stored = current.get("providers", [])
+
+    if "models" in payload:
+        models = payload.get("models")
+        if not isinstance(models, list):
+            raise LLMSettingsInvalid("models 必须为数组")
+    else:
+        models = current.get("models", [])
+    if "budgets" in payload:
+        budgets = payload.get("budgets")
+        if not isinstance(budgets, dict):
+            raise LLMSettingsInvalid("budgets 必须为对象")
+    else:
+        budgets = current.get("budgets", {})
+    if "policies" in payload:
+        policies = payload.get("policies")
+        if not isinstance(policies, dict):
+            raise LLMSettingsInvalid("policies 必须为对象")
+    else:
+        policies = current.get("policies", {})
+
     db.save_llm_settings(
         json.dumps(stored, ensure_ascii=False),
-        json.dumps(models or [], ensure_ascii=False),
-        json.dumps(budgets or {}, ensure_ascii=False),
-        json.dumps(policies or {}, ensure_ascii=False))
+        json.dumps(models, ensure_ascii=False),
+        json.dumps(budgets, ensure_ascii=False),
+        json.dumps(policies, ensure_ascii=False))
     return public_settings()
 
 
