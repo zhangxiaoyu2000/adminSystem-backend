@@ -1671,13 +1671,18 @@ def list_cd_projects_with_summary() -> List[Dict[str, Any]]:
         with conn.cursor() as cur:
             cur.execute(
                 "SELECT p.id,p.folder_id,p.name,p.project_type,p.tech_stack,p.repo,"
-                "p.is_private,"
-                "(SELECT COUNT(*) FROM cd_hooks h WHERE h.project_id=p.id) AS hooks_count,"
+                "p.is_private,p.status,p.host_id,p.box_id,p.generation,p.visibility,"
+                "(SELECT b.state FROM boxes b WHERE b.project_id=p.id "
+                " AND b.state<>'destroyed' ORDER BY b.created_at DESC LIMIT 1) "
+                "AS box_status,"
+                "h.host_name AS host_name,h.status AS host_status,"
+                "(SELECT COUNT(*) FROM cd_hooks hk WHERE hk.project_id=p.id) AS hooks_count,"
                 "(SELECT d.status FROM cd_deployments d WHERE d.project_id=p.id "
                 "ORDER BY d.started_at DESC, d.id DESC LIMIT 1) AS last_deploy_status,"
                 "(SELECT d.started_at FROM cd_deployments d WHERE d.project_id=p.id "
                 "ORDER BY d.started_at DESC, d.id DESC LIMIT 1) AS last_deploy_at "
-                "FROM cd_projects p ORDER BY p.id"
+                "FROM cd_projects p LEFT JOIN hosts h ON h.host_id=p.host_id "
+                "ORDER BY p.id"
             )
             return cur.fetchall()
     finally:
@@ -2615,7 +2620,8 @@ def update_cd_hook_last_check(hook_id: int, last_check: Dict[str, Any]) -> bool:
 _CD_PROJECT_COLUMNS = (
     "id,folder_id,name,project_type,tech_stack,repo,is_private,"
     "repo_secret,repo_secret_enc,server_ip,ssh_port,username,"
-    "password,password_enc,sudo_password,sudo_password_enc"
+    "password,password_enc,sudo_password,sudo_password_enc,"
+    "status,host_id,box_id,generation,visibility,resource"
 )
 
 
@@ -2660,7 +2666,8 @@ def create_cd_project(folder_id: int, name: str, project_type: str,
                       repo_secret: Optional[str], server_ip: str, ssh_port: int,
                       username: str, password: Optional[str],
                       sudo_password: Optional[str],
-                      resource_json: Optional[str] = None) -> Dict[str, Any]:
+                      resource_json: Optional[str] = None,
+                      visibility: str = "private") -> Dict[str, Any]:
     """新建项目：同事务重名检查 + INSERT + 回读，返回完整行（含密文列）。
 
     重名检查与写入同一事务（InnoDB 默认 REPEATABLE READ，应用层兜底口径与
@@ -2686,14 +2693,16 @@ def create_cd_project(folder_id: int, name: str, project_type: str,
                 "INSERT INTO cd_projects "
                 "(folder_id,name,project_type,tech_stack,repo,is_private,"
                 "repo_secret,repo_secret_enc,server_ip,ssh_port,username,"
-                "password,password_enc,sudo_password,sudo_password_enc,resource) "
-                "VALUES (%s,%s,%s,%s,%s,%s,%s,%s,%s,%s,%s,%s,%s,%s,%s,%s)",
+                "password,password_enc,sudo_password,sudo_password_enc,resource,"
+                "visibility) "
+                "VALUES (%s,%s,%s,%s,%s,%s,%s,%s,%s,%s,%s,%s,%s,%s,%s,%s,%s)",
                 (int(folder_id), str(name), str(project_type), str(tech_stack),
                  str(repo), bool(is_private), repo_secret,
                  1 if repo_secret else 0, (server_ip or "")[:64],
                  int(ssh_port), (username or "")[:64], password,
                  1 if password else 0, sudo_password,
-                 1 if sudo_password else 0, resource_json),
+                 1 if sudo_password else 0, resource_json,
+                 str(visibility or "private")[:16]),
             )
             cur.execute(
                 "SELECT " + _CD_PROJECT_COLUMNS + " FROM cd_projects "
@@ -2761,6 +2770,7 @@ def update_cd_project(project_id: int, updates: Dict[str, Any]) -> Any:
         "password_enc": lambda v: int(v),
         "sudo_password": lambda v: v,
         "sudo_password_enc": lambda v: int(v),
+        "visibility": lambda v: str(v)[:16],
     }
     sets: List[str] = []
     params: List[Any] = []
@@ -3284,7 +3294,53 @@ def cleanup_audit_logs(days: int = 180) -> int:
             conn.close()
 
 
-# ---------------- host-agent mTLS CA / 注册令牌（issue #113） ----------------
+def list_audit_logs(actor: str = "", action: str = "", target_type: str = "",
+                    result: str = "", start: str = "", end: str = "",
+                    limit: int = 50, offset: int = 0
+                    ) -> Tuple[List[Dict[str, Any]], int]:
+    """审计日志筛选分页（created_at 倒序），返回 (items, total)。
+
+    actor/action/target_type 使用包含匹配；result 精确匹配；start/end 为
+    `YYYY-MM-DD HH:MM:SS` 边界（路由层已转成该格式）。全部参数化。
+    """
+    where = "WHERE 1=1"
+    params: List[Any] = []
+    if actor:
+        where += " AND actor LIKE %s"
+        params.append("%" + str(actor) + "%")
+    if action:
+        where += " AND action LIKE %s"
+        params.append("%" + str(action) + "%")
+    if target_type:
+        where += " AND target_type=%s"
+        params.append(str(target_type))
+    if result:
+        where += " AND result=%s"
+        params.append(str(result))
+    if start:
+        where += " AND created_at>=%s"
+        params.append(str(start))
+    if end:
+        where += " AND created_at<=%s"
+        params.append(str(end))
+    conn = None
+    try:
+        conn = get_conn()
+        with conn.cursor() as cur:
+            cur.execute("SELECT COUNT(*) AS n FROM audit_logs " + where,
+                        tuple(params))
+            total = int((cur.fetchone() or {}).get("n") or 0)
+            limit_i = max(1, min(int(limit or 50), 200))
+            offset_i = max(0, int(offset or 0))
+            cur.execute(
+                "SELECT id,actor,action,target_type,target_id,result,ip,detail,"
+                "created_at FROM audit_logs " + where +
+                " ORDER BY created_at DESC, id DESC LIMIT %s OFFSET %s",
+                tuple(params) + (limit_i, offset_i))
+            return cur.fetchall(), total
+    finally:
+        if conn:
+            conn.close()
 # bootstrap_token 只存 sha256；消费用原子 UPDATE（一次性 + 24h 过期）。
 # 客户端证书按序列号登记与吊销，host_ca 服务负责密码学签发/校验。
 
@@ -3460,11 +3516,85 @@ def list_project_repos(project_id: int) -> List[Dict[str, Any]]:
         conn = get_conn()
         with conn.cursor() as cur:
             cur.execute(
-                "SELECT id,repo_id,full_name,default_branch,private,"
+                "SELECT id,repo_id,full_name,default_branch,private,clone_url,"
                 "deploy_key_ref,deploy_key_public FROM project_repos WHERE project_id=%s "
                 "ORDER BY repo_id",
                 (int(project_id),))
             return cur.fetchall()
+    finally:
+        if conn:
+            conn.close()
+
+
+def upsert_project_repo(repo_id: str, project_id: int, full_name: str,
+                        default_branch: str = "main", private: bool = False,
+                        clone_url: str = "") -> None:
+    """按 (project_id, full_name) 幂等写入项目仓库。
+
+    repo_id 为确定性字符串（repo_<sha16>）；主键冲突或唯一键冲突时更新分支/
+    私有标记/克隆地址。SQL 参数化，异常向上抛由服务层兜底。
+    """
+    conn = None
+    try:
+        conn = get_conn()
+        with conn.cursor() as cur:
+            conn.begin()
+            cur.execute(
+                "INSERT INTO project_repos "
+                "(repo_id,project_id,full_name,default_branch,private,clone_url) "
+                "VALUES (%s,%s,%s,%s,%s,%s) "
+                "ON DUPLICATE KEY UPDATE repo_id=VALUES(repo_id),"
+                "project_id=VALUES(project_id),full_name=VALUES(full_name),"
+                "default_branch=VALUES(default_branch),private=VALUES(private),"
+                "clone_url=VALUES(clone_url)",
+                (str(repo_id)[:64], int(project_id), str(full_name)[:255],
+                 str(default_branch or "main")[:128], 1 if private else 0,
+                 str(clone_url or "")[:512]))
+            conn.commit()
+    except Exception:
+        if conn:
+            try:
+                conn.rollback()
+            except Exception:
+                pass
+        raise
+    finally:
+        if conn:
+            conn.close()
+
+
+def delete_project_repo(repo_pk: int) -> bool:
+    """按 project_repos.id 删除仓库，返回是否有行被删除。"""
+    conn = None
+    try:
+        conn = get_conn()
+        with conn.cursor() as cur:
+            conn.begin()
+            cur.execute("DELETE FROM project_repos WHERE id=%s", (int(repo_pk),))
+            ok = int(cur.rowcount or 0) > 0
+            conn.commit()
+            return ok
+    except Exception:
+        if conn:
+            try:
+                conn.rollback()
+            except Exception:
+                pass
+        raise
+    finally:
+        if conn:
+            conn.close()
+
+
+def list_project_ids_with_repos() -> List[int]:
+    """已登记仓库的项目 id（去重升序；GitHub App 仓库回填用）。"""
+    conn = None
+    try:
+        conn = get_conn()
+        with conn.cursor() as cur:
+            cur.execute("SELECT DISTINCT project_id FROM project_repos "
+                        "ORDER BY project_id")
+            return [int(row["project_id"]) for row in cur.fetchall() or []]
     finally:
         if conn:
             conn.close()
@@ -3623,8 +3753,10 @@ def get_host(host_id: str) -> Optional[Dict[str, Any]]:
             cur.execute(
                 "SELECT host_id,host_name,os,arch,status,agent_version,"
                 "docker_version,total_cpu_cores,used_cpu_cores,"
-                "total_memory_mb,used_memory_mb,total_disk_gb,used_disk_gb,"
-                "box_count,last_heartbeat_at FROM hosts WHERE host_id=%s LIMIT 1",
+                "total_memory_mb,used_memory_mb,reserved_memory_mb,"
+                "available_memory_mb,total_disk_gb,used_disk_gb,"
+                "available_disk_gb,box_count,last_heartbeat_at "
+                "FROM hosts WHERE host_id=%s LIMIT 1",
                 (str(host_id),))
             return cur.fetchone()
     finally:
@@ -4072,6 +4204,122 @@ def ack_event_delivery(claim_token: str, box_id: str, project_id: int,
             conn.close()
 
 
+def delete_event_subscriptions_by_box(box_id: str) -> int:
+    """删除某盒子的全部事件订阅（manifest 更新前清理旧订阅），返回删除行数。"""
+    conn = None
+    try:
+        conn = get_conn()
+        with conn.cursor() as cur:
+            conn.begin()
+            cur.execute("DELETE FROM event_subscriptions WHERE box_id=%s",
+                        (str(box_id),))
+            deleted = int(cur.rowcount or 0)
+            conn.commit()
+            return deleted
+    except Exception:
+        if conn:
+            try:
+                conn.rollback()
+            except Exception:
+                pass
+        raise
+    finally:
+        if conn:
+            conn.close()
+
+
+_EVENT_DELIVERY_COUNTS = (
+    "(SELECT COUNT(*) FROM event_deliveries d WHERE d.event_id=e.event_id) "
+    "AS delivery_total,"
+    "(SELECT COUNT(*) FROM event_deliveries d WHERE d.event_id=e.event_id "
+    " AND d.status='acked') AS delivery_acked,"
+    "(SELECT COUNT(*) FROM event_deliveries d WHERE d.event_id=e.event_id "
+    " AND d.status='claimed') AS delivery_claimed,"
+    "(SELECT COUNT(*) FROM event_deliveries d WHERE d.event_id=e.event_id "
+    " AND d.status='pending') AS delivery_pending"
+)
+
+
+def list_events(event_type: str = "", status: str = "",
+                project_id: Optional[int] = None, limit: int = 50,
+                offset: int = 0) -> Tuple[List[Dict[str, Any]], int]:
+    """事件中心列表（occurred_at 倒序），返回 (items, total)。
+
+    type 精确匹配；status 针对投递状态（存在任意一条该状态 delivery 即命中）；
+    project_id 可选。投递计数通过相关子查询返回，不放大事件行。
+    """
+    where = "WHERE 1=1"
+    params: List[Any] = []
+    if event_type:
+        where += " AND e.type=%s"
+        params.append(str(event_type))
+    if project_id is not None:
+        where += " AND e.project_id=%s"
+        params.append(int(project_id))
+    if status:
+        where += (" AND EXISTS (SELECT 1 FROM event_deliveries d "
+                  "WHERE d.event_id=e.event_id AND d.status=%s)")
+        params.append(str(status))
+    conn = None
+    try:
+        conn = get_conn()
+        with conn.cursor() as cur:
+            cur.execute("SELECT COUNT(*) AS n FROM events e " + where,
+                        tuple(params))
+            total = int((cur.fetchone() or {}).get("n") or 0)
+            limit_i = max(1, min(int(limit or 50), 200))
+            offset_i = max(0, int(offset or 0))
+            cur.execute(
+                "SELECT e.event_id,e.event_code,e.namespace,e.type,e.project_id,"
+                "e.repo_id,e.repo_full_name,e.resource_kind,e.resource_number,"
+                "e.occurred_at,e.payload,e.created_at," + _EVENT_DELIVERY_COUNTS +
+                " FROM events e " + where +
+                " ORDER BY e.occurred_at DESC, e.created_at DESC LIMIT %s OFFSET %s",
+                tuple(params) + (limit_i, offset_i))
+            return cur.fetchall(), total
+    finally:
+        if conn:
+            conn.close()
+
+
+def get_event(event_id: str) -> Optional[Dict[str, Any]]:
+    """单条事件（含投递计数），不存在返回 None。"""
+    conn = None
+    try:
+        conn = get_conn()
+        with conn.cursor() as cur:
+            cur.execute(
+                "SELECT e.event_id,e.event_code,e.namespace,e.type,e.project_id,"
+                "e.repo_id,e.repo_full_name,e.resource_kind,e.resource_number,"
+                "e.occurred_at,e.payload,e.created_at," + _EVENT_DELIVERY_COUNTS +
+                " FROM events e WHERE e.event_id=%s LIMIT 1",
+                (str(event_id),))
+            return cur.fetchone()
+    finally:
+        if conn:
+            conn.close()
+
+
+def list_event_deliveries(event_id: str) -> List[Dict[str, Any]]:
+    """某事件的投递列表（含订阅角色/仓库/盒子）。claim_token 不回传。"""
+    conn = None
+    try:
+        conn = get_conn()
+        with conn.cursor() as cur:
+            cur.execute(
+                "SELECT d.id,d.event_id,d.subscription_id,d.box_id,d.status,"
+                "d.lease_until,d.created_at,d.claimed_at,d.acked_at,"
+                "s.role,s.repo_id,s.project_id "
+                "FROM event_deliveries d "
+                "LEFT JOIN event_subscriptions s "
+                "ON s.subscription_id=d.subscription_id "
+                "WHERE d.event_id=%s ORDER BY d.id", (str(event_id),))
+            return cur.fetchall()
+    finally:
+        if conn:
+            conn.close()
+
+
 # ---------------- 主机管理平台 API（issue #121） ----------------
 
 def list_hosts() -> List[Dict[str, Any]]:
@@ -4093,8 +4341,16 @@ def list_hosts() -> List[Dict[str, Any]]:
             conn.close()
 
 
-def list_boxes_by_host(host_id: str) -> List[Dict[str, Any]]:
-    """某主机上的盒子（id 升序）。"""
+def list_boxes_by_host(host_id: str, include_destroyed: bool = False
+                       ) -> List[Dict[str, Any]]:
+    """某主机上的盒子（id 升序）。
+
+    默认排除 destroyed（详情“运行中盒子”与列表 box_count 同口径）；
+    include_destroyed=True 时返回全部，供历史盒子折叠区使用。
+    """
+    where = "host_id=%s"
+    if not include_destroyed:
+        where += " AND state<>'destroyed'"
     conn = None
     try:
         conn = get_conn()
@@ -4102,7 +4358,7 @@ def list_boxes_by_host(host_id: str) -> List[Dict[str, Any]]:
             cur.execute(
                 "SELECT box_id,project_id,host_id,state,generation,memory_mb,"
                 "cpu_cores,disk_gb,last_heartbeat_at FROM boxes "
-                "WHERE host_id=%s ORDER BY box_id", (str(host_id),))
+                "WHERE " + where + " ORDER BY box_id", (str(host_id),))
             return cur.fetchall()
     finally:
         if conn:
@@ -4514,6 +4770,30 @@ def update_cd_project_runtime(project_id: int, status: str, host_id,
                 (str(status)[:32], str(host_id)[:64] if host_id else None,
                  str(box_id)[:64] if box_id else None, int(generation),
                  int(project_id)))
+            ok = int(cur.rowcount or 0) > 0
+            conn.commit()
+            return ok
+    except Exception:
+        if conn:
+            try:
+                conn.rollback()
+            except Exception:
+                pass
+        raise
+    finally:
+        if conn:
+            conn.close()
+
+
+def update_cd_project_status(project_id: int, status: str) -> bool:
+    """仅更新项目状态（不写 host/box/generation；建盒失败且未落盒子行时用）。"""
+    conn = None
+    try:
+        conn = get_conn()
+        with conn.cursor() as cur:
+            conn.begin()
+            cur.execute("UPDATE cd_projects SET status=%s WHERE id=%s",
+                        (str(status)[:32], int(project_id)))
             ok = int(cur.rowcount or 0) > 0
             conn.commit()
             return ok
@@ -4985,6 +5265,106 @@ def get_project_member(project_id: int, user_id: int) -> Optional[Dict[str, Any]
             conn.close()
 
 
+def update_project_member_role(project_id: int, user_id: int, role: str) -> bool:
+    """事务内更新成员角色；不存在返回 False，降级最后 owner 抛 ValueError。
+
+    先对成员行加 FOR UPDATE，再锁同项目 owner 行，避免并发同时降级。
+    """
+    conn = None
+    try:
+        conn = get_conn()
+        with conn.cursor() as cur:
+            conn.begin()
+            cur.execute(
+                "SELECT user_id,role FROM project_members "
+                "WHERE project_id=%s AND user_id=%s FOR UPDATE",
+                (int(project_id), int(user_id)))
+            row = cur.fetchone()
+            if not row:
+                conn.rollback()
+                return False
+            if str(row.get("role")) == "owner" and str(role) != "owner":
+                cur.execute(
+                    "SELECT user_id FROM project_members "
+                    "WHERE project_id=%s AND role='owner' FOR UPDATE",
+                    (int(project_id),))
+                owners = cur.fetchall() or []
+                if len(owners) <= 1:
+                    conn.rollback()
+                    raise ValueError("项目至少保留一个 owner，不能降级最后一个 owner")
+            cur.execute(
+                "UPDATE project_members SET role=%s "
+                "WHERE project_id=%s AND user_id=%s",
+                (str(role)[:16], int(project_id), int(user_id)))
+            conn.commit()
+            return True
+    except ValueError:
+        if conn:
+            try:
+                conn.rollback()
+            except Exception:
+                pass
+        raise
+    except Exception:
+        if conn:
+            try:
+                conn.rollback()
+            except Exception:
+                pass
+        raise
+    finally:
+        if conn:
+            conn.close()
+
+
+def remove_project_member(project_id: int, user_id: int) -> bool:
+    """事务内移除成员；不存在返回 False，删除最后 owner 抛 ValueError。"""
+    conn = None
+    try:
+        conn = get_conn()
+        with conn.cursor() as cur:
+            conn.begin()
+            cur.execute(
+                "SELECT user_id,role FROM project_members "
+                "WHERE project_id=%s AND user_id=%s FOR UPDATE",
+                (int(project_id), int(user_id)))
+            row = cur.fetchone()
+            if not row:
+                conn.rollback()
+                return False
+            if str(row.get("role")) == "owner":
+                cur.execute(
+                    "SELECT user_id FROM project_members "
+                    "WHERE project_id=%s AND role='owner' FOR UPDATE",
+                    (int(project_id),))
+                owners = cur.fetchall() or []
+                if len(owners) <= 1:
+                    conn.rollback()
+                    raise ValueError("项目至少保留一个 owner，不能移除最后一个 owner")
+            cur.execute(
+                "DELETE FROM project_members WHERE project_id=%s AND user_id=%s",
+                (int(project_id), int(user_id)))
+            conn.commit()
+            return True
+    except ValueError:
+        if conn:
+            try:
+                conn.rollback()
+            except Exception:
+                pass
+        raise
+    except Exception:
+        if conn:
+            try:
+                conn.rollback()
+            except Exception:
+                pass
+        raise
+    finally:
+        if conn:
+            conn.close()
+
+
 def list_issue_snapshots(repo_key: str, state: str = "", limit: int = 50,
                          offset: int = 0):
     conn = None
@@ -5135,6 +5515,22 @@ def get_open_ai_chat_by_project(project_id: int) -> Optional[Dict[str, Any]]:
                 "WHERE project_id=%s AND status='open' ORDER BY id DESC LIMIT 1",
                 (int(project_id),))
             return cur.fetchone()
+    finally:
+        if conn:
+            conn.close()
+
+
+def list_open_ai_chats_by_project(project_id: int) -> List[Dict[str, Any]]:
+    """项目全部 open 会话（盒子上线/manifest applied 后重发 chat.open 用）。"""
+    conn = None
+    try:
+        conn = get_conn()
+        with conn.cursor() as cur:
+            cur.execute(
+                "SELECT id,user_id,project_id,status FROM ai_chat_sessions "
+                "WHERE project_id=%s AND status='open' ORDER BY id",
+                (int(project_id),))
+            return cur.fetchall()
     finally:
         if conn:
             conn.close()

@@ -9,6 +9,7 @@
 """
 import asyncio
 import logging
+import threading
 
 from fastapi import APIRouter, WebSocket, WebSocketDisconnect
 
@@ -116,6 +117,12 @@ async def box_ws(websocket: WebSocket):
             return
         else:
             await websocket.send_json(box_channel.manifest_frame(manifest))
+            project_id = int((hello.get("payload") or {}).get("project_id")
+                             or claims.get("project_id") or 0)
+            if project_id:
+                threading.Thread(target=box_channel.resume_open_chats,
+                                 args=(box_id, project_id),
+                                 daemon=True).start()
 
         while True:
             incoming = await websocket.receive_json()

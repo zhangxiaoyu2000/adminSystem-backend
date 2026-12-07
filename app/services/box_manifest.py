@@ -112,6 +112,51 @@ def _now_rfc3339() -> str:
     return datetime.now(timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ")
 
 
+SUBSCRIPTION_TYPES = {
+    "requirement_analyst": ["platform.chat.*"],
+    "frontend_dev": ["github.issue.created", "github.issue.reopened",
+                     "github.pr.merged", "github.pr.closed"],
+    "backend_dev": ["github.issue.created", "github.issue.reopened",
+                    "github.pr.merged", "github.pr.closed"],
+    "code_reviewer": ["github.pr.opened", "github.pr.synchronize",
+                      "github.pr.reopened"],
+    "release_manager": ["platform.release.*"],
+}
+
+
+def _subscriptions(roles: List[Dict[str, Any]],
+                   repo_ids_by_name: Optional[Dict[str, int]] = None
+                   ) -> List[Dict[str, Any]]:
+    """按启用角色/仓库生成稳定订阅：`<role>:<repo_id|all>`（05 §3.4）。
+
+    repo_id 必须是 project_repos.id 整数或 None（05 §3.4 / 盒子契约），
+    不得使用 repo_xxx 字符串。
+    """
+    out: List[Dict[str, Any]] = []
+    for role in roles or []:
+        if not role.get("enabled"):
+            continue
+        role_key = str(role.get("key") or "")
+        if not role_key:
+            continue
+        refs = role.get("repos") if isinstance(role.get("repos"), list) else []
+        for ref in (refs or [None]):
+            repo_id: Optional[int] = None
+            if ref not in (None, ""):
+                repo_id = (repo_ids_by_name or {}).get(str(ref))
+                if repo_id is None:
+                    # 无法解析的仓库引用不生成订阅，避免错误扩大订阅范围
+                    continue
+            out.append({
+                "subscription_id": "%s:%s" % (
+                    role_key, repo_id if repo_id is not None else "all"),
+                "role": role_key,
+                "repo_id": repo_id,
+                "types": list(SUBSCRIPTION_TYPES.get(role_key, ["*"])),
+            })
+    return out
+
+
 def build_manifest(project_id: int, box_id: str,
                    contract_version: str = CONTRACT_VERSION,
                    resource_profile: Optional[Dict[str, Any]] = None,
@@ -129,22 +174,47 @@ def build_manifest(project_id: int, box_id: str,
     if version is None:
         version = int(db.get_latest_box_manifest_version(box_id) or 0) + 1
 
-    roles = [{
-        "key": r.get("key") or "",
-        "enabled": bool(r.get("enabled")),
-        "skills": _parse_json(r.get("skills"), []),
-        "repos": _parse_json(r.get("repos"), []),
-        "session": _parse_json(r.get("session"), ""),
-        "model_policy": _parse_json(r.get("model_policy"), ""),
-        "resource": _parse_json(r.get("resource"), {}),
-    } for r in roles_rows]
+    # manifest 契约（05 §3.2/§3.4）：repos[].repo_id 为 project_repos.id 整数；
+    # roles[].repos 用仓库全名；subscriptions[].repo_id 用整数主键或 null。
+    repo_full_by_ref: Dict[str, str] = {}
+    repo_pk_by_full: Dict[str, int] = {}
+    for row in repo_rows:
+        pk = int(row.get("id") or 0)
+        full_name = str(row.get("full_name") or "")
+        if pk <= 0:
+            continue
+        if full_name:
+            repo_pk_by_full[full_name] = pk
+            repo_full_by_ref[full_name] = full_name
+        for ref in (row.get("id"), row.get("repo_id")):
+            if ref not in (None, ""):
+                if full_name:
+                    repo_full_by_ref[str(ref)] = full_name
+
+    roles = []
+    for row in roles_rows:
+        role_repos = _parse_json(row.get("repos"), [])
+        if isinstance(role_repos, list):
+            role_repos = [repo_full_by_ref.get(str(ref), str(ref))
+                          for ref in role_repos if ref not in (None, "")]
+        else:
+            role_repos = []
+        roles.append({
+            "key": row.get("key") or "",
+            "enabled": bool(row.get("enabled")),
+            "skills": _parse_json(row.get("skills"), []),
+            "repos": role_repos,
+            "session": _parse_json(row.get("session"), ""),
+            "model_policy": _parse_json(row.get("model_policy"), ""),
+            "resource": _parse_json(row.get("resource"), {}),
+        })
     repos = [{
         "repo_id": int(r.get("id") or 0),
         "full_name": r.get("full_name") or "",
         "default_branch": r.get("default_branch") or "main",
         "deploy_key_ref": r.get("deploy_key_ref") or "",
         "private": bool(r.get("private")),
-    } for r in repo_rows]
+    } for r in repo_rows if int(r.get("id") or 0) > 0]
 
     return {
         "project_id": int(project_id),
@@ -153,7 +223,8 @@ def build_manifest(project_id: int, box_id: str,
         "contract_version": str(contract_version or CONTRACT_VERSION),
         "roles": roles,
         "repos": repos,
-        "subscriptions": list(subscriptions or []),
+        "subscriptions": list(subscriptions) if subscriptions
+        else _subscriptions(roles, repo_pk_by_full),
         "model_policy": dict(model_policy or {}),
         "resource_profile": dict(resource_profile or {}),
         "issued_at": _now_rfc3339(),

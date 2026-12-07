@@ -133,16 +133,27 @@ async def create_ai_chat(request: Request, payload: AiChatCreateRequest,
             logger.warning("[ai-chat] release project lock failed: %s", lock_name)
     if not row:
         raise HTTPException(status_code=500, detail="会话创建失败")
-    # 向盒子下发 chat.open（05 §4.6）；失败不阻断创建，仅记日志
+    # 向盒子下发 chat.open（05 §4.6）：先检查盒子在线与 requirement_analyst 启用；
+    # 不满足时只记日志，等 box.hello / manifest_ack(applied) 后统一重发，不阻断创建。
     try:
         box = await db.async_call(db.get_box_by_project, project_id)
-        if box:
+        box_state = str((box or {}).get("state") or "")
+        role = await db.async_call(db.get_project_role_by_key,
+                                   project_id, "requirement_analyst")
+        role_enabled = bool((role or {}).get("enabled"))
+        if not box or box_state != "running":
+            logger.warning("[ai-chat %s] AI Box 未就绪（state=%s），等待盒子上线后重试",
+                           row["id"], box_state or "none")
+        elif not role_enabled:
+            logger.warning("[ai-chat %s] 需求分析角色未启用，等待角色/ manifest 生效后重试",
+                           row["id"])
+        else:
             await asyncio.to_thread(
                 box_channel.HUB.request, box["box_id"], "chat.open",
                 {"chat_id": int(row["id"]), "project_id": project_id,
                  "created_by": uid}, None, 30.0)
     except Exception as exc:  # noqa: BLE001
-        logger.warning("[ai-chat %s] chat.open 下发失败（不阻断创建）: %s",
+        logger.warning("[ai-chat %s] chat.open 下发失败（会随盒子 hello/manifest 重试）: %s",
                        row["id"], exc)
     return {
         "id": int(row["id"]),

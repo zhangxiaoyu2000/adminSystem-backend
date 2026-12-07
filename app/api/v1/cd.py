@@ -22,7 +22,8 @@ from app.api.deps import check_rate_limit
 from app.core import crypto
 from app.core.security import get_client_ip, require_permission
 from app.db import database as db
-from app.services import audit, box_lifecycle, host_scheduler
+from app.services import (audit, box_lifecycle, host_scheduler, project_defaults,
+                          project_state, repo_sync)
 from app.models.schemas import (
     CdDeleteResponse, CdFolderCreateRequest, CdFolderOut, CdFolderUpdateRequest,
     CdProjectCreateRequest, CdProjectItem, CdProjectOut, CdProjectUpdateRequest,
@@ -91,6 +92,7 @@ def _build_folder_tree(rows: List[Dict[str, Any]]) -> List[Dict[str, Any]]:
 
 def _cd_project_item(row: Dict[str, Any]) -> Dict[str, Any]:
     """cd_projects 聚合行 → 契约出参（summary: hooks_count/last_deploy_status/last_deploy_at）。"""
+    box_status = row.get("box_status") or "none"
     return {
         "id": int(row["id"]),
         "folder_id": row.get("folder_id"),
@@ -99,6 +101,12 @@ def _cd_project_item(row: Dict[str, Any]) -> Dict[str, Any]:
         "tech_stack": _parse_json_column(row.get("tech_stack")),
         "repo": _parse_json_column(row.get("repo")),
         "is_private": bool(row.get("is_private")),
+        "status": project_state.effective_status(
+            {"status": row.get("status")}, {"state": box_status}),
+        "box_status": box_status,
+        "host_id": row.get("host_id") or "",
+        "host_name": row.get("host_name") or "",
+        "visibility": row.get("visibility") or "private",
         "summary": {
             "hooks_count": int(row.get("hooks_count") or 0),
             "last_deploy_status": row.get("last_deploy_status"),
@@ -281,9 +289,26 @@ def _cd_project_out(row: Dict[str, Any]) -> Dict[str, Any]:
     """cd_projects 行（含密文列）→ 契约出参。
 
     脱敏口径：repo_secret 一律 "******"（未配置密钥为空串）；password/
-    sudo_password 为敏感字段不在出参；server.id 取项目行 id（server 信息
-    内嵌于项目行，无独立表）。tech_stack/repo JSON 列解析在 _parse_json_column。
+    sudo_password 为敏感字段不在出参；server 为空（未配置 SSH 部署）时返回
+    null；server.id 取项目行 id（server 信息内嵌于项目行，无独立表）。
+    tech_stack/repo JSON 列解析在 _parse_json_column。
     """
+    has_server = bool(row.get("server_ip") or row.get("username"))
+    server = None
+    if has_server:
+        server = {
+            "id": int(row["id"]),
+            "ip": row.get("server_ip") or "",
+            "ssh_port": int(row.get("ssh_port") or 0),
+            "username": row.get("username") or "",
+        }
+    box_status = "none"
+    try:
+        if row.get("box_id"):
+            box = db.get_box(str(row.get("box_id")))
+            box_status = str((box or {}).get("state") or "none")
+    except Exception:
+        pass
     return {
         "id": int(row["id"]),
         "name": row.get("name") or "",
@@ -293,12 +318,14 @@ def _cd_project_out(row: Dict[str, Any]) -> Dict[str, Any]:
         "repo": _parse_json_column(row.get("repo")),
         "is_private": bool(row.get("is_private")),
         "repo_secret": "******" if row.get("repo_secret") else "",
-        "server": {
-            "id": int(row["id"]),
-            "ip": row.get("server_ip") or "",
-            "ssh_port": int(row.get("ssh_port") or 0),
-            "username": row.get("username") or "",
-        },
+        "server": server,
+        "status": row.get("status") or "running",
+        "visibility": row.get("visibility") or "private",
+        "host_id": row.get("host_id") or "",
+        "box_id": row.get("box_id") or "",
+        "box_status": box_status,
+        "generation": int(row.get("generation") or 0),
+        "resource": _parse_json_column(row.get("resource")),
     }
 
 
@@ -313,12 +340,12 @@ async def create_cd_project(request: Request, payload: CdProjectCreateRequest,
     check_rate_limit(request)
 
     # 1) 必填校验（缺失字段 → 中文 400，而非 Pydantic 422）
+    # server 改为可选（P1-02）：不填 SSH 信息时创建纯 AI 项目，自动调度盒子。
     submitted = set(payload.model_fields_set or [])
     required = {
         "name": "项目名称 name", "folder_id": "所属文件夹 folder_id",
         "project_type": "项目类型 project_type", "tech_stack": "技术栈 tech_stack",
         "repo": "代码仓库 repo", "is_private": "是否私有 is_private",
-        "server": "目标服务器 server",
     }
     for field, label in required.items():
         if field not in submitted:
@@ -347,25 +374,35 @@ async def create_cd_project(request: Request, payload: CdProjectCreateRequest,
         raise HTTPException(status_code=400,
                             detail="私有项目必须提供仓库访问密钥 repo_secret")
 
-    # 3) server 对象校验：ip（IPv4/域名）/ssh_port（1~65535）/username/password 必填
+    # 3) server 对象校验（可选）：填写时保持原有 ip/ssh_port/username/password 校验
     srv = payload.server
-    ip = str(srv.ip or "").strip()
-    ip_err = _validate_server_ip(ip)
-    if ip_err:
-        raise HTTPException(status_code=400, detail=ip_err)
-    if srv.ssh_port is None:
-        raise HTTPException(status_code=400, detail="server.ssh_port 必填")
-    ssh_port = int(srv.ssh_port)
-    if not 1 <= ssh_port <= 65535:
+    if srv is not None:
+        ip = str(srv.ip or "").strip()
+        ip_err = _validate_server_ip(ip)
+        if ip_err:
+            raise HTTPException(status_code=400, detail=ip_err)
+        if srv.ssh_port is None:
+            raise HTTPException(status_code=400, detail="server.ssh_port 必填")
+        ssh_port = int(srv.ssh_port)
+        if not 1 <= ssh_port <= 65535:
+            raise HTTPException(status_code=400,
+                                detail="server.ssh_port 须为 1~65535 范围内的整数")
+        username = str(srv.username or "").strip()
+        if not username:
+            raise HTTPException(status_code=400, detail="server.username 不能为空")
+        password = srv.password or ""
+        if not password:
+            raise HTTPException(status_code=400, detail="server.password 必填")
+        sudo_password = srv.sudo_password or ""
+    else:
+        ip, ssh_port, username = "", 22, ""
+        password = sudo_password = ""
+
+    # 3.1) 可见性（P1-02）：private|team|public，缺省 private
+    visibility = str(payload.visibility or "private")
+    if visibility not in ("private", "team", "public"):
         raise HTTPException(status_code=400,
-                            detail="server.ssh_port 须为 1~65535 范围内的整数")
-    username = str(srv.username or "").strip()
-    if not username:
-        raise HTTPException(status_code=400, detail="server.username 不能为空")
-    password = srv.password or ""
-    if not password:
-        raise HTTPException(status_code=400, detail="server.password 必填")
-    sudo_password = srv.sudo_password or ""
+                            detail="visibility 必须为 private|team|public")
 
     # 4) 同父重名预检（创建函数内同事务再兜底一次）
     dup = await db.async_call(db.get_cd_project_by_name, name, folder_id)
@@ -396,10 +433,11 @@ async def create_cd_project(request: Request, payload: CdProjectCreateRequest,
             json.dumps(payload.repo, ensure_ascii=False), is_private,
             crypto.encrypt_text(repo_secret) if repo_secret else None,
             ip, ssh_port, username,
-            crypto.encrypt_text(password),
+            crypto.encrypt_text(password) if password else None,
             crypto.encrypt_text(sudo_password) if sudo_password else None,
             json.dumps({"memory_mb": memory_mb, "cpu_cores": cpu_cores,
-                        "disk_gb": disk_gb}, ensure_ascii=False))
+                        "disk_gb": disk_gb}, ensure_ascii=False),
+            visibility)
     except ValueError as e:
         raise HTTPException(status_code=400, detail=str(e))
     except Exception as e:
@@ -414,6 +452,16 @@ async def create_cd_project(request: Request, payload: CdProjectCreateRequest,
             db.add_project_member(project_id, int(uid), "owner")
     except Exception:  # noqa: BLE001
         logger.exception("add project owner failed: project=%s", project_id)
+    # P0-02：按角色模板生成默认项目角色（盒子 manifest roles 来源）
+    try:
+        project_defaults.ensure_default_roles(project_id)
+    except Exception:  # noqa: BLE001
+        logger.exception("ensure default roles failed: project=%s", project_id)
+    # P0-03：repo JSON 同步到 project_repos（Issue/PR/发版依赖）
+    try:
+        repo_sync.sync_project_repos(project_id, payload.repo, is_private)
+    except Exception:  # noqa: BLE001
+        logger.exception("sync project repos failed: project=%s", project_id)
     # 先做一次快速资源预占/释放：无可用主机立即 503（不进入长建盒流程）
     try:
         probe = await asyncio.to_thread(
@@ -442,7 +490,10 @@ async def create_cd_project(request: Request, payload: CdProjectCreateRequest,
             logger.exception("async box create failed: project=%s", project_id)
 
     threading.Thread(target=_build_box_bg, daemon=True).start()
-    return _cd_project_out(row)
+    result = _cd_project_out(row)
+    result["status"] = "provisioning"
+    result["visibility"] = visibility
+    return result
 
 
 @router.put("/v1/cd/projects/{project_id}", response_model=CdProjectOut, tags=["cd"])
@@ -498,6 +549,12 @@ async def update_cd_project(request: Request, project_id: int,
         updates["repo"] = json.dumps(payload.repo, ensure_ascii=False)
     if "is_private" in submitted:
         updates["is_private"] = bool(payload.is_private)
+    if "visibility" in submitted:
+        visibility = str(payload.visibility or "private")
+        if visibility not in ("private", "team", "public"):
+            raise HTTPException(status_code=400,
+                                detail="visibility 必须为 private|team|public")
+        updates["visibility"] = visibility
 
     # 5) 敏感字段：提交非空才改（空值/缺失=保留原密文），Fernet 重新加密并置密文标记
     if "repo_secret" in submitted and (payload.repo_secret or ""):
@@ -554,6 +611,15 @@ async def update_cd_project(request: Request, project_id: int,
         raise HTTPException(status_code=404, detail="项目不存在")
     if not isinstance(result, dict):
         raise HTTPException(status_code=500, detail="更新项目失败，请稍后重试")
+    if "repo" in submitted or "is_private" in submitted:
+        try:
+            repo_value = (payload.repo if "repo" in submitted
+                          else _parse_json_column(result.get("repo")))
+            repo_sync.sync_project_repos(
+                int(project_id), repo_value,
+                bool(result.get("is_private")))
+        except Exception:  # noqa: BLE001
+            logger.exception("sync project repos failed: project=%s", project_id)
     return _cd_project_out(result)
 
 

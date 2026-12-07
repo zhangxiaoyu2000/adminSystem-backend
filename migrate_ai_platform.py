@@ -350,29 +350,11 @@ def _parse_repo(raw):
 
 
 def _extract_full_name(repo):
-    """从 repo JSON 提取 owner/repo（优先 full_name，其次 url/origin）。"""
+    """从 repo JSON 提取 owner/repo（复用 repo_sync 归一化，非法值返回空串）。"""
     if not isinstance(repo, dict):
         return ""
-    direct = repo.get("full_name") or repo.get("fullName")
-    if isinstance(direct, str) and "/" in direct:
-        return direct.strip().strip("/")
-    for key in ("url", "origin", "clone_url", "html_url", "git_url", "repo"):
-        value = repo.get(key)
-        if not isinstance(value, str) or not value.strip():
-            continue
-        text = value.strip()
-        if text.startswith("git@") and ":" in text:
-            text = text.split(":", 1)[1]
-        elif "://" in text:
-            parts = text.split("://", 1)[1].split("/", 1)
-            text = parts[1] if len(parts) > 1 else ""
-        text = text.strip("/")
-        if text.endswith(".git"):
-            text = text[:-4]
-        if "/" in text:
-            owner, name = text.split("/", 1)
-            return "%s/%s" % (owner, name.split("/")[0])
-    return ""
+    from app.services.repo_sync import normalize_full_name
+    return normalize_full_name(repo)
 
 
 def _repo_id(project_id, full_name):
@@ -391,6 +373,8 @@ def _backfill_project_repos(cur):
         full_name = _extract_full_name(repo) if repo else ""
         if not full_name:
             skipped += 1
+            print("[warn] skip invalid repo: project=%s value=%r"
+                  % (row.get("id"), row.get("repo")))
             continue
         branch = (repo.get("default_branch") or repo.get("branch")
                   or "main") if repo else "main"

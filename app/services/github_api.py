@@ -171,6 +171,26 @@ def create_pull(repo: Dict[str, Any], payload: Dict[str, Any]) -> Dict[str, Any]
             "base": base.get("ref") or ""}
 
 
+def _list_paged(repo: Dict[str, Any], path: str, state: str = "all",
+                per_page: int = 100) -> list:
+    """拉取列表接口（当前只取第一页，足够手工补偿同步验收）。"""
+    data = _call(repo, "GET", path,
+                 params={"state": state or "all", "per_page": int(per_page)})
+    if isinstance(data.get("data"), list):
+        return data["data"]
+    return data if isinstance(data, list) else []
+
+
+def list_issues(repo: Dict[str, Any], state: str = "all") -> list:
+    """列出仓库 issues（GitHub 的 /issues 同时包含 PR，调用方需过滤 pull_request）。"""
+    return _list_paged(repo, _repo_path(repo) + "/issues", state)
+
+
+def list_pulls(repo: Dict[str, Any], state: str = "all") -> list:
+    """列出仓库 pull requests。"""
+    return _list_paged(repo, _repo_path(repo) + "/pulls", state)
+
+
 def _checks(repo: Dict[str, Any], sha: str) -> list:
     if not sha:
         return []

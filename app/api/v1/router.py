@@ -138,3 +138,10 @@ api_router.include_router(platform_skills.router)
 from . import platform_releases  # noqa: E402
 
 api_router.include_router(platform_releases.router)
+
+
+# P1-07：审计日志/事件中心查询（追加挂载）
+from . import platform_audit, platform_events  # noqa: E402
+
+api_router.include_router(platform_audit.router)
+api_router.include_router(platform_events.router)
