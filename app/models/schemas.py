@@ -219,6 +219,11 @@ class CdProjectItem(BaseModel):
     tech_stack: Any = {}
     repo: Any = {}
     is_private: bool
+    status: str = "offline"
+    box_status: str = "none"
+    host_id: str = ""
+    host_name: str = ""
+    visibility: str = "private"
     summary: CdProjectSummary
 
 
@@ -404,7 +409,8 @@ class CdServerOut(BaseModel):
 
 class CdProjectOut(BaseModel):
     # POST/PUT /cd/projects 出参契约；repo_secret 落库为密文，出参一律 "******"
-    # 脱敏（未配置密钥时为空串），password/sudo_password 不在出参
+    # 脱敏（未配置密钥时为空串），password/sudo_password 不在出参；
+    # server 可选（未配置 SSH 部署时 null）；status/visibility/host/box 为增量字段
     id: int
     name: str
     folder_id: int
@@ -413,12 +419,19 @@ class CdProjectOut(BaseModel):
     repo: Any = {}
     is_private: bool
     repo_secret: str = ""
-    server: CdServerOut
+    server: Optional[CdServerOut] = None
+    status: str = "running"
+    visibility: str = "private"
+    host_id: str = ""
+    box_id: str = ""
+    box_status: str = "none"
+    generation: int = 0
+    resource: Any = {}
 
 
 class CdProjectCreateRequest(BaseModel):
     # POST /cd/projects 入参契约：name/folder_id/project_type/tech_stack/repo/
-    # is_private/server 必填，repo_secret 仅 is_private=true 时必填；
+    # is_private 必填，repo_secret 仅 is_private=true 时必填；server 可选；
     # 字段均可选由路由层经 model_fields_set 做必填校验（中文 400 而非 422）
     name: Optional[str] = None
     folder_id: Optional[int] = None
@@ -431,6 +444,8 @@ class CdProjectCreateRequest(BaseModel):
     # issue #122：可选调度目标与资源；创建成功后自动建盒
     host_id: Optional[str] = None
     resource: Optional[Dict[str, Any]] = None
+    # P1-02：项目可见性 private|team|public
+    visibility: Optional[str] = None
 
 
 class CdProjectUpdateRequest(BaseModel):
@@ -445,6 +460,7 @@ class CdProjectUpdateRequest(BaseModel):
     is_private: Optional[bool] = None
     repo_secret: Optional[str] = None
     server: Optional[CdServerSpec] = None
+    visibility: Optional[str] = None
 
 
 # ---------------- ai-collab：进度查询与项目聚合（issue #67） ----------------
@@ -752,6 +768,19 @@ class LLMCompletionRequest(BaseModel):
 
 
 # ---------------- 项目成员/申请（issue #133） ----------------
+
+class ProjectMemberRoleRequest(BaseModel):
+    """PATCH 成员角色请求（P1-03）。"""
+    role: Optional[str] = None
+
+
+class ProjectRepoRequest(BaseModel):
+    """项目仓库写接口请求（P0-03）。"""
+    full_name: Optional[str] = None
+    default_branch: Optional[str] = None
+    private: Optional[bool] = None
+    clone_url: Optional[str] = None
+
 
 class ProjectApplicationRequest(BaseModel):
     reason: Optional[str] = None

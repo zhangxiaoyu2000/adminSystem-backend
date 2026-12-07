@@ -348,6 +348,31 @@ class BoxChannelHub:
             self._manifest_ack[str(box_id)] = dict(payload)
         logger.info("box.manifest_ack: %s v%s %s", box_id,
                     payload.get("manifest_version"), status)
+        if status == "applied":
+            self._apply_manifest_subscriptions(box_id)
+            box = db.get_box(box_id) or {}
+            project_id = int((self.latest_manifest(box_id) or {}).get("project_id")
+                             or box.get("project_id") or 0)
+            if project_id:
+                threading.Thread(target=resume_open_chats,
+                                 args=(box_id, project_id),
+                                 daemon=True).start()
+
+    def _apply_manifest_subscriptions(self, box_id: str) -> None:
+        """manifest applied：先清旧订阅，再注册最新 manifest subscriptions。"""
+        try:
+            from app.services import event_center
+            manifest = self.latest_manifest(box_id) or {}
+            project_id = int(manifest.get("project_id") or 0)
+            if not project_id:
+                return
+            db.delete_event_subscriptions_by_box(box_id)
+            count = event_center.register_subscriptions(
+                box_id, project_id, manifest.get("subscriptions") or [])
+            logger.info("box.manifest_ack subscriptions registered: %s n=%s",
+                        box_id, count)
+        except Exception:  # noqa: BLE001 订阅失败不影响 manifest ack
+            logger.exception("register manifest subscriptions failed: %s", box_id)
 
     def _validate_role_state(self, item: Any, allow_previous: bool = False) -> None:
         if not isinstance(item, dict):
@@ -546,6 +571,31 @@ class BoxChannelHub:
                 except Exception:  # noqa: BLE001
                     pass
         return stale
+
+
+def resume_open_chats(box_id: str, project_id: int) -> int:
+    """盒子 hello/manifest applied 后，对项目 open 会话重发 chat.open。
+
+    返回成功条数；单条失败只记日志，不抛出（由下一次 hello/ack 再触发）。
+    """
+    count = 0
+    try:
+        chats = db.list_open_ai_chats_by_project(int(project_id)) or []
+    except Exception:  # noqa: BLE001
+        logger.exception("list open chats failed: project=%s", project_id)
+        return 0
+    for chat in chats:
+        try:
+            HUB.request(str(box_id), "chat.open",
+                        {"chat_id": int(chat.get("id") or 0),
+                         "project_id": int(project_id),
+                         "created_by": int(chat.get("user_id") or 0)},
+                        None, 30.0)
+            count += 1
+        except Exception as exc:  # noqa: BLE001
+            logger.warning("resend chat.open failed: box=%s chat=%s: %s",
+                           box_id, chat.get("id"), exc)
+    return count
 
 
 HUB = BoxChannelHub()

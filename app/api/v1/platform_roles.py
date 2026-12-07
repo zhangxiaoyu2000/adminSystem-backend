@@ -68,7 +68,8 @@ def _template_out(row):
 
 
 def _valid_skills(value: Any) -> bool:
-    if not isinstance(value, list):
+    # P1-09：角色必须至少绑定一个技能；空数组/None 均视为非法
+    if not isinstance(value, list) or not value:
         return False
     for item in value:
         if not isinstance(item, dict):
@@ -142,7 +143,7 @@ def create_role_template(payload: RoleTemplateRequest, request: Request,
     if not name:
         raise HTTPException(status_code=400, detail="name 不能为空")
     if not _valid_skills(payload.skills):
-        raise HTTPException(status_code=400, detail="skills 必须为 SkillRef 数组")
+        raise HTTPException(status_code=400, detail="角色至少绑定一个技能")
     if not _valid_session(payload.session):
         raise HTTPException(status_code=400,
                             detail="session 必须为 on_demand|long_lived")
@@ -186,7 +187,7 @@ def create_project_role(project_id: int, payload: ProjectRoleRequest,
     if key not in ROLE_KEYS:
         raise HTTPException(status_code=400, detail="key 非法")
     if not _valid_skills(payload.skills):
-        raise HTTPException(status_code=400, detail="skills 必须为 SkillRef 数组")
+        raise HTTPException(status_code=400, detail="角色至少绑定一个技能")
     if not _valid_repos(payload.repos):
         raise HTTPException(status_code=400, detail="repos 必须为字符串数组")
     if not _valid_session(payload.session):
@@ -232,7 +233,7 @@ def update_project_role(project_id: int, role_id: int,
             fields[key] = bool(getattr(payload, key))
     if "skills" in payload.model_fields_set:
         if not _valid_skills(payload.skills):
-            raise HTTPException(status_code=400, detail="skills 必须为 SkillRef 数组")
+            raise HTTPException(status_code=400, detail="角色至少绑定一个技能")
         fields["skills"] = json.dumps(payload.skills, ensure_ascii=False)
     if "repos" in payload.model_fields_set:
         if not _valid_repos(payload.repos):

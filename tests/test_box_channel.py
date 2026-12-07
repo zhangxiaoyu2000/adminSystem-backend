@@ -57,6 +57,25 @@ class BoxChannelUnitTest(unittest.TestCase):
         self.assertEqual(manifest["signature"], "hmac-sha256:abc")
         self.assertEqual(manifest["project_id"], 1)
 
+    def test_manifest_ack_applied_registers_subscriptions(self):
+        manifest = {"box_id": "box_1", "project_id": 3,
+                    "subscriptions": [{"subscription_id": "r:all"}]}
+        with mock.patch.object(box_channel.db, "get_latest_box_manifest",
+                               return_value={"version": 2, "signature": "",
+                                             "manifest": manifest}), \
+                mock.patch.object(box_channel.db, "get_box",
+                                  return_value={"project_id": 3}), \
+                mock.patch.object(box_channel.db,
+                                  "delete_event_subscriptions_by_box") as clear, \
+                mock.patch("app.services.event_center.register_subscriptions",
+                           return_value=1) as register, \
+                mock.patch.object(box_channel, "resume_open_chats"):
+            box_channel.HUB._handle_manifest_ack("box_1", {
+                "box_id": "box_1", "manifest_version": 2,
+                "status": "applied", "applied_roles": [], "errors": []})
+        clear.assert_called_once_with("box_1")
+        register.assert_called_once_with("box_1", 3, [{"subscription_id": "r:all"}])
+
 
 if __name__ == "__main__":
     unittest.main()

@@ -112,6 +112,39 @@ def _now_rfc3339() -> str:
     return datetime.now(timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ")
 
 
+SUBSCRIPTION_TYPES = {
+    "requirement_analyst": ["platform.chat.*"],
+    "frontend_dev": ["github.issue.created", "github.issue.reopened",
+                     "github.pr.merged", "github.pr.closed"],
+    "backend_dev": ["github.issue.created", "github.issue.reopened",
+                    "github.pr.merged", "github.pr.closed"],
+    "code_reviewer": ["github.pr.opened", "github.pr.synchronize",
+                      "github.pr.reopened"],
+    "release_manager": ["platform.release.*"],
+}
+
+
+def _subscriptions(roles: List[Dict[str, Any]]) -> List[Dict[str, Any]]:
+    """按启用角色/仓库生成稳定订阅：`<role>:<repo_id|all>`（05 §3.4）。"""
+    out: List[Dict[str, Any]] = []
+    for role in roles or []:
+        if not role.get("enabled"):
+            continue
+        role_key = str(role.get("key") or "")
+        if not role_key:
+            continue
+        refs = role.get("repos") if isinstance(role.get("repos"), list) else []
+        for ref in (refs or [None]):
+            repo_ref = str(ref) if ref not in (None, "") else None
+            out.append({
+                "subscription_id": "%s:%s" % (role_key, repo_ref or "all"),
+                "role": role_key,
+                "repo_id": repo_ref,
+                "types": list(SUBSCRIPTION_TYPES.get(role_key, ["*"])),
+            })
+    return out
+
+
 def build_manifest(project_id: int, box_id: str,
                    contract_version: str = CONTRACT_VERSION,
                    resource_profile: Optional[Dict[str, Any]] = None,
@@ -129,17 +162,36 @@ def build_manifest(project_id: int, box_id: str,
     if version is None:
         version = int(db.get_latest_box_manifest_version(box_id) or 0) + 1
 
-    roles = [{
-        "key": r.get("key") or "",
-        "enabled": bool(r.get("enabled")),
-        "skills": _parse_json(r.get("skills"), []),
-        "repos": _parse_json(r.get("repos"), []),
-        "session": _parse_json(r.get("session"), ""),
-        "model_policy": _parse_json(r.get("model_policy"), ""),
-        "resource": _parse_json(r.get("resource"), {}),
-    } for r in roles_rows]
+    # repo_id 使用 project_repos.repo_id 稳定字符串；roles[].repos 同步归一化，
+    # 兼容历史数据里的整数主键 / repo_xxx / owner/repo 三种引用。
+    repo_aliases: Dict[str, str] = {}
+    for row in repo_rows:
+        stable = str(row.get("repo_id") or row.get("id") or "")
+        if not stable:
+            continue
+        for ref in (row.get("id"), row.get("repo_id"), row.get("full_name")):
+            if ref not in (None, ""):
+                repo_aliases[str(ref)] = stable
+
+    roles = []
+    for row in roles_rows:
+        role_repos = _parse_json(row.get("repos"), [])
+        if isinstance(role_repos, list):
+            role_repos = [repo_aliases.get(str(ref), str(ref))
+                          for ref in role_repos if ref not in (None, "")]
+        else:
+            role_repos = []
+        roles.append({
+            "key": row.get("key") or "",
+            "enabled": bool(row.get("enabled")),
+            "skills": _parse_json(row.get("skills"), []),
+            "repos": role_repos,
+            "session": _parse_json(row.get("session"), ""),
+            "model_policy": _parse_json(row.get("model_policy"), ""),
+            "resource": _parse_json(row.get("resource"), {}),
+        })
     repos = [{
-        "repo_id": int(r.get("id") or 0),
+        "repo_id": str(r.get("repo_id") or r.get("id") or ""),
         "full_name": r.get("full_name") or "",
         "default_branch": r.get("default_branch") or "main",
         "deploy_key_ref": r.get("deploy_key_ref") or "",
@@ -153,7 +205,8 @@ def build_manifest(project_id: int, box_id: str,
         "contract_version": str(contract_version or CONTRACT_VERSION),
         "roles": roles,
         "repos": repos,
-        "subscriptions": list(subscriptions or []),
+        "subscriptions": list(subscriptions) if subscriptions
+        else _subscriptions(roles),
         "model_policy": dict(model_policy or {}),
         "resource_profile": dict(resource_profile or {}),
         "issued_at": _now_rfc3339(),

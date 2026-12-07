@@ -2,7 +2,7 @@
 """角色管理接口：GET /roles（角色列表，含各角色已绑定权限名数组）、POST /roles（角色新增）"""
 import re
 from datetime import datetime
-from typing import Any, Dict, List
+from typing import Any, Dict, List, Optional
 
 from fastapi import APIRouter, Depends, HTTPException, Request
 
@@ -14,6 +14,29 @@ from app.models.schemas import (
 )
 
 router = APIRouter()
+ADMIN_DESCRIPTION = "内置管理员：代码通配全部权限"
+
+
+def _role_item(row: Dict[str, Any], all_permissions: Optional[List[str]] = None):
+    """角色行 → RoleItem；admin 展示全部权限名（代码通配，不受绑定表限制）。"""
+    name = row.get("name") or ""
+    permissions = list(row.get("permissions") or [])
+    description = row.get("description") or ""
+    if name == "admin":
+        permissions = list(all_permissions or [])
+        description = ADMIN_DESCRIPTION
+    created = row.get("created_at")
+    if isinstance(created, datetime):
+        created = created.strftime("%Y-%m-%d %H:%M:%S")
+    else:
+        created = str(created or "")
+    return RoleItem(
+        id=int(row.get("id") or 0),
+        name=name,
+        description=description,
+        permissions=permissions,
+        created_at=created,
+    )
 
 
 @router.get("/roles", response_model=List[RoleItem], tags=["admin"])
@@ -33,22 +56,16 @@ async def list_roles(request: Request,
     except Exception as e:
         raise HTTPException(status_code=500, detail="角色列表读取失败: %s" % str(e)[:200])
 
-    # 2) 按契约组装出参：DB 层已聚合 permissions 数组，这里仅做时间格式化与类型收敛
-    items = []
-    for row in rows or []:
-        created = row.get("created_at")
-        if isinstance(created, datetime):
-            created = created.strftime("%Y-%m-%d %H:%M:%S")
-        else:
-            created = str(created or "")
-        items.append(RoleItem(
-            id=int(row.get("id") or 0),
-            name=row.get("name") or "",
-            description=row.get("description") or "",
-            permissions=list(row.get("permissions") or []),
-            created_at=created,
-        ))
-    return items
+    # 2) 按契约组装出参：admin 展示全部权限名（代码通配），其余按绑定表
+    all_permissions = []
+    if any((row.get("name") or "") == "admin" for row in rows or []):
+        try:
+            all_permissions = [p.get("name") or ""
+                               for p in await db.async_call(db.list_permissions)
+                               or []]
+        except Exception:  # noqa: BLE001 展示降级：退回已绑定权限
+            all_permissions = []
+    return [_role_item(row, all_permissions) for row in rows or []]
 
 
 @router.post("/roles", response_model=RoleItem, tags=["admin"])

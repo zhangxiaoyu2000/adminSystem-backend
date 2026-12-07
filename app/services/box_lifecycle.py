@@ -68,6 +68,17 @@ def _box_image() -> str:
             or DEFAULT_BOX_IMAGE)
 
 
+def _model_policy() -> Dict[str, Any]:
+    """平台 LLM policies（只含策略，不含 provider api_key），随 manifest 下发。"""
+    try:
+        from app.services import llm_gateway
+        policies = llm_gateway.get_settings().get("policies") or {}
+        return policies if isinstance(policies, dict) else {}
+    except Exception:  # noqa: BLE001 配置读取失败不阻断建盒
+        logger.warning("load llm model_policy failed", exc_info=True)
+        return {}
+
+
 def _command(host_id: str, action: str, args: Dict[str, Any],
              timeout: float = CMD_TIMEOUT) -> Dict[str, Any]:
     try:
@@ -153,30 +164,41 @@ def create(project_id: int, memory_mb: int = 4096, cpu_cores: float = 2,
     reservation = None
     box_id = "box_" + uuid.uuid4().hex[:12]
     created = False
+    box_persisted = False
     target_host = ""
     generation = 1
     try:
         existing = db.get_box_by_project(int(project_id))
         if existing and str(existing.get("state")) in ACTIVE_STATES:
             raise BoxConflict("项目已有活动盒子: %s" % existing.get("box_id"))
+        if existing:
+            generation = int(existing.get("generation") or 0) + 1
+        else:
+            try:
+                runtime = db.get_project_runtime(int(project_id)) or {}
+            except Exception:  # noqa: BLE001 老库/测试环境兜底
+                runtime = {}
+            generation = int(runtime.get("generation") or 0) + 1
         reservation = host_scheduler.reserve_host(
             memory_mb=memory_mb, cpu_cores=cpu_cores, disk_gb=disk_gb,
             os_name=os_name, arch=arch, project_id=project_id, host_id=host_id)
         target_host = reservation["host_id"]
-        # 05 §3：生成并持久化签名 manifest；下发由 box 通道在 box.welcome 后
-        # 读取 box_manifests 最新版本完成（#124）。
-        box_manifest.generate_manifest(
-            int(project_id), box_id,
-            resource_profile={"memory_mb": memory_mb,
-                              "cpu_cores": cpu_cores, "disk_gb": disk_gb})
         token = box_token.issue_box_token(box_id, int(project_id), generation)
         args = _create_args(project_id, box_id, generation, memory_mb,
                             cpu_cores, disk_gb, token)
         db.upsert_box(box_id, int(project_id), target_host, "creating",
                       generation, memory_mb, cpu_cores, disk_gb,
                       "aibox-" + box_id)
+        box_persisted = True
         db.update_cd_project_runtime(int(project_id), "provisioning",
                                      target_host, box_id, generation)
+        # 05 §3：盒子行落库后再生成签名 manifest（下发由 box 通道在
+        # box.welcome 后读取 box_manifests 最新版本完成）。
+        box_manifest.generate_manifest(
+            int(project_id), box_id,
+            resource_profile={"memory_mb": memory_mb,
+                              "cpu_cores": cpu_cores, "disk_gb": disk_gb},
+            model_policy=_model_policy())
         _command(target_host, "box.create", args, CREATE_TIMEOUT)
         created = True
         _command(target_host, "box.inspect", {"box_id": box_id}, CMD_TIMEOUT)
@@ -198,9 +220,13 @@ def create(project_id: int, memory_mb: int = 4096, cpu_cores: float = 2,
             except Exception:  # noqa: BLE001
                 logger.exception("cleanup box failed: %s", box_id)
         try:
-            db.update_box_fields(box_id, {"state": "failed"})
-            db.update_cd_project_runtime(int(project_id), "failed", target_host,
-                                         box_id, generation)
+            if box_persisted:
+                db.update_box_fields(box_id, {"state": "failed"})
+                db.update_cd_project_runtime(int(project_id), "failed",
+                                             target_host, box_id, generation)
+            else:
+                # 盒子行未落库：保留原 host/box/generation，只改状态
+                db.update_cd_project_status(int(project_id), "failed")
         finally:
             if reservation:
                 host_scheduler.release(reservation["reservation_id"])
@@ -320,7 +346,8 @@ def migrate(box_id: str, target_host_id: Optional[str] = None) -> Dict[str, Any]
             project_id, box_id,
             resource_profile={"memory_mb": int(box.get("memory_mb") or 4096),
                               "cpu_cores": float(box.get("cpu_cores") or 2),
-                              "disk_gb": int(box.get("disk_gb") or 10)})
+                              "disk_gb": int(box.get("disk_gb") or 10)},
+            model_policy=_model_policy())
         # 先推进 generation/host 到新代次：新 token 立即可用，旧 token 立即失效
         db.update_box_fields(box_id, {"state": "migrating",
                                       "host_id": target,

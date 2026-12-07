@@ -31,8 +31,23 @@ class PlatformProjectsUnitTest(unittest.TestCase):
                                   return_value={"state": "running"}):
             out = platform_projects._detail(project)
         self.assertEqual(set(out), {"project_id", "name", "status", "host_id",
-                                    "box_status", "generation", "repos", "roles"})
+                                    "box_status", "box_state", "generation",
+                                    "repos", "roles"})
         self.assertEqual(out["box_status"], "running")
+        self.assertEqual(out["status"], "running")
+
+    def test_detail_offline_without_box(self):
+        project = {"id": 5, "name": "p", "status": "running",
+                   "host_id": "", "generation": 0}
+        with mock.patch.object(platform_projects, "_repos",
+                               return_value=[]), \
+                mock.patch.object(platform_projects, "_roles",
+                                  return_value=[]), \
+                mock.patch.object(platform_projects.db, "get_box_by_project",
+                                  return_value=None):
+            out = platform_projects._detail(project)
+        self.assertEqual(out["status"], "offline")
+        self.assertEqual(out["box_state"], "none")
 
     def test_create_request_optional_scheduling_fields(self):
         req = CdProjectCreateRequest(name="p", host_id="h1",

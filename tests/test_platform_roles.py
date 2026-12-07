@@ -21,6 +21,12 @@ class PlatformRolesUnitTest(unittest.TestCase):
         self.assertEqual(out["skills"], [{"id": "s"}])
         self.assertTrue(out["enabled"])
 
+    def test_empty_skills_rejected(self):
+        self.assertFalse(platform_roles._valid_skills([]))
+        self.assertFalse(platform_roles._valid_skills(None))
+        self.assertTrue(platform_roles._valid_skills(
+            [{"id": "s", "version": "1.0.0"}]))
+
 
 if __name__ == "__main__":
     unittest.main()

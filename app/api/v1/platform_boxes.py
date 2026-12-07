@@ -152,6 +152,33 @@ def box_logs(box_id: str, request: Request, tail: int = 200,
             "truncated": bool(data.get("truncated"))}
 
 
+def _stats_out(box_id: str, data: Dict[str, Any]) -> Dict[str, Any]:
+    """box.stats 出参：兼容旧 host-agent（无 disk_used_mb/disk_known）。"""
+    data = data or {}
+    disk_used_gb = data.get("disk_used_gb", 0)
+    disk_used_mb = data.get("disk_used_mb")
+    if disk_used_mb is None:
+        try:
+            disk_used_mb = int(float(disk_used_gb or 0) * 1024)
+        except (TypeError, ValueError):
+            disk_used_mb = 0
+    disk_known = data.get("disk_known")
+    if disk_known is None:
+        disk_known = "disk_used_gb" in data
+    return {
+        "box_id": box_id,
+        "cpu_percent": data.get("cpu_percent", 0),
+        "memory_used_mb": data.get("memory_used_mb", 0),
+        "memory_limit_mb": data.get("memory_limit_mb", 0),
+        "disk_used_gb": disk_used_gb,
+        "disk_used_mb": int(disk_used_mb or 0),
+        "disk_known": bool(disk_known),
+        "disk_limit_gb": data.get("disk_limit_gb", 0),
+        "network_rx_bytes": data.get("network_rx_bytes", 0),
+        "network_tx_bytes": data.get("network_tx_bytes", 0),
+    }
+
+
 @router.get("/v1/platform/boxes/{box_id}/stats", tags=["platform"])
 def box_stats(box_id: str, request: Request,
               user: Dict[str, Any] = Depends(require_permission("hosts"))):
@@ -166,16 +193,7 @@ def box_stats(box_id: str, request: Request,
                                           timeout=STATS_TIMEOUT)
     except Exception as exc:  # noqa: BLE001
         raise _command_error(exc)
-    return {
-        "box_id": box_id,
-        "cpu_percent": data.get("cpu_percent", 0),
-        "memory_used_mb": data.get("memory_used_mb", 0),
-        "memory_limit_mb": data.get("memory_limit_mb", 0),
-        "disk_used_gb": data.get("disk_used_gb", 0),
-        "disk_limit_gb": data.get("disk_limit_gb", 0),
-        "network_rx_bytes": data.get("network_rx_bytes", 0),
-        "network_tx_bytes": data.get("network_tx_bytes", 0),
-    }
+    return _stats_out(box_id, data)
 
 
 @router.delete("/v1/platform/boxes/{box_id}", tags=["platform"])

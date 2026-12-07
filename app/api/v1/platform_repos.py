@@ -17,8 +17,10 @@ from typing import Any, Dict, Optional
 from fastapi import APIRouter, Depends, HTTPException, Request
 
 from app.api.deps import check_rate_limit
-from app.core.security import require_any_permission
+from app.core.security import get_client_ip, require_any_permission
 from app.db import database as db
+from app.models.schemas import ProjectRepoRequest
+from app.services import audit, github_api, repo_sync
 
 router = APIRouter()
 
@@ -115,10 +117,155 @@ def list_project_repos(project_id: int, request: Request,
     rows = db.list_project_repos(project_id) or []
     return [{
         "repo_id": int(row.get("id") or 0),
+        "repo_key": row.get("repo_id") or "",
         "full_name": row.get("full_name") or "",
         "default_branch": row.get("default_branch") or "main",
         "private": bool(row.get("private")),
+        "clone_url": row.get("clone_url") or "",
     } for row in rows]
+
+
+def _project_or_404(project_id: int) -> Dict[str, Any]:
+    project = db.get_project_runtime(project_id)
+    if not project:
+        raise HTTPException(status_code=404, detail="项目不存在")
+    return project
+
+
+def _repo_row(project_id: int, repo_pk: int) -> Optional[Dict[str, Any]]:
+    row = db.get_project_repo(int(repo_pk))
+    if not row or int(row.get("project_id") or 0) != int(project_id):
+        return None
+    return row
+
+
+@router.post("/v1/platform/projects/{project_id}/repos", tags=["platform"])
+def create_project_repo(project_id: int, payload: ProjectRepoRequest,
+                        request: Request,
+                        user: Dict[str, Any] = Depends(
+                            require_any_permission("cd:manage", "platform:admin"))):
+    """新增项目仓库（P0-03）；full_name 支持多种 GitHub 地址格式。"""
+    check_rate_limit(request)
+    _project_or_404(project_id)
+    full_name = repo_sync.normalize_full_name(payload.full_name)
+    if not full_name:
+        raise HTTPException(status_code=400,
+                            detail="full_name 必须为 owner/repo 或合法 GitHub 地址")
+    branch = str(payload.default_branch or "main").strip() or "main"
+    if len(branch) > 128:
+        raise HTTPException(status_code=400, detail="default_branch 过长")
+    clone_url = str(payload.clone_url or "").strip()[:512]
+    if not clone_url:
+        clone_url = "https://github.com/%s.git" % full_name
+    try:
+        db.upsert_project_repo(repo_sync.repo_id(project_id, full_name),
+                               project_id, full_name, branch,
+                               bool(payload.private), clone_url)
+    except Exception as exc:  # noqa: BLE001
+        raise HTTPException(status_code=500,
+                            detail="仓库写入失败: %s" % str(exc)[:200])
+    row = next((item for item in db.list_project_repos(project_id) or []
+                if str(item.get("full_name")) == full_name), None)
+    audit.write_audit(user.get("sub") or "unknown", "project.repo.create",
+                      "project_repo", (row or {}).get("id") or full_name,
+                      ip=get_client_ip(request),
+                      detail={"project_id": project_id, "full_name": full_name})
+    return {
+        "repo_id": int((row or {}).get("id") or 0),
+        "repo_key": (row or {}).get("repo_id") or "",
+        "full_name": full_name,
+        "default_branch": branch,
+        "private": bool(payload.private),
+        "clone_url": clone_url,
+    }
+
+
+@router.delete("/v1/platform/projects/{project_id}/repos/{repo_id}",
+               tags=["platform"])
+def delete_project_repo(project_id: int, repo_id: str, request: Request,
+                        user: Dict[str, Any] = Depends(
+                            require_any_permission("cd:manage", "platform:admin"))):
+    """删除项目仓库（P0-03）；repo_id 支持整数主键或 repo_xxx。"""
+    check_rate_limit(request)
+    _project_or_404(project_id)
+    repo = _resolve_repo(project_id, repo_id)
+    if not db.delete_project_repo(int(repo["id"])):
+        raise HTTPException(status_code=404, detail="仓库不存在")
+    audit.write_audit(user.get("sub") or "unknown", "project.repo.delete",
+                      "project_repo", repo.get("id"),
+                      ip=get_client_ip(request),
+                      detail={"project_id": project_id,
+                              "full_name": repo.get("full_name") or ""})
+    return {"deleted": True}
+
+
+@router.post("/v1/platform/projects/{project_id}/repos/sync", tags=["platform"])
+def sync_project_repos(project_id: int, request: Request,
+                       user: Dict[str, Any] = Depends(
+                           require_any_permission("cd:manage", "platform:admin"))):
+    """从 cd_projects.repo 与 GitHub App 授权仓库重新同步（P0-03）。"""
+    check_rate_limit(request)
+    project = _project_or_404(project_id)
+    full = db.get_cd_project_full(project_id) or {}
+    count = 0
+    try:
+        count += repo_sync.sync_project_repos(
+            project_id, full.get("repo"), bool(full.get("is_private")))
+    except Exception as exc:  # noqa: BLE001
+        raise HTTPException(status_code=500,
+                            detail="项目仓库同步失败: %s" % str(exc)[:200])
+    owners = {str(row.get("full_name") or "").split("/", 1)[0]
+              for row in db.list_project_repos(project_id) or []}
+    for owner in owners:
+        if not owner:
+            continue
+        try:
+            count += repo_sync.installation_repos(project_id, owner)
+        except Exception:  # noqa: BLE001 GitHub App 未配置不阻塞 cd repo 同步
+            pass
+    audit.write_audit(user.get("sub") or "unknown", "project.repo.sync",
+                      "project", project_id, ip=get_client_ip(request),
+                      detail={"name": project.get("name") or "",
+                              "count": count})
+    return {"project_id": project_id, "synced": count,
+            "repos": [{
+                "repo_id": int(row.get("id") or 0),
+                "repo_key": row.get("repo_id") or "",
+                "full_name": row.get("full_name") or "",
+                "default_branch": row.get("default_branch") or "main",
+                "private": bool(row.get("private")),
+            } for row in db.list_project_repos(project_id) or []]}
+
+
+@router.post("/v1/platform/projects/{project_id}/repos/{repo_id}/sync",
+             tags=["platform"])
+def sync_repo(project_id: int, repo_id: str, request: Request,
+              user: Dict[str, Any] = Depends(
+                  require_any_permission("cd:manage", "platform:admin"))):
+    """用 GitHub App 凭证拉取 issues/pulls 写快照（P0-03）。"""
+    check_rate_limit(request)
+    _project_or_404(project_id)
+    repo = _resolve_repo(project_id, repo_id)
+    try:
+        result = repo_sync.sync_repo_snapshots(repo)
+    except github_api.GitHubAPIError as exc:
+        raise HTTPException(
+            status_code=exc.status if exc.status >= 400 else 502,
+            detail="GitHub 仓库同步失败：%s（请确认已在平台设置登记 GitHub App "
+                   "installation 并授权该仓库）" % exc.message)
+    except Exception as exc:  # noqa: BLE001
+        raise HTTPException(status_code=500,
+                            detail="GitHub 仓库同步失败: %s" % str(exc)[:200])
+    audit.write_audit(user.get("sub") or "unknown", "project.repo.snapshot_sync",
+                      "project_repo", repo.get("id"),
+                      ip=get_client_ip(request),
+                      detail={"project_id": project_id,
+                              "full_name": repo.get("full_name") or "",
+                              "issues": result.get("issues", 0),
+                              "pulls": result.get("pulls", 0)})
+    return {"repo_id": int(repo.get("id") or 0), "full_name": repo.get("full_name") or "",
+            "issues": int(result.get("issues") or 0),
+            "pulls": int(result.get("pulls") or 0)}
 
 
 @router.get("/v1/platform/projects/{project_id}/repos/{repo_id}/issues",
