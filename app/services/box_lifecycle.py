@@ -68,12 +68,45 @@ def _box_image() -> str:
             or DEFAULT_BOX_IMAGE)
 
 
-def _model_policy() -> Dict[str, Any]:
+ROLE_POLICY_KEYS = ("requirement", "coding", "review", "release")
+
+
+def _normalize_model_policy(raw: Any, project_id: Optional[int] = None) -> Dict[str, Any]:
+    """把平台 LLM policies 归一化为 05 §3.5 的按角色 key 的结构。
+
+    支持的输入：
+    - 已经是 {coding:{...}, review:{...}} 角色映射：原样取角色 key；
+    - {project:<id>: {...}} / {default: {...}} 作用域：取对应作用域；
+    - 单个 policy 对象（含 provider/model）：复制到各角色 key。
+    盒子 `model_for()` 按角色 key 查 manifest.model_policy，找不到会退回第一个
+    策略，因此平台侧必须给出角色 key（requirement/coding/review/release）。
+    """
+    if not isinstance(raw, dict):
+        return {}
+    scoped: Any = raw
+    role_keys = {key: raw[key] for key in ROLE_POLICY_KEYS if key in raw}
+    if role_keys:
+        return role_keys
+    if project_id is not None and isinstance(raw.get("project:%s" % project_id), dict):
+        scoped = raw.get("project:%s" % project_id)
+    elif isinstance(raw.get("default"), dict):
+        scoped = raw.get("default")
+    if isinstance(scoped, dict):
+        role_keys = {key: scoped[key] for key in ROLE_POLICY_KEYS if key in scoped}
+        if role_keys:
+            return role_keys
+        if scoped.get("provider") or scoped.get("model"):
+            base = dict(scoped)
+            return {key: dict(base) for key in ROLE_POLICY_KEYS}
+    return {}
+
+
+def _model_policy(project_id: Optional[int] = None) -> Dict[str, Any]:
     """平台 LLM policies（只含策略，不含 provider api_key），随 manifest 下发。"""
     try:
         from app.services import llm_gateway
         policies = llm_gateway.get_settings().get("policies") or {}
-        return policies if isinstance(policies, dict) else {}
+        return _normalize_model_policy(policies, project_id)
     except Exception:  # noqa: BLE001 配置读取失败不阻断建盒
         logger.warning("load llm model_policy failed", exc_info=True)
         return {}
@@ -198,7 +231,7 @@ def create(project_id: int, memory_mb: int = 4096, cpu_cores: float = 2,
             int(project_id), box_id,
             resource_profile={"memory_mb": memory_mb,
                               "cpu_cores": cpu_cores, "disk_gb": disk_gb},
-            model_policy=_model_policy())
+            model_policy=_model_policy(int(project_id)))
         _command(target_host, "box.create", args, CREATE_TIMEOUT)
         created = True
         _command(target_host, "box.inspect", {"box_id": box_id}, CMD_TIMEOUT)
@@ -347,7 +380,7 @@ def migrate(box_id: str, target_host_id: Optional[str] = None) -> Dict[str, Any]
             resource_profile={"memory_mb": int(box.get("memory_mb") or 4096),
                               "cpu_cores": float(box.get("cpu_cores") or 2),
                               "disk_gb": int(box.get("disk_gb") or 10)},
-            model_policy=_model_policy())
+            model_policy=_model_policy(int(project_id)))
         # 先推进 generation/host 到新代次：新 token 立即可用，旧 token 立即失效
         db.update_box_fields(box_id, {"state": "migrating",
                                       "host_id": target,

@@ -4,7 +4,8 @@
 用法: python3 migrate_ai_defaults.py
 幂等：
 - skills / role_templates INSERT IGNORE；
-- skill_versions 按 (skill_id, version) INSERT IGNORE，技能包不存在时只写元数据；
+- skill_versions 仅在技能包存在且校验通过时写入；包缺失/损坏时不写版本，
+  避免占位版本阻塞技能市场后续上传（删除旧版遗留的空元数据行）；
 - 历史项目无角色时按模板补齐；无成员时补 admin owner；
 - 历史 running 但无盒子的项目修正为 offline（P1-01）。
 依赖：先执行 migrate_ai_platform.py（建表）。
@@ -88,12 +89,24 @@ def _seed_skill(cur, skill_id: str, name: str, description: str,
             package_path = skill_market.save_package(skill_id, version, data)
             print("[ok] skill package saved: %s %s" % (skill_id, version))
         except Exception as exc:  # noqa: BLE001 包损坏不阻塞迁移
-            print("[warn] skill package invalid, metadata only: %s %s: %s"
+            print("[warn] skill package invalid, skip version: %s %s: %s"
                   % (skill_id, version, exc))
             checksum, size, package_path = "", 0, ""
     else:
-        print("[warn] skill package missing, metadata only: %s %s"
+        print("[warn] skill package missing, skip version: %s %s"
               % (skill_id, version))
+
+    if not package_path:
+        # 包缺失/损坏时不写 skill_versions：占位版本会让技能市场后续上传 409，
+        # 且盒子下载必然失败。顺带清理旧版迁移遗留的空元数据行（幂等）。
+        cur.execute(
+            "DELETE FROM skill_versions WHERE skill_id=%s AND version=%s "
+            "AND (checksum='' OR checksum IS NULL) "
+            "AND (package_path='' OR package_path IS NULL)",
+            (skill_id, version))
+        print("[warn] skip skill_versions until package uploaded: %s %s"
+              % (skill_id, version))
+        return
 
     cur.execute(
         "INSERT IGNORE INTO skill_versions "
