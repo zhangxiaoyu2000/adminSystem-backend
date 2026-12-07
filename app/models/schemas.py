@@ -839,3 +839,11 @@ class ReleaseCallbackRequest(BaseModel):
     status: Optional[str] = None
     repos: Optional[Any] = None
 
+
+# ---------------- GitHub App 配置（issue #182） ----------------
+
+class GithubAppSettingsRequest(BaseModel):
+    app_id: Optional[Any] = None
+    app_slug: Optional[Any] = None
+    private_key: Optional[Any] = None
+    webhook_secret: Optional[Any] = None

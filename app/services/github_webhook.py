@@ -16,6 +16,7 @@ import os
 from datetime import datetime, timezone
 from typing import Any, Dict, Optional
 
+from app.core import crypto
 from app.core.config import load_config
 from app.db import database as db
 from app.services import event_center
@@ -30,6 +31,13 @@ def _app_cfg() -> Dict[str, Any]:
 
 
 def webhook_secret() -> str:
+    try:
+        row = db.get_github_app_settings() or {}
+        encrypted = row.get("webhook_secret_enc")
+        if encrypted:
+            return crypto.decrypt_text(encrypted) or ""
+    except Exception:
+        pass
     env = os.environ.get("GITHUB_WEBHOOK_SECRET", "").strip()
     if env:
         return env

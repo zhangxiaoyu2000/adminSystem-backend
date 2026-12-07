@@ -27,7 +27,20 @@ def _app_cfg() -> Dict[str, Any]:
     return app if isinstance(app, dict) else {}
 
 
+def _db_settings():
+    try:
+        return db.get_github_app_settings() or {}
+    except Exception:
+        return {}
+
+
 def app_id() -> Optional[int]:
+    row = _db_settings()
+    if row.get("app_id") is not None:
+        try:
+            return int(row["app_id"])
+        except (TypeError, ValueError):
+            pass
     raw = os.environ.get("GITHUB_APP_ID", "").strip() or str(
         _app_cfg().get("github_app_id") or "").strip()
     try:
@@ -36,12 +49,36 @@ def app_id() -> Optional[int]:
         return None
 
 
+def app_slug() -> str:
+    row = _db_settings()
+    value = str(row.get("app_slug") or "").strip()
+    if value:
+        return value
+    return str(os.environ.get("GITHUB_APP_SLUG", "") or
+               _app_cfg().get("github_app_slug") or "").strip()
+
+
+def callback_url() -> str:
+    base = str(os.environ.get("PLATFORM_PUBLIC_URL", "") or
+               _app_cfg().get("public_base_url") or "").strip()
+    if not base:
+        return ""
+    return base.rstrip("/") + "/v1/platform/github/callback"
+
+
 def _normalize_pem(value: str) -> str:
     return str(value or "").replace("\\n", "\n").strip()
 
 
 def private_key_pem() -> str:
-    """App 私钥（PEM）；未配置返回空字符串。"""
+    """App 私钥（PEM）：DB 优先（Fernet 解密），环境变量/配置兜底。"""
+    row = _db_settings()
+    encrypted = row.get("private_key_enc")
+    if encrypted:
+        try:
+            return _normalize_pem(crypto.decrypt_text(encrypted) or "")
+        except Exception:
+            pass
     env = os.environ.get("GITHUB_APP_PRIVATE_KEY", "")
     if env.strip():
         return _normalize_pem(env)
