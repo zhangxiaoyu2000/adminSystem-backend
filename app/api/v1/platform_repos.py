@@ -262,7 +262,8 @@ def sync_repo(project_id: int, repo_id: str, request: Request,
                       detail={"project_id": project_id,
                               "full_name": repo.get("full_name") or "",
                               "issues": result.get("issues", 0),
-                              "pulls": result.get("pulls", 0)})
+                              "pulls": result.get("pulls", 0),
+                              "truncated": result.get("truncated", False)})
     return {"repo_id": int(repo.get("id") or 0), "full_name": repo.get("full_name") or "",
             "issues": int(result.get("issues") or 0),
             "pulls": int(result.get("pulls") or 0)}

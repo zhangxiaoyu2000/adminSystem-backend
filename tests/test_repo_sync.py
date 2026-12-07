@@ -59,7 +59,8 @@ class RepoNormalizeTest(unittest.TestCase):
                 mock.patch.object(repo_sync.db, "upsert_issue_snapshot") as ui, \
                 mock.patch.object(repo_sync.db, "upsert_pr_snapshot") as up:
             result = repo_sync.sync_repo_snapshots(repo)
-        self.assertEqual(result, {"issues": 1, "pulls": 1})
+        self.assertEqual(result, {"issues": 1, "pulls": 1,
+                                  "truncated": False})
         ui.assert_called_once()
         up.assert_called_once()
 
