@@ -5866,9 +5866,16 @@ def delete_box_record(box_id: str):
                 conn.rollback()
                 return None
             project_id = int(row.get("project_id") or 0)
-            # 一项目一盒子：直接按项目清理角色状态（agent_sessions 当前无写入链路）
-            cur.execute("DELETE FROM agent_states WHERE project_id=%s",
-                        (project_id,))
+            # agent_states 无 box_id：仅当项目已无其它运行/暂停等盒子时按项目清理，
+            # 避免删除旧 destroyed 盒子时误清运行中盒子的状态。
+            cur.execute(
+                "SELECT COUNT(*) AS n FROM boxes WHERE project_id=%s "
+                "AND box_id<>%s AND state NOT IN ('destroyed','destroying')",
+                (project_id, str(box_id)))
+            others = int((cur.fetchone() or {}).get("n") or 0)
+            if others == 0:
+                cur.execute("DELETE FROM agent_states WHERE project_id=%s",
+                            (project_id,))
             cur.execute("DELETE FROM agent_sessions WHERE box_id=%s",
                         (str(box_id),))
             cur.execute("DELETE FROM event_deliveries WHERE box_id=%s",
