@@ -98,6 +98,7 @@ class GitHubAppTokenError(Exception):
 
 
 _TOKEN_CACHE: Dict[int, Dict[str, Any]] = {}
+_INSTALL_LOCKS: Dict[int, threading.Lock] = {}
 _TOKEN_LOCK = threading.Lock()
 TOKEN_REFRESH_SKEW_SEC = 60
 JWT_TTL_SEC = 540
@@ -108,17 +109,24 @@ def _b64url(raw: bytes) -> str:
 
 
 def _app_jwt(app_id_value: int, pem: str) -> str:
-    """生成 GitHub App JWT（RS256，iat-60s/exp+540s）。"""
-    now = int(time.time())
-    header = {"alg": "RS256", "typ": "JWT"}
-    payload = {"iat": now - 60, "exp": now + JWT_TTL_SEC,
-               "iss": str(int(app_id_value))}
-    signing = (_b64url(json.dumps(header, separators=(",", ":")).encode()) + "." +
-               _b64url(json.dumps(payload, separators=(",", ":")).encode()))
-    key = serialization.load_pem_private_key(pem.encode("utf-8"), password=None)
-    signature = key.sign(signing.encode("ascii"), padding.PKCS1v15(),
-                         hashes.SHA256())
-    return signing + "." + _b64url(signature)
+    """生成 GitHub App JWT（RS256，iat-60s/exp+540s）；异常统一包装。"""
+    try:
+        now = int(time.time())
+        header = {"alg": "RS256", "typ": "JWT"}
+        payload = {"iat": now - 60, "exp": now + JWT_TTL_SEC,
+                   "iss": str(int(app_id_value))}
+        signing = (
+            _b64url(json.dumps(header, separators=(",", ":")).encode()) + "." +
+            _b64url(json.dumps(payload, separators=(",", ":")).encode()))
+        key = serialization.load_pem_private_key(pem.encode("utf-8"),
+                                                 password=None)
+        signature = key.sign(signing.encode("ascii"), padding.PKCS1v15(),
+                             hashes.SHA256())
+        return signing + "." + _b64url(signature)
+    except GitHubAppTokenError:
+        raise
+    except Exception:
+        raise GitHubAppTokenError("GitHub App 私钥无效或签名失败")
 
 
 class _NoRedirect(urllib.request.HTTPRedirectHandler):
@@ -133,6 +141,10 @@ def _http_json(method: str, url: str, headers: Dict[str, str],
                body: Optional[dict] = None, timeout: float = 30.0):
     data = (json.dumps(body or {}, ensure_ascii=False).encode("utf-8")
             if body is not None else None)
+    if data is not None and not any(k.lower() == "content-type"
+                                    for k in headers):
+        headers = dict(headers)
+        headers["Content-Type"] = "application/json"
     request = urllib.request.Request(url, data=data, headers=headers,
                                      method=str(method).upper())
     try:
@@ -185,35 +197,46 @@ def installation_token(installation_id: int, force: bool = False) -> Optional[st
     now = int(time.time())
     key = int(installation_id)
     with _TOKEN_LOCK:
-        cached = _TOKEN_CACHE.get(key)
-        if cached and not force and int(cached.get("expires_at") or 0) > now +                 TOKEN_REFRESH_SKEW_SEC:
-            return str(cached.get("token") or "")
-    url = "%s/app/installations/%d/access_tokens" % (
-        os.environ.get("GITHUB_API_BASE", "https://api.github.com").rstrip("/"),
-        key)
-    last_status = 0
-    for attempt in (1, 2):
-        jwt_value = _app_jwt(app_id_value, pem)
-        status, data = _http_json("POST", url, {
-            "Authorization": "Bearer " + jwt_value,
-            "Accept": "application/vnd.github+json",
-            "X-GitHub-Api-Version": "2022-11-28",
-            "User-Agent": "adminSystem-ai-platform",
-        }, {})
-        last_status = status
-        if status in (200, 201):
-            token = str(data.get("token") or "")
-            if not token:
-                raise GitHubAppTokenError("GitHub 未返回 token")
-            expires_at = _expires_epoch(str(data.get("expires_at") or ""))
-            with _TOKEN_LOCK:
-                _TOKEN_CACHE[key] = {"token": token,
-                                     "expires_at": expires_at}
-            return token
-        if status == 401 and attempt == 1:
-            continue
-        raise GitHubAppTokenError("GitHub App 鉴权失败（HTTP %s）" % status)
-    raise GitHubAppTokenError("GitHub App 鉴权失败（HTTP %s）" % last_status)
+        install_lock = _INSTALL_LOCKS.setdefault(key, threading.Lock())
+    # per-installation 锁覆盖「检查缓存 + 换取」，同一 installation 串行
+    with install_lock:
+        with _TOKEN_LOCK:
+            cached = _TOKEN_CACHE.get(key)
+            if (cached and not force and
+                    int(cached.get("expires_at") or 0) >
+                    now + TOKEN_REFRESH_SKEW_SEC):
+                return str(cached.get("token") or "")
+        url = "%s/app/installations/%d/access_tokens" % (
+            os.environ.get("GITHUB_API_BASE",
+                           "https://api.github.com").rstrip("/"),
+            key)
+        last_status = 0
+        for attempt in (1, 2):
+            jwt_value = _app_jwt(app_id_value, pem)
+            status, data = _http_json("POST", url, {
+                "Authorization": "Bearer " + jwt_value,
+                "Accept": "application/vnd.github+json",
+                "X-GitHub-Api-Version": "2022-11-28",
+                "User-Agent": "adminSystem-ai-platform",
+            }, {})
+            last_status = status
+            if status in (200, 201):
+                token = str(data.get("token") or "")
+                if not token:
+                    raise GitHubAppTokenError("GitHub 未返回 token")
+                expires_at = _expires_epoch(str(data.get("expires_at") or ""))
+                with _TOKEN_LOCK:
+                    _TOKEN_CACHE[key] = {"token": token,
+                                         "expires_at": expires_at}
+                return token
+            if status == 401:
+                invalidate_installation_token(key)
+                if attempt == 1:
+                    continue
+            raise GitHubAppTokenError(
+                "GitHub App 鉴权失败（HTTP %s）" % status)
+        raise GitHubAppTokenError(
+            "GitHub App 鉴权失败（HTTP %s）" % last_status)
 
 
 def invalidate_installation_token(installation_id: int) -> None:
