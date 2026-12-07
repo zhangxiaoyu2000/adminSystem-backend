@@ -34,6 +34,12 @@ class SkillMarketUnitTest(unittest.TestCase):
     def test_skill_id(self):
         self.assertTrue(skill_market.validate_skill_id("demo-1.0"))
         self.assertFalse(skill_market.validate_skill_id("../bad"))
+        self.assertFalse(skill_market.validate_skill_id(".."))
+
+    def test_version(self):
+        self.assertTrue(skill_market.validate_version("1.0.0+build"))
+        self.assertFalse(skill_market.validate_version("../../evil"))
+        self.assertFalse(skill_market.validate_version("1/2"))
 
 
 if __name__ == "__main__":

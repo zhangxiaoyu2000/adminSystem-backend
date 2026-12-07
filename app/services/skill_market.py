@@ -11,6 +11,7 @@ from app.core.config import load_config
 
 MAX_PACKAGE_BYTES = 50 * 1024 * 1024
 SKILL_ID_RE = re.compile(r"^[A-Za-z0-9_.-]{1,64}$")
+VERSION_RE = re.compile(r"^[A-Za-z0-9_.+-]{1,32}$")
 
 
 class SkillPackageInvalid(ValueError):
@@ -28,7 +29,17 @@ def package_dir() -> str:
 
 
 def validate_skill_id(skill_id: str) -> bool:
-    return bool(SKILL_ID_RE.match(str(skill_id or "")))
+    text = str(skill_id or "")
+    if text in (".", ".."):
+        return False
+    return bool(SKILL_ID_RE.match(text))
+
+
+def validate_version(version: str) -> bool:
+    text = str(version or "")
+    if ".." in text or "/" in text or "\\" in text:
+        return False
+    return bool(VERSION_RE.match(text))
 
 
 def validate_package(data: bytes) -> Tuple[str, int]:
@@ -58,9 +69,14 @@ def validate_package(data: bytes) -> Tuple[str, int]:
 
 
 def save_package(skill_id: str, version: str, data: bytes) -> str:
-    target_dir = os.path.join(package_dir(), str(skill_id))
+    base = os.path.abspath(package_dir())
+    target_dir = os.path.abspath(os.path.join(base, str(skill_id)))
+    if os.path.commonpath([base, target_dir]) != base:
+        raise SkillPackageInvalid("技能目录非法")
+    path = os.path.abspath(os.path.join(target_dir, "%s.zip" % str(version)))
+    if os.path.commonpath([base, path]) != base:
+        raise SkillPackageInvalid("版本路径非法")
     os.makedirs(target_dir, exist_ok=True)
-    path = os.path.join(target_dir, "%s.zip" % str(version))
     with open(path, "wb") as fh:
         fh.write(data)
     return path

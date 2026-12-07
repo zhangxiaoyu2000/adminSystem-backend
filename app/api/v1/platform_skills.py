@@ -9,10 +9,11 @@ from fastapi import (APIRouter, Depends, File, Form, HTTPException, Request,
 from fastapi.responses import FileResponse
 
 from app.api.deps import check_rate_limit
-from app.core.security import get_client_ip, require_auth, require_permission
+from app.core import auth as auth_core
+from app.core.security import get_client_ip, require_permission
 from app.db import database as db
 from app.models.schemas import SkillCreateRequest
-from app.services import audit, skill_market
+from app.services import audit, box_token, skill_market
 
 router = APIRouter()
 MAX_MANIFEST_BYTES = 1024 * 1024
@@ -73,10 +74,13 @@ async def upload_version(skill_id: str, request: Request,
     if not db.get_skill(skill_id):
         raise HTTPException(status_code=404, detail="技能不存在")
     version_text = str(version or "").strip()
-    if not version_text or len(version_text) > 32:
+    if not skill_market.validate_version(version_text):
         raise HTTPException(status_code=400, detail="version 非法")
     if db.get_skill_version(skill_id, version_text):
         raise HTTPException(status_code=409, detail="版本已存在（不可覆盖）")
+    size_hint = getattr(package, "size", None)
+    if size_hint is not None and int(size_hint) > skill_market.MAX_PACKAGE_BYTES:
+        raise HTTPException(status_code=400, detail="包超过 50MB 限制")
     manifest_bytes = await manifest.read()
     if not manifest_bytes or len(manifest_bytes) > MAX_MANIFEST_BYTES:
         raise HTTPException(status_code=400, detail="manifest.yaml 为空或过大")
@@ -112,10 +116,28 @@ async def upload_version(skill_id: str, request: Request,
             "size_bytes": size}
 
 
+def _download_auth(request: Request) -> None:
+    raw = request.headers.get("authorization", "")
+    token = raw[7:].strip() if raw.lower().startswith("bearer ") else ""
+    if not token:
+        raise HTTPException(status_code=401, detail="缺少 Authorization")
+    try:
+        box_token.verify_box_token(token)
+        return
+    except box_token.BoxTokenError:
+        pass
+    try:
+        auth_core.decode_token(token)
+    except auth_core.AuthError as exc:
+        raise HTTPException(status_code=401, detail=str(exc))
+
+
 @router.get("/v1/platform/skills/{skill_id}/versions/{version}/download")
-def download_version(skill_id: str, version: str, request: Request,
-                     user: Dict[str, Any] = Depends(require_auth)):
+def download_version(skill_id: str, version: str, request: Request):
     check_rate_limit(request)
+    _download_auth(request)
+    if not skill_market.validate_version(version):
+        raise HTTPException(status_code=400, detail="version 非法")
     row = db.get_skill_version(skill_id, version)
     if not row:
         raise HTTPException(status_code=404, detail="版本不存在")
