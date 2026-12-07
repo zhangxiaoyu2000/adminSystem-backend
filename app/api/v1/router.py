@@ -84,3 +84,9 @@ api_router.include_router(platform_projects.router)
 from . import platform_boxes  # noqa: E402
 
 api_router.include_router(platform_boxes.router)
+
+
+# issue #127：GitHub API 代理（追加挂载）
+from . import github_proxy  # noqa: E402
+
+api_router.include_router(github_proxy.router)
