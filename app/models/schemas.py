@@ -717,3 +717,12 @@ class BoxMigrateRequest(BaseModel):
     # POST /v1/platform/boxes/{box_id}/migrate：target_host_id 可选
     target_host_id: Optional[str] = None
 
+
+# ---------------- LLM 设置（issue #130） ----------------
+
+class LLMSettingsRequest(BaseModel):
+    providers: Optional[Any] = None
+    models: Optional[Any] = None
+    budgets: Optional[Any] = None
+    policies: Optional[Any] = None
+
