@@ -1,6 +1,7 @@
 # -*- coding: utf-8 -*-
 """角色模板与项目角色（issue #134 / contracts-api 三·角色与技能，05 §3.2）。"""
 import json
+import logging
 from typing import Any, Dict, Optional
 
 from fastapi import APIRouter, Depends, HTTPException, Request
@@ -13,8 +14,10 @@ from app.models.schemas import (ProjectRoleRequest, ProjectRoleUpdateRequest,
 from app.services import audit, box_manifest
 
 router = APIRouter()
+logger = logging.getLogger("platform_roles")
 ROLE_KEYS = {"requirement_analyst", "frontend_dev", "backend_dev",
              "code_reviewer", "release_manager"}
+SESSION_VALUES = {"on_demand", "long_lived"}
 
 
 def _json(value: Any, default):
@@ -58,10 +61,33 @@ def _template_out(row):
         "key": row.get("key") or "",
         "name": row.get("name") or "",
         "skills": _json(row.get("skills"), []),
-        "session": _json(row.get("session"), {}),
-        "model_policy": _json(row.get("model_policy"), {}),
+        "session": _json(row.get("session"), ""),
+        "model_policy": _json(row.get("model_policy"), ""),
         "permissions": _json(row.get("permissions"), []),
     }
+
+
+def _valid_skills(value: Any) -> bool:
+    if not isinstance(value, list):
+        return False
+    for item in value:
+        if not isinstance(item, dict):
+            return False
+        if not str(item.get("id") or "") or not str(item.get("version") or ""):
+            return False
+    return True
+
+
+def _valid_repos(value: Any) -> bool:
+    return isinstance(value, list) and all(isinstance(x, str) for x in value)
+
+
+def _valid_session(value: Any) -> bool:
+    return isinstance(value, str) and value in SESSION_VALUES
+
+
+def _valid_policy(value: Any) -> bool:
+    return isinstance(value, str) and bool(value.strip())
 
 
 def _role_out(row):
@@ -71,8 +97,8 @@ def _role_out(row):
         "enabled": bool(row.get("enabled")),
         "skills": _json(row.get("skills"), []),
         "repos": _json(row.get("repos"), []),
-        "session": _json(row.get("session"), {}),
-        "model_policy": _json(row.get("model_policy"), {}),
+        "session": _json(row.get("session"), ""),
+        "model_policy": _json(row.get("model_policy"), ""),
         "resource": _json(row.get("resource"), {}),
     }
 
@@ -88,7 +114,7 @@ def _bump_manifest(project_id: int) -> None:
                               "cpu_cores": float(box.get("cpu_cores") or 2),
                               "disk_gb": int(box.get("disk_gb") or 10)})
     except Exception:  # noqa: BLE001
-        pass
+        logger.exception("bump manifest failed: project=%s", project_id)
 
 
 def _audit(request, user, action, target_type, target_id, detail=None):
@@ -115,14 +141,23 @@ def create_role_template(payload: RoleTemplateRequest, request: Request,
         raise HTTPException(status_code=400, detail="key 非法")
     if not name:
         raise HTTPException(status_code=400, detail="name 不能为空")
+    if not _valid_skills(payload.skills):
+        raise HTTPException(status_code=400, detail="skills 必须为 SkillRef 数组")
+    if not _valid_session(payload.session):
+        raise HTTPException(status_code=400,
+                            detail="session 必须为 on_demand|long_lived")
+    if not _valid_policy(payload.model_policy):
+        raise HTTPException(status_code=400, detail="model_policy 必须为非空字符串")
+    if not isinstance(payload.permissions, list):
+        raise HTTPException(status_code=400, detail="permissions 必须为数组")
     if db.get_role_template_by_key(key):
         raise HTTPException(status_code=409, detail="key 已存在")
     try:
         template_id = db.create_role_template(
-            key, name, json.dumps(payload.skills or [], ensure_ascii=False),
-            json.dumps(payload.session or {}, ensure_ascii=False),
-            json.dumps(payload.model_policy or {}, ensure_ascii=False),
-            json.dumps(payload.permissions or [], ensure_ascii=False))
+            key, name, json.dumps(payload.skills, ensure_ascii=False),
+            json.dumps(payload.session, ensure_ascii=False),
+            json.dumps(payload.model_policy, ensure_ascii=False),
+            json.dumps(payload.permissions, ensure_ascii=False))
     except Exception as exc:  # noqa: BLE001
         raise HTTPException(status_code=500, detail="模板创建失败: %s"
                             % str(exc)[:200])
@@ -150,15 +185,26 @@ def create_project_role(project_id: int, payload: ProjectRoleRequest,
     key = str(payload.key or "").strip()
     if key not in ROLE_KEYS:
         raise HTTPException(status_code=400, detail="key 非法")
+    if not _valid_skills(payload.skills):
+        raise HTTPException(status_code=400, detail="skills 必须为 SkillRef 数组")
+    if not _valid_repos(payload.repos):
+        raise HTTPException(status_code=400, detail="repos 必须为字符串数组")
+    if not _valid_session(payload.session):
+        raise HTTPException(status_code=400,
+                            detail="session 必须为 on_demand|long_lived")
+    if not _valid_policy(payload.model_policy):
+        raise HTTPException(status_code=400, detail="model_policy 必须为非空字符串")
+    if payload.resource is not None and not isinstance(payload.resource, dict):
+        raise HTTPException(status_code=400, detail="resource 必须为对象")
     if db.get_project_role_by_key(project_id, key):
         raise HTTPException(status_code=409, detail="角色已存在")
     try:
         role_id = db.create_project_role(
             project_id, key, bool(payload.enabled),
-            json.dumps(payload.skills or [], ensure_ascii=False),
-            json.dumps(payload.repos or [], ensure_ascii=False),
-            json.dumps(payload.session or {}, ensure_ascii=False),
-            json.dumps(payload.model_policy or {}, ensure_ascii=False),
+            json.dumps(payload.skills, ensure_ascii=False),
+            json.dumps(payload.repos, ensure_ascii=False),
+            json.dumps(payload.session, ensure_ascii=False),
+            json.dumps(payload.model_policy, ensure_ascii=False),
             json.dumps(payload.resource or {}, ensure_ascii=False))
     except Exception as exc:  # noqa: BLE001
         raise HTTPException(status_code=500, detail="角色创建失败: %s"
@@ -184,13 +230,30 @@ def update_project_role(project_id: int, role_id: int,
     for key in ("enabled",):
         if key in payload.model_fields_set:
             fields[key] = bool(getattr(payload, key))
-    for key in ("skills", "repos", "session", "model_policy", "resource"):
-        if key in payload.model_fields_set:
-            value = getattr(payload, key)
-            fields[key] = json.dumps(value if value is not None else
-                                     ({} if key in ("session", "model_policy",
-                                                    "resource") else []),
-                                     ensure_ascii=False)
+    if "skills" in payload.model_fields_set:
+        if not _valid_skills(payload.skills):
+            raise HTTPException(status_code=400, detail="skills 必须为 SkillRef 数组")
+        fields["skills"] = json.dumps(payload.skills, ensure_ascii=False)
+    if "repos" in payload.model_fields_set:
+        if not _valid_repos(payload.repos):
+            raise HTTPException(status_code=400, detail="repos 必须为字符串数组")
+        fields["repos"] = json.dumps(payload.repos, ensure_ascii=False)
+    if "session" in payload.model_fields_set:
+        if not _valid_session(payload.session):
+            raise HTTPException(status_code=400,
+                                detail="session 必须为 on_demand|long_lived")
+        fields["session"] = json.dumps(payload.session, ensure_ascii=False)
+    if "model_policy" in payload.model_fields_set:
+        if not _valid_policy(payload.model_policy):
+            raise HTTPException(status_code=400,
+                                detail="model_policy 必须为非空字符串")
+        fields["model_policy"] = json.dumps(payload.model_policy,
+                                            ensure_ascii=False)
+    if "resource" in payload.model_fields_set:
+        if payload.resource is not None and not isinstance(payload.resource, dict):
+            raise HTTPException(status_code=400, detail="resource 必须为对象")
+        fields["resource"] = json.dumps(payload.resource or {},
+                                        ensure_ascii=False)
     if not fields:
         return _role_out(row)
     db.update_project_role(role_id, fields)

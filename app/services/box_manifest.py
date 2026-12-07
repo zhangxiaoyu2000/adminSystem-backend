@@ -134,8 +134,8 @@ def build_manifest(project_id: int, box_id: str,
         "enabled": bool(r.get("enabled")),
         "skills": _parse_json(r.get("skills"), []),
         "repos": _parse_json(r.get("repos"), []),
-        "session": _parse_json(r.get("session"), {}),
-        "model_policy": _parse_json(r.get("model_policy"), {}),
+        "session": _parse_json(r.get("session"), ""),
+        "model_policy": _parse_json(r.get("model_policy"), ""),
         "resource": _parse_json(r.get("resource"), {}),
     } for r in roles_rows]
     repos = [{
