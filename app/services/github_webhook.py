@@ -19,7 +19,7 @@ from typing import Any, Dict, Optional
 from app.core import crypto
 from app.core.config import load_config
 from app.db import database as db
-from app.services import event_center
+from app.services import audit, event_center
 
 logger = logging.getLogger(__name__)
 
@@ -217,9 +217,113 @@ def normalize(event: str, payload: Dict[str, Any]) -> Optional[Dict[str, Any]]:
     return None
 
 
+INSTALLATION_STATUS = {
+    "created": "active",
+    "unsuspend": "active",
+    "suspend": "suspended",
+    "deleted": "deleted",
+}
+
+
+def _installation_payload(payload: Dict[str, Any]):
+    installation = payload.get("installation") if isinstance(
+        payload.get("installation"), dict) else {}
+    try:
+        installation_id = int(installation.get("id") or 0)
+    except (TypeError, ValueError):
+        installation_id = 0
+    account = installation.get("account") if isinstance(
+        installation.get("account"), dict) else {}
+    return installation_id, str(account.get("login") or "")
+
+
+def _installation_repos(row: Optional[Dict[str, Any]]) -> list:
+    if not row:
+        return []
+    raw = row.get("repos")
+    if isinstance(raw, list):
+        return [str(item) for item in raw]
+    if isinstance(raw, str) and raw.strip():
+        try:
+            parsed = json.loads(raw)
+            return [str(item) for item in parsed] if isinstance(parsed, list) else []
+        except Exception:
+            return []
+    return []
+
+
+def _payload_repos(payload: Dict[str, Any], key: str) -> list:
+    items = payload.get(key)
+    if not isinstance(items, list):
+        return []
+    names = []
+    for item in items:
+        if isinstance(item, dict) and item.get("full_name"):
+            names.append(str(item.get("full_name")))
+    return names
+
+
+def handle_installation_event(github_event: str,
+                              payload: Dict[str, Any]) -> Dict[str, Any]:
+    """处理 installation / installation_repositories 事件（issue #188）。"""
+    action = str(payload.get("action") or "")
+    installation_id, payload_owner = _installation_payload(payload)
+    if installation_id <= 0:
+        return {"ok": True, "ignored": "missing_installation"}
+    row = db.get_github_installation(installation_id)
+    owner = str((row or {}).get("owner") or payload_owner)
+    repos = _installation_repos(row)
+    status = str((row or {}).get("status") or "active")
+    if github_event == "installation":
+        if action in INSTALLATION_STATUS:
+            status = INSTALLATION_STATUS[action]
+        elif action == "new_permissions_accepted":
+            status = status or "active"
+        else:
+            return {"ok": True, "ignored": "unsupported_action",
+                    "action": action}
+        if action == "created":
+            created_repos = _payload_repos(payload, "repositories")
+            if created_repos:
+                repos = created_repos
+        db.upsert_github_installation(
+            installation_id, owner,
+            json.dumps(repos, ensure_ascii=False), status)
+        audit.write_audit("github-webhook",
+                          "github.installation.%s" % (action or "updated"),
+                          "installation", installation_id,
+                          detail={"status": status, "repos": len(repos)})
+        return {"ok": True, "installation_id": installation_id,
+                "status": status, "repos": len(repos)}
+    if github_event == "installation_repositories":
+        if action == "added":
+            for name in _payload_repos(payload, "repositories_added"):
+                if name not in repos:
+                    repos.append(name)
+        elif action == "removed":
+            removed = set(_payload_repos(payload, "repositories_removed"))
+            repos = [name for name in repos if name not in removed]
+        else:
+            return {"ok": True, "ignored": "unsupported_action",
+                    "action": action}
+        db.upsert_github_installation(
+            installation_id, owner,
+            json.dumps(repos, ensure_ascii=False), status)
+        audit.write_audit("github-webhook",
+                          "github.installation.repositories.%s" % action,
+                          "installation", installation_id,
+                          detail={"status": status, "repos": len(repos)})
+        return {"ok": True, "installation_id": installation_id,
+                "status": status, "repos": len(repos)}
+    return {"ok": True, "ignored": "unsupported_event",
+            "github_event": github_event}
+
+
 def handle_event(github_event: str, payload: Dict[str, Any],
                  delivery_id: str = "") -> Dict[str, Any]:
     """处理已验签的 webhook：唯一映射仓库 → 先写快照 → 再发布事件。"""
+    if github_event in ("installation", "installation_repositories"):
+        return handle_installation_event(github_event, payload)
     repo_row, reason, full_name = _resolve_repo(payload)
     if not repo_row:
         return {"ok": True, "ignored": reason, "repo_full_name": full_name}
