@@ -77,18 +77,25 @@ def apply_project(project_id: int, payload: ProjectApplicationRequest,
     check_rate_limit(request)
     _project(project_id)
     uid = _uid(user)
-    if db.get_project_member(project_id, uid):
-        raise HTTPException(status_code=409, detail="已是项目成员")
-    if db.get_pending_application(project_id, uid):
-        raise HTTPException(status_code=409, detail="已有待审批申请")
     reason = str(payload.reason or "").strip()
     if not reason:
         raise HTTPException(status_code=400, detail="reason 不能为空")
+    lock_name = "project-apply:%d:%d" % (project_id, uid)
+    lock = db.acquire_named_lock(lock_name, 10)
+    if lock is None:
+        raise HTTPException(status_code=409, detail="申请正在处理，请稍后重试")
     try:
-        app_id = db.create_project_application(project_id, uid, reason)
-    except Exception as exc:  # noqa: BLE001
-        raise HTTPException(status_code=500, detail="申请创建失败: %s"
-                            % str(exc)[:200])
+        if db.get_project_member(project_id, uid):
+            raise HTTPException(status_code=409, detail="已是项目成员")
+        if db.get_pending_application(project_id, uid):
+            raise HTTPException(status_code=409, detail="已有待审批申请")
+        try:
+            app_id = db.create_project_application(project_id, uid, reason)
+        except Exception as exc:  # noqa: BLE001
+            raise HTTPException(status_code=500, detail="申请创建失败: %s"
+                                % str(exc)[:200])
+    finally:
+        db.release_named_lock(lock, lock_name)
     audit.write_audit(user.get("sub") or "unknown", "project.application.create",
                       "project_application", app_id, ip=get_client_ip(request),
                       detail={"project_id": project_id})
@@ -122,7 +129,7 @@ def approve_application(project_id: int, application_id: int,
                         user: Dict[str, Any] = Depends(require_auth)):
     check_rate_limit(request)
     _project(project_id)
-    _admin_member(project_id, user)
+    member = _admin_member(project_id, user)
     app = db.get_project_application(application_id)
     if not app or int(app.get("project_id") or 0) != int(project_id):
         raise HTTPException(status_code=404, detail="申请不存在")
@@ -131,9 +138,12 @@ def approve_application(project_id: int, application_id: int,
     role = str((payload.role if payload else None) or "viewer")
     if role not in ROLES:
         raise HTTPException(status_code=400, detail="role 非法")
-    if not db.review_project_application(application_id, "approved", role, _uid(user)):
+    if role in ("owner", "admin") and not member.get("admin") \
+            and str(member.get("role")) != "owner":
+        raise HTTPException(status_code=403,
+                            detail="仅项目 owner 可授予 owner/admin")
+    if not db.approve_project_application(application_id, role, _uid(user)):
         raise HTTPException(status_code=409, detail="申请已处理")
-    db.add_project_member(project_id, int(app["user_id"]), role)
     audit.write_audit(user.get("sub") or "unknown", "project.application.approve",
                       "project_application", application_id,
                       ip=get_client_ip(request),

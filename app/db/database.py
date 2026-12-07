@@ -5362,3 +5362,42 @@ def review_project_application(application_id: int, status: str, role: str,
         if conn:
             conn.close()
 
+
+def approve_project_application(application_id: int, role: str,
+                                reviewed_by: int) -> bool:
+    """审批通过 + 成员 upsert 同一事务（防「已通过但无成员」）。"""
+    conn = None
+    try:
+        conn = get_conn()
+        with conn.cursor() as cur:
+            conn.begin()
+            cur.execute(
+                "SELECT project_id,user_id,status FROM project_applications "
+                "WHERE id=%s FOR UPDATE", (int(application_id),))
+            row = cur.fetchone()
+            if not row or str(row.get("status")) != "pending":
+                conn.rollback()
+                return False
+            project_id = int(row["project_id"])
+            user_id = int(row["user_id"])
+            cur.execute(
+                "UPDATE project_applications SET status='approved',role=%s,"
+                "reviewed_by=%s,reviewed_at=NOW() WHERE id=%s",
+                (str(role)[:16], int(reviewed_by), int(application_id)))
+            cur.execute(
+                "INSERT INTO project_members (project_id,user_id,role) "
+                "VALUES (%s,%s,%s) ON DUPLICATE KEY UPDATE role=VALUES(role)",
+                (project_id, user_id, str(role)[:16]))
+            conn.commit()
+            return True
+    except Exception:
+        if conn:
+            try:
+                conn.rollback()
+            except Exception:
+                pass
+        raise
+    finally:
+        if conn:
+            conn.close()
+
