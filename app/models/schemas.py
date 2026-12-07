@@ -494,6 +494,9 @@ class ProgressRecentItem(BaseModel):
     created_at: str
     source: str = ""
     role: Optional[str] = None
+    repo_id: Optional[Any] = None
+    issue: Optional[Any] = None
+    pr: Optional[Any] = None
 
 
 class ProgressProjectSummary(BaseModel):

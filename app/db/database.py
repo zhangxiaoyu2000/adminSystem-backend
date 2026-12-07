@@ -2083,7 +2083,7 @@ def insert_progress_event(project_id: int, project_name: str, skill: str,
                 "VALUES (%s,%s,%s,%s,%s,%s,%s,%s,%s,%s,%s,%s)",
                 (int(project_id), str(project_name)[:128], str(skill)[:64],
                  str(stage)[:32], str(status)[:32], detail_text,
-                 created_at or now_str(), str(source or "")[:16],
+                 created_at or now_str(), str(source or "skill")[:16],
                  (str(role)[:64] if role else None),
                  (str(repo_id)[:64] if repo_id is not None else None),
                  (str(issue)[:32] if issue is not None else None),
@@ -4395,14 +4395,14 @@ def insert_box_progress_event(project_id: int, role: str, repo_id: Any,
             cur.execute(
                 "INSERT INTO ai_progress_events (project_id,project_name,skill,"
                 "stage,status,detail,source,role,repo_id,issue,pr,created_at) "
-                "VALUES (%s,%s,'',%s,%s,%s,'box',%s,%s,%s,%s,NOW())",
+                "VALUES (%s,%s,'',%s,%s,%s,'box',%s,%s,%s,%s,%s)",
                 (int(project_id), project_name,
                  str(stage)[:32], str(status_val)[:32],
                  json.dumps(payload, ensure_ascii=False)[:60000],
                  str(role)[:64],
                  None if repo_id is None else str(repo_id)[:64],
                  None if issue is None else str(issue)[:32],
-                 None if pr is None else str(pr)[:32]))
+                 None if pr is None else str(pr)[:32], now_str()))
             event_id = int(cur.lastrowid)
             conn.commit()
             return event_id
