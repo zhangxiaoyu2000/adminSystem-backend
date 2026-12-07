@@ -302,3 +302,34 @@ def create_tag(repo: Dict[str, Any], payload: Dict[str, Any]) -> Dict[str, Any]:
         "ref": "refs/tags/%s" % tag, "sha": tag_sha})
     return {"tag": tag, "commit": commit, "sha": tag_sha,
             "ref": (ref.get("ref") or "refs/tags/%s" % tag)}
+
+
+# ---------------- Deploy Key（issue #186） ----------------
+
+def create_deploy_key(repo: Dict[str, Any], public_key: str, title: str,
+                      read_only: bool = False) -> int:
+    """登记 deploy key，返回 GitHub key id。"""
+    data = _call(repo, "POST", _repo_path(repo) + "/keys", {
+        "title": str(title or "ai-platform deploy key")[:255],
+        "key": str(public_key or "").strip(),
+        "read_only": bool(read_only),
+    })
+    key_id = int(data.get("id") or 0)
+    if key_id <= 0:
+        raise GitHubAPIError(502, "GITHUB_UNAVAILABLE",
+                             "GitHub 未返回 deploy key id")
+    return key_id
+
+
+def list_deploy_keys(repo: Dict[str, Any]) -> list:
+    """列出仓库 deploy keys（用于清理迁移前无 github id 的旧 key）。"""
+    data = _call(repo, "GET", _repo_path(repo) + "/keys")
+    if isinstance(data.get("data"), list):
+        return data["data"]
+    return data if isinstance(data, list) else []
+
+
+def delete_deploy_key(repo: Dict[str, Any], key_id: int) -> None:
+    """删除 GitHub 上的 deploy key（204 无响应体）。"""
+    _call(repo, "DELETE", _repo_path(repo) + "/keys/%d" % int(key_id))
+

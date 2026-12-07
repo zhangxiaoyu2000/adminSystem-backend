@@ -39,19 +39,24 @@ class GithubAppUnitTest(unittest.TestCase):
 
     def test_generate_deploy_key_uses_repo_pk(self):
         repo = {"id": 7, "repo_id": "repo_7", "project_id": 1}
+        from app.services import github_api
         with mock.patch.object(github_app, "_resolve_owned_repo",
                                return_value=repo), \
                 mock.patch.object(github_app.db, "save_deploy_key",
                                   return_value=True) as save, \
                 mock.patch.object(github_app.db, "get_deploy_key",
                                   return_value=None), \
+                mock.patch.object(github_api, "create_deploy_key",
+                                  return_value=55) as create, \
                 mock.patch.object(github_app.audit, "write_audit"):
             out = github_app.generate_deploy_key(1, "repo_7")
         self.assertEqual(out["repo_id"], 7)
         self.assertEqual(out["repo_key"], "repo_7")
         self.assertTrue(out["public_key"].startswith("ssh-ed25519 "))
-        self.assertIn("BEGIN PRIVATE KEY", out["private_key_pem"])
+        self.assertNotIn("private_key_pem", out)
         self.assertEqual(save.call_args[0][0], 7)
+        self.assertEqual(save.call_args[0][4], 55)
+        create.assert_called_once()
 
     def test_cross_project_repo_rejected(self):
         with mock.patch.object(github_app.db, "resolve_project_repo_pk",

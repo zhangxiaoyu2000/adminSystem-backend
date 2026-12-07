@@ -4926,7 +4926,8 @@ def upsert_github_installation(installation_id: int, owner: str,
 
 
 def save_deploy_key(repo_pk: int, deploy_key_ref: str, public_key: str,
-                    private_key_enc: str) -> bool:
+                    private_key_enc: str,
+                    github_key_id: Optional[int] = None) -> bool:
     conn = None
     try:
         conn = get_conn()
@@ -4934,9 +4935,10 @@ def save_deploy_key(repo_pk: int, deploy_key_ref: str, public_key: str,
             conn.begin()
             cur.execute(
                 "UPDATE project_repos SET deploy_key_ref=%s,deploy_key_public=%s,"
-                "deploy_key_private_enc=%s,deploy_key_created_at=NOW() "
-                "WHERE id=%s",
+                "deploy_key_private_enc=%s,deploy_key_created_at=NOW(),"
+                "deploy_key_github_id=%s WHERE id=%s",
                 (str(deploy_key_ref)[:128], str(public_key), str(private_key_enc),
+                 int(github_key_id) if github_key_id else None,
                  int(repo_pk)))
             ok = int(cur.rowcount or 0) > 0
             conn.commit()
@@ -4961,8 +4963,8 @@ def get_deploy_key(repo_pk: int) -> Optional[Dict[str, Any]]:
         with conn.cursor() as cur:
             cur.execute(
                 "SELECT id,repo_id,deploy_key_ref,deploy_key_public,"
-                "deploy_key_created_at FROM project_repos WHERE id=%s "
-                "LIMIT 1", (int(repo_pk),))
+                "deploy_key_github_id,deploy_key_created_at FROM project_repos "
+                "WHERE id=%s LIMIT 1", (int(repo_pk),))
             return cur.fetchone()
     finally:
         if conn:
@@ -4995,6 +4997,7 @@ def revoke_deploy_key(repo_pk: int) -> bool:
             cur.execute(
                 "UPDATE project_repos SET deploy_key_ref=NULL,"
                 "deploy_key_public=NULL,deploy_key_private_enc=NULL,"
+                "deploy_key_github_id=NULL,"
                 "deploy_key_created_at=NULL WHERE id=%s", (int(repo_pk),))
             ok = int(cur.rowcount or 0) > 0
             conn.commit()
@@ -6569,3 +6572,20 @@ def consume_github_app_state(nonce: str):
         if conn:
             conn.close()
 
+
+# ---------------- GitHub deploy key id（issue #186） ----------------
+
+def get_deploy_key_github_id(repo_pk: int):
+    conn = None
+    try:
+        conn = get_conn()
+        with conn.cursor() as cur:
+            cur.execute(
+                "SELECT deploy_key_github_id FROM project_repos WHERE id=%s "
+                "LIMIT 1", (int(repo_pk),))
+            row = cur.fetchone()
+            value = (row or {}).get("deploy_key_github_id")
+            return int(value) if value else None
+    finally:
+        if conn:
+            conn.close()

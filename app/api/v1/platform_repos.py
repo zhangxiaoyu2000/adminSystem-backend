@@ -20,7 +20,8 @@ from app.api.deps import check_rate_limit
 from app.core.security import get_client_ip, require_any_permission
 from app.db import database as db
 from app.models.schemas import ProjectRepoRequest
-from app.services import audit, github_api, github_app_install, repo_sync
+from app.services import (audit, github_api, github_app, github_app_install,
+                          repo_sync)
 
 router = APIRouter()
 
@@ -234,6 +235,34 @@ def delete_project_repo(project_id: int, repo_id: str, request: Request,
                       detail={"project_id": project_id,
                               "full_name": repo.get("full_name") or ""})
     return {"deleted": True}
+
+
+@router.post("/v1/platform/projects/{project_id}/repos/{repo_id}/deploy-key",
+             tags=["platform"])
+def create_repo_deploy_key(project_id: int, repo_id: str, request: Request,
+                           user: Dict[str, Any] = Depends(
+                               require_any_permission("cd:manage",
+                                                      "platform:admin"))):
+    """生成/轮换 deploy key 并在 GitHub 登记（issue #186）。"""
+    check_rate_limit(request)
+    _check_project(project_id, user)
+    repo = _resolve_repo(project_id, repo_id)
+    try:
+        result = github_app.generate_deploy_key(
+            project_id, int(repo["id"]), actor=user.get("sub") or "unknown")
+    except github_app.DeployKeyError as exc:
+        raise HTTPException(status_code=502, detail=str(exc)[:300])
+    except github_api.GitHubAPIError as exc:
+        raise HTTPException(status_code=502,
+                            detail="GitHub 登记 deploy key 失败: %s"
+                                   % str(exc.message or exc)[:200])
+    return {
+        "repo_id": int(result.get("repo_id") or repo["id"]),
+        "repo_key": result.get("repo_key") or repo.get("repo_id") or "",
+        "deploy_key_ref": result.get("deploy_key_ref") or "",
+        "public_key": result.get("public_key") or "",
+        "created_at": result.get("created_at"),
+    }
 
 
 @router.post("/v1/platform/projects/{project_id}/repos/sync", tags=["platform"])
