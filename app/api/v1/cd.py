@@ -20,9 +20,9 @@ from fastapi import APIRouter, Depends, HTTPException, Request
 
 from app.api.deps import check_rate_limit
 from app.core import crypto
-from app.core.security import require_permission
+from app.core.security import get_client_ip, require_permission
 from app.db import database as db
-from app.services import box_lifecycle, host_scheduler
+from app.services import audit, box_lifecycle, host_scheduler
 from app.models.schemas import (
     CdDeleteResponse, CdFolderCreateRequest, CdFolderOut, CdFolderUpdateRequest,
     CdProjectCreateRequest, CdProjectItem, CdProjectOut, CdProjectUpdateRequest,
@@ -560,12 +560,31 @@ async def update_cd_project(request: Request, project_id: int,
 @router.delete("/v1/cd/projects/{project_id}", response_model=CdDeleteResponse, tags=["cd"])
 async def delete_cd_project(request: Request, project_id: int,
                             user: Dict[str, Any] = Depends(require_permission("cd:manage"))):
-    """删除项目：404；单事务级联删除钩子/执行记录/日志行，成功出参 { "deleted": true }。"""
-    check_rate_limit(request)
+    """项目全量删除：先销毁未销毁盒子，再事务级联删除平台数据；审计保留。
 
-    # 级联删除（子表在前：logs → deployments → hooks → projects），
-    # 项目不存在时各表 0 行空转，按 404 处理
-    counts = await db.async_call(db.delete_cd_project_cascade, int(project_id))
+    项目不存在 404；盒子销毁失败 500（不进入删除事务）；事务失败整体回滚。
+    """
+    check_rate_limit(request)
+    project = await db.async_call(db.get_project_runtime, int(project_id))
+    if not project:
+        raise HTTPException(status_code=404, detail="项目不存在")
+    box = await db.async_call(db.get_box_by_project, int(project_id))
+    if box:
+        try:
+            await asyncio.to_thread(box_lifecycle.destroy, box["box_id"])
+        except Exception as exc:  # noqa: BLE001
+            raise HTTPException(status_code=500,
+                                detail="盒子销毁失败: %s" % str(exc)[:300])
+    actor = user.get("username") or user.get("sub") or "unknown"
+    audit.write_audit(actor, "project.delete", "project", project_id,
+                      ip=get_client_ip(request),
+                      detail={"name": project.get("name") or "",
+                              "actor": actor})
+    try:
+        counts = await db.async_call(db.delete_project_full, int(project_id))
+    except Exception as exc:  # noqa: BLE001
+        raise HTTPException(status_code=500,
+                            detail="项目删除失败: %s" % str(exc)[:300])
     if not counts or int(counts.get("projects", 0)) == 0:
         raise HTTPException(status_code=404, detail="项目不存在")
     return {"deleted": True}

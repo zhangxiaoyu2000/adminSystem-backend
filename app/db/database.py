@@ -5899,3 +5899,137 @@ def delete_box_record(box_id: str):
         if conn:
             conn.close()
 
+
+# ---------------- 项目全量删除（issue #171） ----------------
+
+def delete_project_full(project_id: int):
+    """单事务级联删除项目全部平台数据；audit_logs 保留。"""
+    conn = None
+    try:
+        conn = get_conn()
+        with conn.cursor() as cur:
+            conn.begin()
+            cur.execute("SELECT id,name FROM cd_projects WHERE id=%s FOR UPDATE",
+                        (int(project_id),))
+            project = cur.fetchone()
+            if not project:
+                conn.rollback()
+                return None
+            repo_rows = []
+            cur.execute("SELECT id,repo_id FROM project_repos WHERE project_id=%s",
+                        (int(project_id),))
+            repo_rows = cur.fetchall() or []
+            repo_keys = set()
+            for row in repo_rows:
+                if row.get("id") is not None:
+                    repo_keys.add(str(row["id"]))
+                if row.get("repo_id"):
+                    repo_keys.add(str(row["repo_id"]))
+
+            counts = {}
+            cur.execute("DELETE FROM ai_progress_events WHERE project_id=%s",
+                        (int(project_id),))
+            counts["progress"] = int(cur.rowcount or 0)
+            cur.execute(
+                "DELETE FROM ai_chat_messages WHERE chat_id IN "
+                "(SELECT id FROM ai_chat_sessions WHERE project_id=%s)",
+                (int(project_id),))
+            counts["chat_messages"] = int(cur.rowcount or 0)
+            cur.execute("DELETE FROM ai_chat_sessions WHERE project_id=%s",
+                        (int(project_id),))
+            counts["chat_sessions"] = int(cur.rowcount or 0)
+            cur.execute("DELETE FROM agent_states WHERE project_id=%s",
+                        (int(project_id),))
+            counts["agent_states"] = int(cur.rowcount or 0)
+            cur.execute("DELETE FROM agent_sessions WHERE project_id=%s",
+                        (int(project_id),))
+            counts["agent_sessions"] = int(cur.rowcount or 0)
+            cur.execute(
+                "DELETE FROM release_repos WHERE release_id IN "
+                "(SELECT id FROM releases WHERE project_id=%s)",
+                (int(project_id),))
+            counts["release_repos"] = int(cur.rowcount or 0)
+            cur.execute("DELETE FROM releases WHERE project_id=%s",
+                        (int(project_id),))
+            counts["releases"] = int(cur.rowcount or 0)
+            if repo_keys:
+                placeholders = ",".join(["%s"] * len(repo_keys))
+                args = tuple(repo_keys)
+                cur.execute("DELETE FROM issue_snapshots WHERE repo_id IN ("
+                            + placeholders + ")", args)
+                counts["issue_snapshots"] = int(cur.rowcount or 0)
+                cur.execute("DELETE FROM pr_snapshots WHERE repo_id IN ("
+                            + placeholders + ")", args)
+                counts["pr_snapshots"] = int(cur.rowcount or 0)
+            else:
+                counts["issue_snapshots"] = 0
+                counts["pr_snapshots"] = 0
+            try:
+                cur.execute(
+                    "DELETE FROM outbox_events WHERE "
+                    "JSON_UNQUOTE(JSON_EXTRACT(payload,'$.project_id'))=%s",
+                    (str(int(project_id)),))
+                counts["outbox"] = int(cur.rowcount or 0)
+            except Exception:
+                counts["outbox"] = 0
+            cur.execute(
+                "DELETE FROM event_deliveries WHERE box_id IN "
+                "(SELECT box_id FROM boxes WHERE project_id=%s) OR "
+                "subscription_id IN (SELECT subscription_id FROM "
+                "event_subscriptions WHERE project_id=%s)",
+                (int(project_id), int(project_id)))
+            counts["event_deliveries"] = int(cur.rowcount or 0)
+            cur.execute("DELETE FROM event_subscriptions WHERE project_id=%s",
+                        (int(project_id),))
+            counts["event_subscriptions"] = int(cur.rowcount or 0)
+            cur.execute(
+                "DELETE FROM box_manifests WHERE box_id IN "
+                "(SELECT box_id FROM boxes WHERE project_id=%s)",
+                (int(project_id),))
+            counts["box_manifests"] = int(cur.rowcount or 0)
+            cur.execute("DELETE FROM boxes WHERE project_id=%s",
+                        (int(project_id),))
+            counts["boxes"] = int(cur.rowcount or 0)
+            cur.execute("DELETE FROM project_repos WHERE project_id=%s",
+                        (int(project_id),))
+            counts["project_repos"] = int(cur.rowcount or 0)
+            cur.execute("DELETE FROM project_roles WHERE project_id=%s",
+                        (int(project_id),))
+            counts["project_roles"] = int(cur.rowcount or 0)
+            cur.execute("DELETE FROM project_members WHERE project_id=%s",
+                        (int(project_id),))
+            counts["project_members"] = int(cur.rowcount or 0)
+            cur.execute("DELETE FROM project_applications WHERE project_id=%s",
+                        (int(project_id),))
+            counts["project_applications"] = int(cur.rowcount or 0)
+            cur.execute(
+                "DELETE FROM cd_deployment_logs WHERE deployment_id IN "
+                "(SELECT id FROM cd_deployments WHERE project_id=%s)",
+                (int(project_id),))
+            counts["deployment_logs"] = int(cur.rowcount or 0)
+            cur.execute("DELETE FROM cd_deployments WHERE project_id=%s",
+                        (int(project_id),))
+            counts["deployments"] = int(cur.rowcount or 0)
+            cur.execute("DELETE FROM cd_hooks WHERE project_id=%s",
+                        (int(project_id),))
+            counts["hooks"] = int(cur.rowcount or 0)
+            cur.execute("DELETE FROM cd_projects WHERE id=%s",
+                        (int(project_id),))
+            counts["projects"] = int(cur.rowcount or 0)
+            if counts["projects"] == 0:
+                conn.rollback()
+                return counts
+            conn.commit()
+            counts["name"] = project.get("name") or ""
+            return counts
+    except Exception:
+        if conn:
+            try:
+                conn.rollback()
+            except Exception:
+                pass
+        raise
+    finally:
+        if conn:
+            conn.close()
+
