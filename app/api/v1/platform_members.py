@@ -8,7 +8,8 @@ from fastapi import APIRouter, Depends, HTTPException, Request
 from app.api.deps import check_rate_limit
 from app.core.security import get_client_ip, require_auth
 from app.db import database as db
-from app.models.schemas import ProjectApplicationRequest, ProjectApproveRequest
+from app.models.schemas import (ProjectApplicationRequest, ProjectApproveRequest,
+                                ProjectMemberRoleRequest)
 from app.services import audit
 
 router = APIRouter()
@@ -68,6 +69,53 @@ def list_members(project_id: int, request: Request,
         "role": row.get("role") or "viewer",
         "joined_at": _fmt(row.get("joined_at")),
     } for row in db.list_project_members_with_users(project_id)]
+
+
+@router.patch("/v1/platform/projects/{project_id}/members/{user_id}",
+              tags=["platform"])
+def update_member(project_id: int, user_id: int,
+                  payload: ProjectMemberRoleRequest, request: Request,
+                  user: Dict[str, Any] = Depends(require_auth)):
+    """修改成员角色（P1-03）：owner/admin；最后 owner 不可降级（409）。"""
+    check_rate_limit(request)
+    _project(project_id)
+    _admin_member(project_id, user)
+    role = str(payload.role or "").strip()
+    if role not in ROLES:
+        raise HTTPException(status_code=400, detail="role 非法")
+    try:
+        ok = db.update_project_member_role(project_id, int(user_id), role)
+    except ValueError as exc:
+        raise HTTPException(status_code=409, detail=str(exc))
+    if not ok:
+        raise HTTPException(status_code=404, detail="成员不存在")
+    audit.write_audit(user.get("sub") or "unknown", "project.member.update",
+                      "project_member", "%s:%s" % (project_id, user_id),
+                      ip=get_client_ip(request),
+                      detail={"project_id": project_id, "user_id": user_id,
+                              "role": role})
+    return {"user_id": int(user_id), "role": role}
+
+
+@router.delete("/v1/platform/projects/{project_id}/members/{user_id}",
+               tags=["platform"])
+def remove_member(project_id: int, user_id: int, request: Request,
+                  user: Dict[str, Any] = Depends(require_auth)):
+    """移除成员（P1-03）：owner/admin；最后 owner 不可移除（409）。"""
+    check_rate_limit(request)
+    _project(project_id)
+    _admin_member(project_id, user)
+    try:
+        ok = db.remove_project_member(project_id, int(user_id))
+    except ValueError as exc:
+        raise HTTPException(status_code=409, detail=str(exc))
+    if not ok:
+        raise HTTPException(status_code=404, detail="成员不存在")
+    audit.write_audit(user.get("sub") or "unknown", "project.member.remove",
+                      "project_member", "%s:%s" % (project_id, user_id),
+                      ip=get_client_ip(request),
+                      detail={"project_id": project_id, "user_id": user_id})
+    return {"deleted": True}
 
 
 @router.post("/v1/platform/projects/{project_id}/applications", tags=["platform"])

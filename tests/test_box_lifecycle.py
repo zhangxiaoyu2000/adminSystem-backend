@@ -84,6 +84,27 @@ class LifecycleUnitTest(unittest.TestCase):
         cmd.assert_called_once()
         upd.assert_called_with("b1", {"state": "destroyed", "generation": 3})
 
+    def test_create_failure_before_box_persist_keeps_runtime(self):
+        with mock.patch.object(box_lifecycle.db, "get_box_by_project",
+                               return_value=None), \
+                mock.patch.object(box_lifecycle.db, "get_project_runtime",
+                                  return_value={"generation": 4}), \
+                mock.patch.object(box_lifecycle, "_project_lock",
+                                  return_value=object()), \
+                mock.patch.object(box_lifecycle, "_unlock"), \
+                mock.patch.object(box_lifecycle.host_scheduler, "reserve_host",
+                                  side_effect=RuntimeError("no host")), \
+                mock.patch.object(box_lifecycle.db, "upsert_box") as upsert, \
+                mock.patch.object(box_lifecycle.db,
+                                  "update_cd_project_status") as set_status, \
+                mock.patch.object(box_lifecycle.db,
+                                  "update_cd_project_runtime") as set_runtime:
+            with self.assertRaises(box_lifecycle.BoxLifecycleError):
+                box_lifecycle.create(1, 1024, 1, 5)
+        upsert.assert_not_called()
+        set_status.assert_called_once_with(1, "failed")
+        set_runtime.assert_not_called()
+
 
 if __name__ == "__main__":
     unittest.main()

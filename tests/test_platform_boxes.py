@@ -31,6 +31,21 @@ class PlatformBoxesUnitTest(unittest.TestCase):
             self.assertEqual(platform_boxes._command_error(exc).status_code,
                              status)
 
+    def test_stats_passthrough_new_fields(self):
+        out = platform_boxes._stats_out("b1", {
+            "cpu_percent": 0.5, "memory_used_mb": 246,
+            "memory_limit_mb": 3072, "disk_used_gb": 0,
+            "disk_used_mb": 246, "disk_known": True, "disk_limit_gb": 10})
+        self.assertEqual(out["disk_used_mb"], 246)
+        self.assertTrue(out["disk_known"])
+
+    def test_stats_old_agent_fallback(self):
+        out = platform_boxes._stats_out("b1", {
+            "disk_used_gb": 2, "disk_limit_gb": 10})
+        self.assertEqual(out["disk_used_mb"], 2048)
+        self.assertTrue(out["disk_known"])
+        self.assertFalse(platform_boxes._stats_out("b1", {})["disk_known"])
+
 
 if __name__ == "__main__":
     unittest.main()

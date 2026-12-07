@@ -19,7 +19,7 @@ from app.api.deps import check_rate_limit
 from app.core.security import (get_client_ip, require_any_permission,
                                require_permission)
 from app.db import database as db
-from app.services import audit, box_lifecycle
+from app.services import audit, box_lifecycle, project_state
 
 router = APIRouter()
 
@@ -43,12 +43,14 @@ def _repos(project_id: int):
 def _detail(project: Dict[str, Any]) -> Dict[str, Any]:
     project_id = int(project["id"])
     box = db.get_box_by_project(project_id)
+    box_state = str((box or {}).get("state") or "none")
     return {
         "project_id": project_id,
         "name": project.get("name") or "",
-        "status": project.get("status") or "running",
+        "status": project_state.effective_status(project, box),
         "host_id": project.get("host_id") or "",
-        "box_status": (box or {}).get("state") or "none",
+        "box_status": box_state,
+        "box_state": box_state,
         "generation": int(project.get("generation") or 0),
         "repos": _repos(project_id),
         "roles": _roles(project_id),

@@ -40,13 +40,13 @@ def _host_out(row: Dict[str, Any]) -> Dict[str, Any]:
     total_mem = int(row.get("total_memory_mb") or 0)
     reserved_mem = int(row.get("reserved_memory_mb") or 0)
     available = row.get("available_memory_mb")
-    if available in (None, 0) and total_mem:
-        # 04 §3.1：available = total - reserved - used（不能用 total-used 漏掉预留）
+    if available is None:
+        # 兼容旧行：04 §3.1 available = total - reserved - used
         available = max(total_mem - reserved_mem - used_mem, 0)
     used_disk = int(row.get("used_disk_gb") or 0)
     total_disk = int(row.get("total_disk_gb") or 0)
     available_disk = row.get("available_disk_gb")
-    if available_disk in (None, 0) and total_disk:
+    if available_disk is None:
         available_disk = max(total_disk - used_disk, 0)
     return {
         "host_id": row.get("host_id"),
@@ -60,8 +60,10 @@ def _host_out(row: Dict[str, Any]) -> Dict[str, Any]:
         "used_cpu_cores": float(row.get("used_cpu_cores") or 0),
         "total_memory_mb": total_mem,
         "used_memory_mb": used_mem,
+        "reserved_memory_mb": reserved_mem,
         "available_memory_mb": int(available or 0),
-        "total_disk_gb": int(row.get("total_disk_gb") or 0),
+        "total_disk_gb": int(total_disk),
+        "used_disk_gb": used_disk,
         "available_disk_gb": int(available_disk or 0),
         "box_count": int(row.get("box_count") or 0),
         "last_heartbeat_at": _fmt_time(row.get("last_heartbeat_at")),
@@ -125,13 +127,20 @@ async def get_host_detail(host_id: str, request: Request,
         if not host:
             raise HTTPException(status_code=404, detail="主机不存在")
         boxes = await db.async_call(db.list_boxes_by_host, host_id)
+        all_boxes = await db.async_call(db.list_boxes_by_host, host_id, True)
     except HTTPException:
         raise
     except Exception as exc:  # noqa: BLE001
         raise HTTPException(status_code=500, detail="主机详情读取失败: %s"
                             % str(exc)[:200])
     data = _host_out(host)
-    data["boxes"] = [_box_brief(b) for b in boxes or []]
+    active = [_box_brief(b) for b in boxes or []]
+    history = [_box_brief(b) for b in all_boxes or []
+               if str(b.get("state") or "") == "destroyed"]
+    data["active_box_count"] = len(active)
+    data["history_box_count"] = len(history)
+    data["boxes"] = active
+    data["history_boxes"] = history
     return data
 
 
