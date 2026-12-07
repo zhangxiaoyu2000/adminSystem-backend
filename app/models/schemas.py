@@ -664,3 +664,10 @@ class GithubInstallationRequest(BaseModel):
     repos: Optional[List[str]] = None
     status: Optional[str] = "active"
 
+
+# ---------------- 盒子管理（issue #123） ----------------
+
+class BoxMigrateRequest(BaseModel):
+    # POST /v1/platform/boxes/{box_id}/migrate：target_host_id 可选
+    target_host_id: Optional[str] = None
+

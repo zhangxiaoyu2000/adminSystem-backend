@@ -4914,6 +4914,26 @@ def get_project_runtime(project_id: int) -> Optional[Dict[str, Any]]:
             conn.close()
 
 
+# ---------------- 盒子管理（issue #123 / contracts-api 三·盒子） ----------------
+
+def list_boxes_with_host() -> List[Dict[str, Any]]:
+    """盒子列表（排除 destroyed），附带主机状态用于 AI Box 离线映射。"""
+    conn = None
+    try:
+        conn = get_conn()
+        with conn.cursor() as cur:
+            cur.execute(
+                "SELECT b.box_id,b.project_id,b.host_id,b.state,b.generation,"
+                "b.memory_mb,b.cpu_cores,b.last_heartbeat_at,"
+                "h.status AS host_status FROM boxes b "
+                "LEFT JOIN hosts h ON h.host_id=b.host_id "
+                "WHERE b.state<>'destroyed' ORDER BY b.box_id")
+            return cur.fetchall()
+    finally:
+        if conn:
+            conn.close()
+
+
 # ---------------- Issue/PR 聚合查询（issue #128） ----------------
 
 def add_project_member(project_id: int, user_id: int, role: str = "owner") -> None:
@@ -5074,4 +5094,3 @@ def get_agent_state_for_pr(project_id: int,
     finally:
         if conn:
             conn.close()
-

@@ -84,3 +84,9 @@ api_router.include_router(platform_projects.router)
 from . import platform_repos  # noqa: E402
 
 api_router.include_router(platform_repos.router)
+
+
+# issue #123：盒子管理平台 API（追加挂载）
+from . import platform_boxes  # noqa: E402
+
+api_router.include_router(platform_boxes.router)
