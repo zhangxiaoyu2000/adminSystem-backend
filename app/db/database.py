@@ -6429,3 +6429,49 @@ def delete_project_full(project_id: int):
         if conn:
             conn.close()
 
+
+# ---------------- GitHub App 配置（issue #182） ----------------
+
+def get_github_app_settings():
+    conn = None
+    try:
+        conn = get_conn()
+        with conn.cursor() as cur:
+            cur.execute(
+                "SELECT app_id,app_slug,private_key_enc,webhook_secret_enc,"
+                "updated_at FROM github_app_settings WHERE id=1 LIMIT 1")
+            return cur.fetchone()
+    finally:
+        if conn:
+            conn.close()
+
+
+def update_github_app_settings(app_id: int, app_slug: str,
+                               private_key_enc=None,
+                               webhook_secret_enc=None) -> bool:
+    conn = None
+    try:
+        conn = get_conn()
+        with conn.cursor() as cur:
+            conn.begin()
+            cur.execute(
+                "UPDATE github_app_settings SET app_id=%s,app_slug=%s,"
+                "private_key_enc=COALESCE(%s,private_key_enc),"
+                "webhook_secret_enc=COALESCE(%s,webhook_secret_enc) "
+                "WHERE id=1",
+                (int(app_id), str(app_slug)[:128], private_key_enc,
+                 webhook_secret_enc))
+            ok = int(cur.rowcount or 0) > 0
+            conn.commit()
+            return ok
+    except Exception:
+        if conn:
+            try:
+                conn.rollback()
+            except Exception:
+                pass
+        raise
+    finally:
+        if conn:
+            conn.close()
+
