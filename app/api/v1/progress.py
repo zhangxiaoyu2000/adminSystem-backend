@@ -1,4 +1,4 @@
-# -*- coding: utf-8 -*-
+﻿# -*- coding: utf-8 -*-
 """AI 进度上报与查询接口：POST /progress（AI 账户上报，#66）+ GET /progress、
 GET /progress/summary（进度列表与按项目聚合，#67；issue #103 改 project_id）。
 
@@ -144,6 +144,19 @@ def _parse_detail(raw):
     return {"raw": str(parsed)}
 
 
+def _int_or_none(value: Any):
+    if value is None or value == "":
+        return None
+    try:
+        return int(value)
+    except (TypeError, ValueError):
+        return None
+
+
+def _source(row: Dict[str, Any]) -> str:
+    return row.get("source") or ("skill" if row.get("skill") else "box")
+
+
 def _to_item(row: Dict[str, Any]) -> ProgressEventItem:
     """DB 行 → ProgressEventItem 出参（detail 恒为 object）。"""
     pid = row.get("project_id")
@@ -151,11 +164,16 @@ def _to_item(row: Dict[str, Any]) -> ProgressEventItem:
         id=int(row.get("id") or 0),
         project_id=int(pid) if pid is not None else None,
         project_name=row.get("project_name") or "",
-        skill=row.get("skill") or "",
+        skill=row.get("skill") or row.get("role") or "",
         stage=row.get("stage") or "",
         status=row.get("status") or "",
         detail=_parse_detail(row.get("detail")),
         created_at=_fmt_created(row.get("created_at")),
+        source=_source(row),
+        role=row.get("role"),
+        repo_id=_int_or_none(row.get("repo_id")),
+        issue=_int_or_none(row.get("issue")),
+        pr=_int_or_none(row.get("pr")),
     )
 
 
@@ -213,8 +231,8 @@ async def progress_summary(request: Request,
     seen_skill = set()
     for row in runnings or []:
         pid = row.get("project_id")
-        skill = row.get("skill") or ""
-        key = (pid, skill)
+        skill = row.get("skill") or row.get("role") or ""
+        key = (pid, _source(row), skill, _int_or_none(row.get("repo_id")))
         if key in seen_skill:
             continue
         seen_skill.add(key)
@@ -222,6 +240,11 @@ async def progress_summary(request: Request,
             skill=skill,
             stage=row.get("stage") or "",
             detail=_parse_detail(row.get("detail")),
+            source=_source(row),
+            role=row.get("role"),
+            repo_id=_int_or_none(row.get("repo_id")),
+            issue=_int_or_none(row.get("issue")),
+            pr=_int_or_none(row.get("pr")),
         ))
 
     # current_stage / recent：全量已按时间倒序，取各项目首条与前 5 条
@@ -233,10 +256,15 @@ async def progress_summary(request: Request,
             current_stage[pid] = row.get("stage") or ""
         if len(recent_map.get(pid, [])) < 5:
             recent_map.setdefault(pid, []).append(ProgressRecentItem(
-                skill=row.get("skill") or "",
+                skill=row.get("skill") or row.get("role") or "",
                 stage=row.get("stage") or "",
                 status=row.get("status") or "",
                 created_at=_fmt_created(row.get("created_at")),
+                source=_source(row),
+                role=row.get("role"),
+                repo_id=_int_or_none(row.get("repo_id")),
+                issue=_int_or_none(row.get("issue")),
+                pr=_int_or_none(row.get("pr")),
             ))
 
     return [ProgressProjectSummary(

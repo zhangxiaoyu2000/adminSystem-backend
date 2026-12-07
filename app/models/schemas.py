@@ -460,6 +460,11 @@ class ProgressEventItem(BaseModel):
     status: str
     detail: Dict[str, Any]
     created_at: str
+    source: str = ""
+    role: Optional[str] = None
+    repo_id: Optional[Any] = None
+    issue: Optional[Any] = None
+    pr: Optional[Any] = None
 
 
 class ProgressListResponse(BaseModel):
@@ -474,6 +479,11 @@ class ProgressRunningItem(BaseModel):
     skill: str
     stage: str
     detail: Dict[str, Any]
+    source: str = ""
+    role: Optional[str] = None
+    repo_id: Optional[Any] = None
+    issue: Optional[Any] = None
+    pr: Optional[Any] = None
 
 
 class ProgressRecentItem(BaseModel):
@@ -482,6 +492,11 @@ class ProgressRecentItem(BaseModel):
     stage: str
     status: str
     created_at: str
+    source: str = ""
+    role: Optional[str] = None
+    repo_id: Optional[Any] = None
+    issue: Optional[Any] = None
+    pr: Optional[Any] = None
 
 
 class ProgressProjectSummary(BaseModel):
