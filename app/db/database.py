@@ -5149,3 +5149,76 @@ def list_ai_chat_sessions_visible(user_id: int) -> List[Dict[str, Any]]:
         if conn:
             conn.close()
 
+
+# ---------------- LLM 网关（issue #130） ----------------
+
+def get_llm_settings() -> Optional[Dict[str, Any]]:
+    conn = None
+    try:
+        conn = get_conn()
+        with conn.cursor() as cur:
+            cur.execute(
+                "SELECT id,providers,models,budgets,policies,updated_at "
+                "FROM llm_settings WHERE id=1 LIMIT 1")
+            return cur.fetchone()
+    finally:
+        if conn:
+            conn.close()
+
+
+def save_llm_settings(providers_json: str, models_json: str,
+                      budgets_json: str, policies_json: str) -> bool:
+    conn = None
+    try:
+        conn = get_conn()
+        with conn.cursor() as cur:
+            conn.begin()
+            cur.execute(
+                "INSERT INTO llm_settings (id,providers,models,budgets,policies) "
+                "VALUES (1,%s,%s,%s,%s) ON DUPLICATE KEY UPDATE "
+                "providers=VALUES(providers),models=VALUES(models),"
+                "budgets=VALUES(budgets),policies=VALUES(policies)",
+                (providers_json, models_json, budgets_json, policies_json))
+            conn.commit()
+            return True
+    except Exception:
+        if conn:
+            try:
+                conn.rollback()
+            except Exception:
+                pass
+        raise
+    finally:
+        if conn:
+            conn.close()
+
+
+def record_llm_usage(project_id: int, role: Optional[str], provider: str,
+                     model: str, prompt_tokens: int = 0,
+                     completion_tokens: int = 0, cost: float = 0) -> int:
+    conn = None
+    try:
+        conn = get_conn()
+        with conn.cursor() as cur:
+            conn.begin()
+            cur.execute(
+                "INSERT INTO llm_usage (project_id,role,provider,model,"
+                "prompt_tokens,completion_tokens,cost) VALUES (%s,%s,%s,%s,%s,%s,%s)",
+                (int(project_id), (str(role)[:64] if role else None),
+                 str(provider or "")[:64], str(model or "")[:128],
+                 int(prompt_tokens or 0), int(completion_tokens or 0),
+                 float(cost or 0)))
+            usage_id = int(cur.lastrowid)
+            conn.commit()
+            return usage_id
+    except Exception:
+        if conn:
+            try:
+                conn.rollback()
+            except Exception:
+                pass
+        raise
+    finally:
+        if conn:
+            conn.close()
+
