@@ -70,7 +70,9 @@ def complete(base_url: str, api_key: str, model: str,
     if status == 400:
         raise LLMProxyError("INVALID_REQUEST",
                             str(data.get("message") or "provider 拒绝请求"), 400)
-    if status >= 400:
+    if status >= 300:
         raise LLMProxyError("PROVIDER_UNAVAILABLE",
                             str(data.get("message") or "provider 不可用"), 502)
+    if not isinstance(data.get("choices"), list) or not data.get("id"):
+        raise LLMProxyError("PROVIDER_UNAVAILABLE", "provider 响应无效", 502)
     return data

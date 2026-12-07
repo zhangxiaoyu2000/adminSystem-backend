@@ -9,9 +9,10 @@ POST /v1/llm/{project_id}/chat/completions
 import uuid
 from typing import Any, Dict, Optional
 
-from fastapi import APIRouter, Request
+from fastapi import APIRouter, HTTPException, Request
 from fastapi.responses import JSONResponse
 
+from app.core.security import check_rate_limit
 from app.db import database as db
 from app.models.schemas import LLMCompletionRequest
 from app.services import box_token, llm_gateway, llm_proxy
@@ -46,6 +47,7 @@ def _request_id(request: Request) -> str:
 
 
 def _allowed_models(settings: Dict[str, Any]):
+    """准入白名单只取 settings.models（provider.models 仅供应商目录）。"""
     names = set()
     for item in settings.get("models") or []:
         if isinstance(item, dict):
@@ -54,11 +56,30 @@ def _allowed_models(settings: Dict[str, Any]):
             name = str(item or "")
         if name:
             names.add(name)
-    for provider in settings.get("providers") or []:
-        for model in provider.get("models") or []:
-            if model:
-                names.add(str(model))
     return names
+
+
+def _project_policy_models(settings: Dict[str, Any], project_id: int):
+    """项目策略模型集合：支持 {"models":[...]} 或 {"coding":"model"} 角色映射。
+
+    返回 None 表示未配置模型限制；返回 [] 表示显式禁止全部。
+    """
+    policies = settings.get("policies") or {}
+    policy = policies.get("project:%d" % project_id) or policies.get(str(project_id))
+    if not isinstance(policy, dict):
+        return None
+    raw = policy.get("models")
+    if isinstance(raw, list):
+        return [str(x) for x in raw]
+    values = []
+    for value in policy.values():
+        if isinstance(value, str) and value:
+            values.append(value)
+        elif isinstance(value, dict):
+            model = value.get("model") or value.get("name")
+            if model:
+                values.append(str(model))
+    return values or None
 
 
 def _provider_for(settings: Dict[str, Any], model: str):
@@ -103,6 +124,12 @@ def chat_completions(project_id: int, payload: LLMCompletionRequest,
         return _err(403, "INVALID_REQUEST", str(exc), rid)
     if int(claims.get("project_id") or 0) != int(project_id):
         return _err(403, "INVALID_REQUEST", "box_token 与项目不匹配", rid)
+    try:
+        check_rate_limit(request)
+    except HTTPException as exc:
+        code = "RATE_LIMITED" if exc.status_code == 429 else "INVALID_REQUEST"
+        return _err(exc.status_code, code, str(exc.detail), rid,
+                    retryable=exc.status_code == 429)
 
     model = str(payload.model or "").strip()
     if not model:
@@ -118,6 +145,9 @@ def chat_completions(project_id: int, payload: LLMCompletionRequest,
     settings = llm_gateway.get_settings()
     if model not in _allowed_models(settings):
         return _err(403, "MODEL_NOT_ALLOWED", "模型不在白名单", rid)
+    policy_models = _project_policy_models(settings, project_id)
+    if policy_models is not None and model not in policy_models:
+        return _err(403, "MODEL_NOT_ALLOWED", "模型不在项目策略白名单", rid)
     budgets = settings.get("budgets") or {}
     try:
         budget = float(budgets.get("monthly_usd")) if budgets.get(
@@ -143,10 +173,17 @@ def chat_completions(project_id: int, payload: LLMCompletionRequest,
 
     usage = data.get("usage") if isinstance(data.get("usage"), dict) else {}
     try:
+        price_in = float(budgets.get("input_per_1k") or 0)
+        price_out = float(budgets.get("output_per_1k") or 0)
+    except (TypeError, ValueError):
+        price_in, price_out = 0.0, 0.0
+    prompt_tokens = int(usage.get("prompt_tokens") or 0)
+    completion_tokens = int(usage.get("completion_tokens") or 0)
+    cost = prompt_tokens / 1000.0 * price_in + completion_tokens / 1000.0 * price_out
+    try:
         llm_gateway.record_usage(
             project_id, claims.get("role"), str(provider.get("name")), model,
-            int(usage.get("prompt_tokens") or 0),
-            int(usage.get("completion_tokens") or 0), 0)
+            prompt_tokens, completion_tokens, cost)
     except Exception:  # noqa: BLE001
         pass
     return _ok(rid, {

@@ -30,6 +30,20 @@ class LlmProxyUnitTest(unittest.TestCase):
                 llm_proxy.complete("https://llm", "k", "m", [], 10)
         self.assertEqual(ctx.exception.code, "INVALID_REQUEST")
 
+    def test_redirect_unavailable(self):
+        with mock.patch.object(llm_proxy, "_http",
+                               return_value=(302, b"")):
+            with self.assertRaises(llm_proxy.LLMProxyError) as ctx:
+                llm_proxy.complete("https://llm", "k", "m", [], 10)
+        self.assertEqual(ctx.exception.code, "PROVIDER_UNAVAILABLE")
+
+    def test_invalid_200_body(self):
+        with mock.patch.object(llm_proxy, "_http",
+                               return_value=(200, b'{}')):
+            with self.assertRaises(llm_proxy.LLMProxyError) as ctx:
+                llm_proxy.complete("https://llm", "k", "m", [], 10)
+        self.assertEqual(ctx.exception.code, "PROVIDER_UNAVAILABLE")
+
     def test_network_unavailable(self):
         with mock.patch.object(llm_proxy, "_http",
                                side_effect=RuntimeError("down")):
