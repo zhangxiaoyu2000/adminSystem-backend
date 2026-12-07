@@ -4933,3 +4933,164 @@ def list_boxes_with_host() -> List[Dict[str, Any]]:
         if conn:
             conn.close()
 
+
+# ---------------- Issue/PR 聚合查询（issue #128） ----------------
+
+def add_project_member(project_id: int, user_id: int, role: str = "owner") -> None:
+    """项目创建者/成员写入（幂等）；#128 依赖，成员 API 落地前先由创建流程写入。"""
+    conn = None
+    try:
+        conn = get_conn()
+        with conn.cursor() as cur:
+            conn.begin()
+            cur.execute(
+                "INSERT INTO project_members (project_id,user_id,role) "
+                "VALUES (%s,%s,%s) ON DUPLICATE KEY UPDATE role=VALUES(role)",
+                (int(project_id), int(user_id), str(role)[:16]))
+            conn.commit()
+    except Exception:
+        if conn:
+            try:
+                conn.rollback()
+            except Exception:
+                pass
+        raise
+    finally:
+        if conn:
+            conn.close()
+
+
+def get_project_member(project_id: int, user_id: int) -> Optional[Dict[str, Any]]:
+    conn = None
+    try:
+        conn = get_conn()
+        with conn.cursor() as cur:
+            cur.execute(
+                "SELECT project_id,user_id,role FROM project_members "
+                "WHERE project_id=%s AND user_id=%s LIMIT 1",
+                (int(project_id), int(user_id)))
+            return cur.fetchone()
+    finally:
+        if conn:
+            conn.close()
+
+
+def list_issue_snapshots(repo_key: str, state: str = "", limit: int = 50,
+                         offset: int = 0):
+    conn = None
+    try:
+        conn = get_conn()
+        with conn.cursor() as cur:
+            where = "repo_id=%s"
+            params: List[Any] = [str(repo_key)]
+            if state:
+                where += " AND state=%s"
+                params.append(str(state))
+            cur.execute("SELECT COUNT(*) AS n FROM issue_snapshots WHERE " + where,
+                        tuple(params))
+            total = int((cur.fetchone() or {}).get("n") or 0)
+            cur.execute(
+                "SELECT repo_id,number,title,state,labels,assignees,updated_at,"
+                "fetched_at FROM issue_snapshots WHERE " + where +
+                " ORDER BY number DESC LIMIT %s OFFSET %s",
+                tuple(params + [int(limit), int(offset)]))
+            return total, (cur.fetchall() or [])
+    finally:
+        if conn:
+            conn.close()
+
+
+def get_issue_snapshot(repo_key: str, number: int) -> Optional[Dict[str, Any]]:
+    conn = None
+    try:
+        conn = get_conn()
+        with conn.cursor() as cur:
+            cur.execute(
+                "SELECT repo_id,number,title,state,labels,assignees,updated_at,"
+                "raw,fetched_at FROM issue_snapshots WHERE repo_id=%s AND "
+                "number=%s LIMIT 1", (str(repo_key), int(number)))
+            return cur.fetchone()
+    finally:
+        if conn:
+            conn.close()
+
+
+def list_pr_snapshots(repo_key: str, state: str = "", limit: int = 50,
+                      offset: int = 0):
+    conn = None
+    try:
+        conn = get_conn()
+        with conn.cursor() as cur:
+            where = "repo_id=%s"
+            params: List[Any] = [str(repo_key)]
+            if state:
+                where += " AND state=%s"
+                params.append(str(state))
+            cur.execute("SELECT COUNT(*) AS n FROM pr_snapshots WHERE " + where,
+                        tuple(params))
+            total = int((cur.fetchone() or {}).get("n") or 0)
+            cur.execute(
+                "SELECT repo_id,number,title,state,head_sha,mergeable,labels,"
+                "assignees,checks,updated_at,fetched_at FROM pr_snapshots "
+                "WHERE " + where + " ORDER BY number DESC LIMIT %s OFFSET %s",
+                tuple(params + [int(limit), int(offset)]))
+            return total, (cur.fetchall() or [])
+    finally:
+        if conn:
+            conn.close()
+
+
+def get_pr_snapshot(repo_key: str, number: int) -> Optional[Dict[str, Any]]:
+    conn = None
+    try:
+        conn = get_conn()
+        with conn.cursor() as cur:
+            cur.execute(
+                "SELECT repo_id,number,title,state,head_sha,mergeable,labels,"
+                "assignees,checks,updated_at,raw,fetched_at FROM pr_snapshots "
+                "WHERE repo_id=%s AND number=%s LIMIT 1",
+                (str(repo_key), int(number)))
+            return cur.fetchone()
+    finally:
+        if conn:
+            conn.close()
+
+
+def get_agent_state_for_issue(project_id: int,
+                              issue_number: int) -> Optional[Dict[str, Any]]:
+    conn = None
+    try:
+        conn = get_conn()
+        with conn.cursor() as cur:
+            cur.execute(
+                "SELECT role,state,issue,pr FROM agent_states WHERE project_id=%s "
+                "AND issue=%s ORDER BY id DESC LIMIT 1",
+                (int(project_id), str(int(issue_number))))
+            return cur.fetchone()
+    finally:
+        if conn:
+            conn.close()
+
+
+def get_agent_state_for_pr(project_id: int,
+                           pr_number: int) -> Optional[Dict[str, Any]]:
+    """PR 关联：先取 pr=number 最新行，仅缺失时回退 issue=number（防同号 issue 串台）。"""
+    conn = None
+    try:
+        conn = get_conn()
+        with conn.cursor() as cur:
+            cur.execute(
+                "SELECT role,state,issue,pr FROM agent_states WHERE project_id=%s "
+                "AND pr=%s ORDER BY id DESC LIMIT 1",
+                (int(project_id), str(int(pr_number))))
+            row = cur.fetchone()
+            if row:
+                return row
+            cur.execute(
+                "SELECT role,state,issue,pr FROM agent_states WHERE project_id=%s "
+                "AND issue=%s ORDER BY id DESC LIMIT 1",
+                (int(project_id), str(int(pr_number))))
+            return cur.fetchone()
+    finally:
+        if conn:
+            conn.close()
