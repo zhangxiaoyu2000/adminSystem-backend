@@ -5850,3 +5850,52 @@ def update_release_result(release_id: int, status: str, repos) -> bool:
         if conn:
             conn.close()
 
+
+# ---------------- 删除销毁盒子（issue #170） ----------------
+
+def delete_box_record(box_id: str):
+    conn = None
+    try:
+        conn = get_conn()
+        with conn.cursor() as cur:
+            conn.begin()
+            cur.execute("SELECT project_id,state FROM boxes WHERE box_id=%s "
+                        "FOR UPDATE", (str(box_id),))
+            row = cur.fetchone()
+            if not row:
+                conn.rollback()
+                return None
+            project_id = int(row.get("project_id") or 0)
+            # agent_states 无 box_id：仅当项目已无其它运行/暂停等盒子时按项目清理，
+            # 避免删除旧 destroyed 盒子时误清运行中盒子的状态。
+            cur.execute(
+                "SELECT COUNT(*) AS n FROM boxes WHERE project_id=%s "
+                "AND box_id<>%s AND state NOT IN ('destroyed','destroying')",
+                (project_id, str(box_id)))
+            others = int((cur.fetchone() or {}).get("n") or 0)
+            if others == 0:
+                cur.execute("DELETE FROM agent_states WHERE project_id=%s",
+                            (project_id,))
+            cur.execute("DELETE FROM agent_sessions WHERE box_id=%s",
+                        (str(box_id),))
+            cur.execute("DELETE FROM event_deliveries WHERE box_id=%s",
+                        (str(box_id),))
+            cur.execute("DELETE FROM event_subscriptions WHERE box_id=%s",
+                        (str(box_id),))
+            cur.execute("DELETE FROM box_manifests WHERE box_id=%s",
+                        (str(box_id),))
+            cur.execute("DELETE FROM boxes WHERE box_id=%s", (str(box_id),))
+            conn.commit()
+            return {"project_id": int(row.get("project_id") or 0),
+                    "state": row.get("state") or ""}
+    except Exception:
+        if conn:
+            try:
+                conn.rollback()
+            except Exception:
+                pass
+        raise
+    finally:
+        if conn:
+            conn.close()
+
