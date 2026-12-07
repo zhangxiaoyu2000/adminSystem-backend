@@ -5241,3 +5241,163 @@ def sum_llm_cost(project_id: int) -> float:
         if conn:
             conn.close()
 
+
+# ---------------- 项目成员与申请（issue #133） ----------------
+
+def list_project_members_with_users(project_id: int):
+    conn = None
+    try:
+        conn = get_conn()
+        with conn.cursor() as cur:
+            cur.execute(
+                "SELECT m.user_id,m.role,m.joined_at,u.username "
+                "FROM project_members m LEFT JOIN users u ON u.id=m.user_id "
+                "WHERE m.project_id=%s ORDER BY m.id", (int(project_id),))
+            return cur.fetchall()
+    finally:
+        if conn:
+            conn.close()
+
+
+def get_pending_application(project_id: int, user_id: int):
+    conn = None
+    try:
+        conn = get_conn()
+        with conn.cursor() as cur:
+            cur.execute(
+                "SELECT id FROM project_applications WHERE project_id=%s "
+                "AND user_id=%s AND status='pending' ORDER BY id DESC LIMIT 1",
+                (int(project_id), int(user_id)))
+            return cur.fetchone()
+    finally:
+        if conn:
+            conn.close()
+
+
+def create_project_application(project_id: int, user_id: int,
+                               reason: str) -> int:
+    conn = None
+    try:
+        conn = get_conn()
+        with conn.cursor() as cur:
+            conn.begin()
+            cur.execute(
+                "INSERT INTO project_applications (project_id,user_id,reason,"
+                "status,role) VALUES (%s,%s,%s,'pending','viewer')",
+                (int(project_id), int(user_id), str(reason or "")[:2000]))
+            app_id = int(cur.lastrowid)
+            conn.commit()
+            return app_id
+    except Exception:
+        if conn:
+            try:
+                conn.rollback()
+            except Exception:
+                pass
+        raise
+    finally:
+        if conn:
+            conn.close()
+
+
+def list_project_applications(project_id: int, status: str = ""):
+    conn = None
+    try:
+        conn = get_conn()
+        with conn.cursor() as cur:
+            where = "a.project_id=%s"
+            params = [int(project_id)]
+            if status:
+                where += " AND a.status=%s"
+                params.append(str(status))
+            cur.execute(
+                "SELECT a.id,a.user_id,u.username,a.reason,a.status,a.role,"
+                "a.created_at FROM project_applications a LEFT JOIN users u "
+                "ON u.id=a.user_id WHERE " + where + " ORDER BY a.id DESC",
+                tuple(params))
+            return cur.fetchall()
+    finally:
+        if conn:
+            conn.close()
+
+
+def get_project_application(application_id: int):
+    conn = None
+    try:
+        conn = get_conn()
+        with conn.cursor() as cur:
+            cur.execute(
+                "SELECT id,project_id,user_id,reason,status,role FROM "
+                "project_applications WHERE id=%s LIMIT 1",
+                (int(application_id),))
+            return cur.fetchone()
+    finally:
+        if conn:
+            conn.close()
+
+
+def review_project_application(application_id: int, status: str, role: str,
+                               reviewed_by: int) -> bool:
+    conn = None
+    try:
+        conn = get_conn()
+        with conn.cursor() as cur:
+            conn.begin()
+            cur.execute(
+                "UPDATE project_applications SET status=%s,role=%s,"
+                "reviewed_by=%s,reviewed_at=NOW() WHERE id=%s AND status='pending'",
+                (str(status)[:16], str(role)[:16], int(reviewed_by),
+                 int(application_id)))
+            ok = int(cur.rowcount or 0) > 0
+            conn.commit()
+            return ok
+    except Exception:
+        if conn:
+            try:
+                conn.rollback()
+            except Exception:
+                pass
+        raise
+    finally:
+        if conn:
+            conn.close()
+
+
+def approve_project_application(application_id: int, role: str,
+                                reviewed_by: int) -> bool:
+    """审批通过 + 成员 upsert 同一事务（防「已通过但无成员」）。"""
+    conn = None
+    try:
+        conn = get_conn()
+        with conn.cursor() as cur:
+            conn.begin()
+            cur.execute(
+                "SELECT project_id,user_id,status FROM project_applications "
+                "WHERE id=%s FOR UPDATE", (int(application_id),))
+            row = cur.fetchone()
+            if not row or str(row.get("status")) != "pending":
+                conn.rollback()
+                return False
+            project_id = int(row["project_id"])
+            user_id = int(row["user_id"])
+            cur.execute(
+                "UPDATE project_applications SET status='approved',role=%s,"
+                "reviewed_by=%s,reviewed_at=NOW() WHERE id=%s",
+                (str(role)[:16], int(reviewed_by), int(application_id)))
+            cur.execute(
+                "INSERT INTO project_members (project_id,user_id,role) "
+                "VALUES (%s,%s,%s) ON DUPLICATE KEY UPDATE role=VALUES(role)",
+                (project_id, user_id, str(role)[:16]))
+            conn.commit()
+            return True
+    except Exception:
+        if conn:
+            try:
+                conn.rollback()
+            except Exception:
+                pass
+        raise
+    finally:
+        if conn:
+            conn.close()
+
