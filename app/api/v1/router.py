@@ -132,3 +132,9 @@ api_router.include_router(platform_roles.router)
 from . import platform_skills  # noqa: E402
 
 api_router.include_router(platform_skills.router)
+
+
+# issue #136：发版记录（追加挂载）
+from . import platform_releases  # noqa: E402
+
+api_router.include_router(platform_releases.router)

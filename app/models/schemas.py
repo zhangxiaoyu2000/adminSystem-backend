@@ -782,3 +782,10 @@ class SkillCreateRequest(BaseModel):
     id: Optional[str] = None
     name: Optional[str] = None
     description: Optional[str] = None
+
+
+# ---------------- 发版记录（issue #136） ----------------
+
+class ReleaseCreateRequest(BaseModel):
+    repos: Optional[Any] = None
+    note: Optional[str] = None
