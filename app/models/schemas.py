@@ -1,4 +1,4 @@
-# -*- coding: utf-8 -*-
+﻿# -*- coding: utf-8 -*-
 """Pydantic 请求/响应模型"""
 from typing import Any, Dict, List, Optional
 
@@ -745,3 +745,32 @@ class ProjectApplicationRequest(BaseModel):
 class ProjectApproveRequest(BaseModel):
     role: Optional[str] = "viewer"
 
+
+# ---------------- 角色模板/项目角色（issue #134） ----------------
+
+class RoleTemplateRequest(BaseModel):
+    key: Optional[str] = None
+    name: Optional[str] = None
+    skills: Optional[Any] = None
+    session: Optional[Any] = None
+    model_policy: Optional[Any] = None
+    permissions: Optional[Any] = None
+
+
+class ProjectRoleRequest(BaseModel):
+    key: Optional[str] = None
+    enabled: Optional[bool] = True
+    skills: Optional[Any] = None
+    repos: Optional[Any] = None
+    session: Optional[Any] = None
+    model_policy: Optional[Any] = None
+    resource: Optional[Any] = None
+
+
+class ProjectRoleUpdateRequest(BaseModel):
+    enabled: Optional[bool] = None
+    skills: Optional[Any] = None
+    repos: Optional[Any] = None
+    session: Optional[Any] = None
+    model_policy: Optional[Any] = None
+    resource: Optional[Any] = None
