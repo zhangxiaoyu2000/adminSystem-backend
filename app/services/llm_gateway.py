@@ -14,6 +14,7 @@ from app.core import crypto
 from app.db import database as db
 
 MASK = "******"
+MASK_MARKER = "******"
 
 
 class LLMSettingsInvalid(ValueError):
@@ -64,12 +65,31 @@ def _validate_providers(items: Any) -> List[Dict[str, Any]]:
     return result
 
 
+def _mask_secret(secret: str) -> str:
+    """只展示首尾各 4 位，中间用 ****** 隐藏；短密钥不展示任何片段。"""
+    text = str(secret or "")
+    if not text:
+        return ""
+    if len(text) < 12:
+        return MASK
+    return "%s%s%s" % (text[:4], MASK_MARKER, text[-4:])
+
+
+def _public_mask(encrypted: Any) -> str:
+    if not encrypted:
+        return ""
+    try:
+        return _mask_secret(crypto.decrypt_text(str(encrypted)))
+    except Exception:  # noqa: BLE001 密文损坏时只显示掩码，不泄露异常
+        return MASK
+
+
 def _public(providers: List[Dict[str, Any]]) -> List[Dict[str, Any]]:
     out = []
     for item in providers:
         row = {k: v for k, v in item.items()
                if k not in ("api_key", "api_key_present")}
-        row["api_key"] = MASK if item.get("api_key") else ""
+        row["api_key"] = _public_mask(item.get("api_key"))
         out.append(row)
     return out
 
@@ -123,13 +143,17 @@ def save_settings(payload: Dict[str, Any]) -> Dict[str, Any]:
         for item in providers:
             name = item["name"]
             raw_key = item.get("api_key")
-            if (not item.get("api_key_present")
-                    or raw_key in ("", MASK)):
-                encrypted = existing_keys.get(name, "")
-            elif raw_key is None:
+            raw_text = "" if raw_key is None else str(raw_key)
+            if raw_key is None:
+                # 显式 null：清空密钥
                 encrypted = ""
+            elif (not item.get("api_key_present")
+                    or raw_text == ""
+                    or MASK_MARKER in raw_text):
+                # 空值 / 页面回显的掩码：保留库中已有密文
+                encrypted = existing_keys.get(name, "")
             else:
-                encrypted = crypto.encrypt_text(str(raw_key))
+                encrypted = crypto.encrypt_text(raw_text)
             stored.append({"name": name, "base_url": item["base_url"],
                            "models": item["models"], "api_key": encrypted})
     else:
