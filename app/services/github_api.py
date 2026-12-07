@@ -1,4 +1,4 @@
-# -*- coding: utf-8 -*-
+﻿# -*- coding: utf-8 -*-
 """GitHub API 代理（issue #127 / 05 §8）。
 
 - 盒子不持有 installation token：平台用 github_installations + github_app 读取 token，
@@ -52,19 +52,32 @@ class _NoRedirect(urllib.request.HTTPRedirectHandler):
 _OPENER = urllib.request.build_opener(_NoRedirect)
 
 
-def _http(method: str, url: str, headers: Dict[str, str],
-          body: Optional[bytes] = None, timeout: float = 30.0):
-    """返回 (status, body_bytes)；HTTPError 也按状态返回，网络错误抛异常。"""
+def _http_full(method: str, url: str, headers: Dict[str, str],
+               body: Optional[bytes] = None, timeout: float = 30.0):
+    """返回 (status, body_bytes, response_headers)。"""
     request = urllib.request.Request(url, data=body, headers=headers,
                                      method=str(method).upper())
     try:
         with _OPENER.open(request, timeout=timeout) as resp:
-            return int(resp.status), resp.read()
+            return (int(resp.status), resp.read(),
+                    {str(k).lower(): str(v) for k, v in resp.headers.items()})
     except urllib.error.HTTPError as exc:
-        return int(exc.code), exc.read()
+        return (int(exc.code), exc.read(),
+                {str(k).lower(): str(v) for k, v in exc.headers.items()})
     except urllib.error.URLError as exc:
         raise GitHubAPIError(502, "GITHUB_UNAVAILABLE",
                              "GitHub 不可用: %s" % exc.reason)
+
+
+def _http(method: str, url: str, headers: Dict[str, str],
+          body: Optional[bytes] = None, timeout: float = 30.0):
+    """返回 (status, body_bytes)；HTTPError 也按状态返回，网络错误抛异常。"""
+    status, raw, _ = _http_full(method, url, headers, body, timeout)
+    return status, raw
+
+
+# 保持 `_http` 可被测试/调用方替换；`_request` 据此回退到两元组接口
+_HTTP_IMPL = _http
 
 
 def _token_for_repo(repo: Dict[str, Any]) -> str:
@@ -73,7 +86,17 @@ def _token_for_repo(repo: Dict[str, Any]) -> str:
     if not installation:
         raise GitHubAPIError(502, "GITHUB_UNAVAILABLE",
                              "仓库 owner 未登记 GitHub App installation: %s" % owner)
-    token = github_app.installation_token(int(installation["installation_id"]))
+    try:
+        token = github_app.installation_token(
+            int(installation["installation_id"]))
+    except github_app.GitHubAppTokenError as exc:
+        raise GitHubAPIError(502, "GITHUB_UNAVAILABLE",
+                             "installation token 换取失败: %s"
+                             % str(exc)[:200])
+    except Exception as exc:  # noqa: BLE001
+        raise GitHubAPIError(502, "GITHUB_UNAVAILABLE",
+                             "installation token 换取失败: %s"
+                             % str(exc)[:200])
     if not token:
         raise GitHubAPIError(502, "GITHUB_UNAVAILABLE",
                              "installation token 未配置: %s" % owner)
@@ -82,6 +105,12 @@ def _token_for_repo(repo: Dict[str, Any]) -> str:
 
 def _call(repo: Dict[str, Any], method: str, path: str,
           payload: Optional[dict] = None, params: Optional[dict] = None):
+    body, _ = _request(repo, method, path, payload, params)
+    return body
+
+
+def _request(repo: Dict[str, Any], method: str, path: str,
+             payload: Optional[dict] = None, params: Optional[dict] = None):
     token = _token_for_repo(repo)
     url = API_BASE.rstrip("/") + path
     if params:
@@ -99,7 +128,11 @@ def _call(repo: Dict[str, Any], method: str, path: str,
         data = json.dumps(payload, ensure_ascii=False).encode("utf-8")
         headers["Content-Type"] = "application/json"
     try:
-        status, raw = _http(method, url, headers, data)
+        if _http is not _HTTP_IMPL:  # 兼容测试对 _http 的 monkeypatch
+            status, raw = _http(method, url, headers, data)
+            resp_headers = {}
+        else:
+            status, raw, resp_headers = _http_full(method, url, headers, data)
     except GitHubAPIError:
         raise
     except Exception as exc:  # noqa: BLE001
@@ -122,7 +155,7 @@ def _call(repo: Dict[str, Any], method: str, path: str,
         code = ERROR_CODES.get(status, "GITHUB_UNAVAILABLE")
         raise GitHubAPIError(status if status in ERROR_CODES else 502, code,
                              str(body.get("message") or "GitHub 请求失败")[:500])
-    return body
+    return body, resp_headers
 
 
 _REPO_NAME = re.compile(r"^[A-Za-z0-9_.-]+/[A-Za-z0-9_.-]+$")
@@ -171,14 +204,39 @@ def create_pull(repo: Dict[str, Any], payload: Dict[str, Any]) -> Dict[str, Any]
             "base": base.get("ref") or ""}
 
 
+MAX_LIST_ITEMS = 1000
+
+
+def _has_next_page(link_header: str) -> bool:
+    return 'rel="next"' in str(link_header or "")
+
+
 def _list_paged(repo: Dict[str, Any], path: str, state: str = "all",
-                per_page: int = 100) -> list:
-    """拉取列表接口（当前只取第一页，足够手工补偿同步验收）。"""
-    data = _call(repo, "GET", path,
-                 params={"state": state or "all", "per_page": int(per_page)})
-    if isinstance(data.get("data"), list):
-        return data["data"]
-    return data if isinstance(data, list) else []
+                per_page: int = 100, max_items: int = MAX_LIST_ITEMS) -> list:
+    """按 Link 头翻页拉取列表，最多 max_items 条（issue #187）。"""
+    items = []
+    page = 1
+    while len(items) < max_items:
+        body, headers = _request(
+            repo, "GET", path,
+            params={"state": state or "all", "per_page": int(per_page),
+                    "page": page})
+        if isinstance(body.get("data"), list):
+            page_items = body["data"]
+        elif isinstance(body, list):
+            page_items = body
+        else:
+            page_items = []
+        if not page_items:
+            break
+        items.extend(page_items)
+        link = headers.get("link") or headers.get("Link") or ""
+        if not _has_next_page(link) and len(page_items) < int(per_page):
+            break
+        if not _has_next_page(link):
+            break
+        page += 1
+    return items[:max_items]
 
 
 def list_issues(repo: Dict[str, Any], state: str = "all") -> list:
@@ -244,3 +302,34 @@ def create_tag(repo: Dict[str, Any], payload: Dict[str, Any]) -> Dict[str, Any]:
         "ref": "refs/tags/%s" % tag, "sha": tag_sha})
     return {"tag": tag, "commit": commit, "sha": tag_sha,
             "ref": (ref.get("ref") or "refs/tags/%s" % tag)}
+
+
+# ---------------- Deploy Key（issue #186） ----------------
+
+def create_deploy_key(repo: Dict[str, Any], public_key: str, title: str,
+                      read_only: bool = False) -> int:
+    """登记 deploy key，返回 GitHub key id。"""
+    data = _call(repo, "POST", _repo_path(repo) + "/keys", {
+        "title": str(title or "ai-platform deploy key")[:255],
+        "key": str(public_key or "").strip(),
+        "read_only": bool(read_only),
+    })
+    key_id = int(data.get("id") or 0)
+    if key_id <= 0:
+        raise GitHubAPIError(502, "GITHUB_UNAVAILABLE",
+                             "GitHub 未返回 deploy key id")
+    return key_id
+
+
+def list_deploy_keys(repo: Dict[str, Any]) -> list:
+    """列出仓库 deploy keys（用于清理迁移前无 github id 的旧 key）。"""
+    data = _call(repo, "GET", _repo_path(repo) + "/keys")
+    if isinstance(data.get("data"), list):
+        return data["data"]
+    return data if isinstance(data, list) else []
+
+
+def delete_deploy_key(repo: Dict[str, Any], key_id: int) -> None:
+    """删除 GitHub 上的 deploy key（204 无响应体）。"""
+    _call(repo, "DELETE", _repo_path(repo) + "/keys/%d" % int(key_id))
+

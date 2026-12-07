@@ -4926,7 +4926,8 @@ def upsert_github_installation(installation_id: int, owner: str,
 
 
 def save_deploy_key(repo_pk: int, deploy_key_ref: str, public_key: str,
-                    private_key_enc: str) -> bool:
+                    private_key_enc: str,
+                    github_key_id: Optional[int] = None) -> bool:
     conn = None
     try:
         conn = get_conn()
@@ -4934,9 +4935,10 @@ def save_deploy_key(repo_pk: int, deploy_key_ref: str, public_key: str,
             conn.begin()
             cur.execute(
                 "UPDATE project_repos SET deploy_key_ref=%s,deploy_key_public=%s,"
-                "deploy_key_private_enc=%s,deploy_key_created_at=NOW() "
-                "WHERE id=%s",
+                "deploy_key_private_enc=%s,deploy_key_created_at=NOW(),"
+                "deploy_key_github_id=%s WHERE id=%s",
                 (str(deploy_key_ref)[:128], str(public_key), str(private_key_enc),
+                 int(github_key_id) if github_key_id else None,
                  int(repo_pk)))
             ok = int(cur.rowcount or 0) > 0
             conn.commit()
@@ -4961,8 +4963,8 @@ def get_deploy_key(repo_pk: int) -> Optional[Dict[str, Any]]:
         with conn.cursor() as cur:
             cur.execute(
                 "SELECT id,repo_id,deploy_key_ref,deploy_key_public,"
-                "deploy_key_created_at FROM project_repos WHERE id=%s "
-                "LIMIT 1", (int(repo_pk),))
+                "deploy_key_github_id,deploy_key_created_at FROM project_repos "
+                "WHERE id=%s LIMIT 1", (int(repo_pk),))
             return cur.fetchone()
     finally:
         if conn:
@@ -4995,6 +4997,7 @@ def revoke_deploy_key(repo_pk: int) -> bool:
             cur.execute(
                 "UPDATE project_repos SET deploy_key_ref=NULL,"
                 "deploy_key_public=NULL,deploy_key_private_enc=NULL,"
+                "deploy_key_github_id=NULL,"
                 "deploy_key_created_at=NULL WHERE id=%s", (int(repo_pk),))
             ok = int(cur.rowcount or 0) > 0
             conn.commit()
@@ -6429,3 +6432,160 @@ def delete_project_full(project_id: int):
         if conn:
             conn.close()
 
+
+# ---------------- GitHub App 配置（issue #182） ----------------
+
+def get_github_app_settings():
+    conn = None
+    try:
+        conn = get_conn()
+        with conn.cursor() as cur:
+            cur.execute(
+                "SELECT app_id,app_slug,private_key_enc,webhook_secret_enc,"
+                "updated_at FROM github_app_settings WHERE id=1 LIMIT 1")
+            return cur.fetchone()
+    finally:
+        if conn:
+            conn.close()
+
+
+def update_github_app_settings(app_id: int, app_slug: str,
+                               private_key_enc=None,
+                               webhook_secret_enc=None) -> bool:
+    conn = None
+    try:
+        conn = get_conn()
+        with conn.cursor() as cur:
+            conn.begin()
+            cur.execute(
+                "UPDATE github_app_settings SET app_id=%s,app_slug=%s,"
+                "private_key_enc=COALESCE(%s,private_key_enc),"
+                "webhook_secret_enc=COALESCE(%s,webhook_secret_enc) "
+                "WHERE id=1",
+                (int(app_id), str(app_slug)[:128], private_key_enc,
+                 webhook_secret_enc))
+            ok = int(cur.rowcount or 0) > 0
+            conn.commit()
+            return ok
+    except Exception:
+        if conn:
+            try:
+                conn.rollback()
+            except Exception:
+                pass
+        raise
+    finally:
+        if conn:
+            conn.close()
+
+
+# ---------------- GitHub App 安装 state（issue #184） ----------------
+
+def create_github_app_state(nonce: str, project_id, expires_at) -> None:
+    conn = None
+    try:
+        conn = get_conn()
+        with conn.cursor() as cur:
+            conn.begin()
+            cur.execute(
+                "INSERT INTO github_app_auth_states (nonce,project_id,expires_at) "
+                "VALUES (%s,%s,%s)",
+                (str(nonce)[:64],
+                 int(project_id) if project_id is not None else None,
+                 expires_at))
+            conn.commit()
+    except Exception:
+        if conn:
+            try:
+                conn.rollback()
+            except Exception:
+                pass
+        raise
+    finally:
+        if conn:
+            conn.close()
+
+
+def get_github_app_state(nonce: str):
+    conn = None
+    try:
+        conn = get_conn()
+        with conn.cursor() as cur:
+            cur.execute(
+                "SELECT nonce,project_id,expires_at FROM github_app_auth_states "
+                "WHERE nonce=%s AND expires_at>NOW() LIMIT 1", (str(nonce)[:64],))
+            return cur.fetchone()
+    finally:
+        if conn:
+            conn.close()
+
+
+def delete_github_app_state(nonce: str) -> None:
+    conn = None
+    try:
+        conn = get_conn()
+        with conn.cursor() as cur:
+            conn.begin()
+            cur.execute("DELETE FROM github_app_auth_states WHERE nonce=%s",
+                        (str(nonce)[:64],))
+            conn.commit()
+    except Exception:
+        if conn:
+            try:
+                conn.rollback()
+            except Exception:
+                pass
+        raise
+    finally:
+        if conn:
+            conn.close()
+
+
+# ---------------- GitHub App state 原子消费（issue #184 返工） ----------------
+
+def consume_github_app_state(nonce: str):
+    """原子消费一次性 state：存在且未过期时删除并返回行，否则返回 None。"""
+    conn = None
+    try:
+        conn = get_conn()
+        with conn.cursor() as cur:
+            conn.begin()
+            cur.execute(
+                "SELECT nonce,project_id,expires_at FROM github_app_auth_states "
+                "WHERE nonce=%s AND expires_at>UTC_TIMESTAMP() FOR UPDATE",
+                (str(nonce)[:64],))
+            row = cur.fetchone()
+            if row:
+                cur.execute(
+                    "DELETE FROM github_app_auth_states WHERE nonce=%s",
+                    (str(nonce)[:64],))
+            conn.commit()
+            return row
+    except Exception:
+        if conn:
+            try:
+                conn.rollback()
+            except Exception:
+                pass
+        raise
+    finally:
+        if conn:
+            conn.close()
+
+
+# ---------------- GitHub deploy key id（issue #186） ----------------
+
+def get_deploy_key_github_id(repo_pk: int):
+    conn = None
+    try:
+        conn = get_conn()
+        with conn.cursor() as cur:
+            cur.execute(
+                "SELECT deploy_key_github_id FROM project_repos WHERE id=%s "
+                "LIMIT 1", (int(repo_pk),))
+            row = cur.fetchone()
+            value = (row or {}).get("deploy_key_github_id")
+            return int(value) if value else None
+    finally:
+        if conn:
+            conn.close()
