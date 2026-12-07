@@ -133,7 +133,7 @@ def fetch_installation(installation_id: int) -> Dict[str, Any]:
             "owner": str(account.get("login") or "")}
 
 
-def fetch_installation_repos(installation_id: int) -> list:
+def _fetch_installation_repos_raw(installation_id: int) -> list:
     """用 installation token 分页拉取全部授权仓库（issue #184 返工）。"""
     token = github_app.installation_token(int(installation_id))
     if not token:
@@ -154,12 +154,41 @@ def fetch_installation_repos(installation_id: int) -> list:
             raise GitHubInstallError("GitHub 授权仓库查询失败（HTTP %s）" % status)
         rows = data.get("repositories") if isinstance(
             data.get("repositories"), list) else []
-        result.extend(str(item.get("full_name")) for item in rows
-                      if isinstance(item, dict) and item.get("full_name"))
+        result.extend(item for item in rows if isinstance(item, dict))
         link = headers.get("link") or headers.get("Link") or ""
         if 'rel="next"' not in link:
             break
         page += 1
+    return result
+
+
+def fetch_installation_repos(installation_id: int) -> list:
+    return [str(item.get("full_name")) for item in
+            _fetch_installation_repos_raw(installation_id)
+            if item.get("full_name")]
+
+
+def ssh_clone_url(full_name: str) -> str:
+    """统一 SSH clone URL（不依赖 GitHub 返回字段）。"""
+    name = str(full_name or "").strip().strip("/")
+    if not name:
+        return ""
+    return "git@github.com:%s.git" % name
+
+
+def fetch_installation_repos_detail(installation_id: int) -> list:
+    """授权仓库详情：full_name/private/default_branch/SSH clone_url。"""
+    result = []
+    for item in _fetch_installation_repos_raw(installation_id):
+        full_name = str(item.get("full_name") or "").strip()
+        if not full_name:
+            continue
+        result.append({
+            "full_name": full_name,
+            "private": bool(item.get("private")),
+            "default_branch": str(item.get("default_branch") or "main"),
+            "clone_url": ssh_clone_url(full_name),
+        })
     return result
 
 
