@@ -8,9 +8,10 @@ token 代调 GitHub；installation token 不下发盒子。
 import logging
 from typing import Any, Dict, Optional
 
-from fastapi import APIRouter, Request
+from fastapi import APIRouter, HTTPException, Request
 from fastapi.responses import JSONResponse
 
+from app.core.security import check_rate_limit
 from app.db import database as db
 from app.models.schemas import (GithubCommentRequest, GithubIssueCreateRequest,
                                 GithubIssueUpdateRequest, GithubMergeRequest,
@@ -55,7 +56,7 @@ def _auth(request: Request, project_id: int):
         return None, _err(400, "INVALID_REQUEST", "缺少 X-Request-Id", "")
     token = _bearer(request)
     if not token:
-        return None, _err(401, "UNAUTHORIZED", "缺少 box_token", rid)
+        return None, _err(401, "TOKEN_INVALID", "缺少 box_token", rid)
     try:
         claims = box_token.verify_box_token(token)
     except box_token.BoxTokenExpired:
@@ -64,6 +65,14 @@ def _auth(request: Request, project_id: int):
         return None, _err(403, "FORBIDDEN", str(exc), rid)
     if int(claims.get("project_id") or 0) != int(project_id):
         return None, _err(403, "FORBIDDEN", "box_token 与项目不匹配", rid)
+    try:
+        check_rate_limit(request)
+    except HTTPException as exc:
+        code = ("RATE_LIMITED" if exc.status_code == 429
+                else ("FORBIDDEN" if exc.status_code == 403
+                      else "INVALID_REQUEST"))
+        return None, _err(exc.status_code, code, str(exc.detail), rid,
+                          retryable=exc.status_code == 429)
     return claims, rid
 
 

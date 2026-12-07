@@ -11,6 +11,9 @@ class GithubApiUnitTest(unittest.TestCase):
     def test_repo_path(self):
         self.assertEqual(github_api._repo_path({"full_name": "a/b"}),
                          "/repos/a/b")
+        with self.assertRaises(github_api.GitHubAPIError) as ctx:
+            github_api._repo_path({"full_name": "a/b?x=1"})
+        self.assertEqual(ctx.exception.code, "INVALID_REQUEST")
 
     def test_error_mapping(self):
         with mock.patch.object(github_api, "_token_for_repo",

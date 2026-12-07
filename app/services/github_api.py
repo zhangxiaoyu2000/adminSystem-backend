@@ -8,6 +8,7 @@
 """
 import json
 import logging
+import re
 import urllib.error
 import urllib.parse
 import urllib.request
@@ -41,13 +42,23 @@ class GitHubAPIError(Exception):
         self.message = message
 
 
+class _NoRedirect(urllib.request.HTTPRedirectHandler):
+    """禁止自动跟随重定向，避免 Authorization 被带到其它主机。"""
+
+    def redirect_request(self, req, fp, code, msg, headers, newurl):
+        return None
+
+
+_OPENER = urllib.request.build_opener(_NoRedirect)
+
+
 def _http(method: str, url: str, headers: Dict[str, str],
           body: Optional[bytes] = None, timeout: float = 30.0):
     """返回 (status, body_bytes)；HTTPError 也按状态返回，网络错误抛异常。"""
     request = urllib.request.Request(url, data=body, headers=headers,
                                      method=str(method).upper())
     try:
-        with urllib.request.urlopen(request, timeout=timeout) as resp:
+        with _OPENER.open(request, timeout=timeout) as resp:
             return int(resp.status), resp.read()
     except urllib.error.HTTPError as exc:
         return int(exc.code), exc.read()
@@ -114,8 +125,16 @@ def _call(repo: Dict[str, Any], method: str, path: str,
     return body
 
 
+_REPO_NAME = re.compile(r"^[A-Za-z0-9_.-]+/[A-Za-z0-9_.-]+$")
+
+
 def _repo_path(repo: Dict[str, Any]) -> str:
-    return "/repos/%s" % str(repo.get("full_name") or "")
+    full_name = str(repo.get("full_name") or "")
+    if not _REPO_NAME.match(full_name):
+        raise GitHubAPIError(400, "INVALID_REQUEST", "仓库 full_name 非法")
+    owner, name = full_name.split("/", 1)
+    return "/repos/%s/%s" % (urllib.parse.quote(owner, safe=""),
+                             urllib.parse.quote(name, safe=""))
 
 
 def create_issue(repo: Dict[str, Any], payload: Dict[str, Any]) -> Dict[str, Any]:
@@ -155,8 +174,8 @@ def create_pull(repo: Dict[str, Any], payload: Dict[str, Any]) -> Dict[str, Any]
 def _checks(repo: Dict[str, Any], sha: str) -> list:
     if not sha:
         return []
-    data = _call(repo, "GET",
-                 _repo_path(repo) + "/commits/%s/check-runs" % sha)
+    data = _call(repo, "GET", _repo_path(repo) + "/commits/%s/check-runs"
+                 % urllib.parse.quote(str(sha), safe=""))
     items = data.get("check_runs") if isinstance(data.get("check_runs"), list) else []
     return [{"name": item.get("name") or "",
              "status": item.get("status") or "",
