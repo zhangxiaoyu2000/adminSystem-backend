@@ -67,8 +67,12 @@ def app_slug() -> str:
 
 
 def callback_url() -> str:
-    base = str(os.environ.get("PLATFORM_PUBLIC_URL", "") or
-               _app_cfg().get("public_base_url") or "").strip()
+    """平台回调地址：PLATFORM_PUBLIC_URL → PLATFORM_URL → config；均无返回空串。"""
+    base = str(
+        os.environ.get("PLATFORM_PUBLIC_URL", "").strip()
+        or os.environ.get("PLATFORM_URL", "").strip()
+        or _app_cfg().get("public_base_url")
+        or "").strip()
     if not base:
         return ""
     return base.rstrip("/") + "/v1/platform/github/callback"
