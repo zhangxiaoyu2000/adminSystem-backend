@@ -17,7 +17,7 @@ from typing import Any, Dict, Optional
 from fastapi import APIRouter, Depends, HTTPException, Request
 
 from app.api.deps import check_rate_limit
-from app.core.security import require_permission
+from app.core.security import require_any_permission
 from app.db import database as db
 
 router = APIRouter()
@@ -109,7 +109,7 @@ def _state(state: Optional[str]) -> str:
 @router.get("/v1/platform/projects/{project_id}/repos", tags=["platform"])
 def list_project_repos(project_id: int, request: Request,
                        user: Dict[str, Any] = Depends(
-                           require_permission("project:read"))):
+                           require_any_permission("project:read", "cd:view", "cd:manage"))):
     check_rate_limit(request)
     _check_project(project_id, user)
     rows = db.list_project_repos(project_id) or []
@@ -126,7 +126,7 @@ def list_project_repos(project_id: int, request: Request,
 def list_issues(project_id: int, repo_id: str, request: Request,
                 state: Optional[str] = None, limit: int = 50, offset: int = 0,
                 user: Dict[str, Any] = Depends(
-                    require_permission("project:read"))):
+                    require_any_permission("project:read", "cd:view", "cd:manage"))):
     check_rate_limit(request)
     _check_project(project_id, user)
     repo = _resolve_repo(project_id, repo_id)
@@ -150,7 +150,7 @@ def list_issues(project_id: int, repo_id: str, request: Request,
             tags=["platform"])
 def get_issue(project_id: int, repo_id: str, number: int, request: Request,
               user: Dict[str, Any] = Depends(
-                  require_permission("project:read"))):
+                  require_any_permission("project:read", "cd:view", "cd:manage"))):
     check_rate_limit(request)
     _check_project(project_id, user)
     repo = _resolve_repo(project_id, repo_id)
@@ -176,7 +176,7 @@ def get_issue(project_id: int, repo_id: str, number: int, request: Request,
 def list_pulls(project_id: int, repo_id: str, request: Request,
                state: Optional[str] = None, limit: int = 50, offset: int = 0,
                user: Dict[str, Any] = Depends(
-                   require_permission("project:read"))):
+                   require_any_permission("project:read", "cd:view", "cd:manage"))):
     check_rate_limit(request)
     _check_project(project_id, user)
     repo = _resolve_repo(project_id, repo_id)
@@ -203,7 +203,7 @@ def list_pulls(project_id: int, repo_id: str, request: Request,
             tags=["platform"])
 def get_pull(project_id: int, repo_id: str, number: int, request: Request,
              user: Dict[str, Any] = Depends(
-                 require_permission("project:read"))):
+                 require_any_permission("project:read", "cd:view", "cd:manage"))):
     check_rate_limit(request)
     _check_project(project_id, user)
     repo = _resolve_repo(project_id, repo_id)

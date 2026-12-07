@@ -4916,6 +4916,30 @@ def get_project_runtime(project_id: int) -> Optional[Dict[str, Any]]:
 
 # ---------------- Issue/PR 聚合查询（issue #128） ----------------
 
+def add_project_member(project_id: int, user_id: int, role: str = "owner") -> None:
+    """项目创建者/成员写入（幂等）；#128 依赖，成员 API 落地前先由创建流程写入。"""
+    conn = None
+    try:
+        conn = get_conn()
+        with conn.cursor() as cur:
+            conn.begin()
+            cur.execute(
+                "INSERT INTO project_members (project_id,user_id,role) "
+                "VALUES (%s,%s,%s) ON DUPLICATE KEY UPDATE role=VALUES(role)",
+                (int(project_id), int(user_id), str(role)[:16]))
+            conn.commit()
+    except Exception:
+        if conn:
+            try:
+                conn.rollback()
+            except Exception:
+                pass
+        raise
+    finally:
+        if conn:
+            conn.close()
+
+
 def get_project_member(project_id: int, user_id: int) -> Optional[Dict[str, Any]]:
     conn = None
     try:
@@ -5030,14 +5054,22 @@ def get_agent_state_for_issue(project_id: int,
 
 def get_agent_state_for_pr(project_id: int,
                            pr_number: int) -> Optional[Dict[str, Any]]:
+    """PR 关联：先取 pr=number 最新行，仅缺失时回退 issue=number（防同号 issue 串台）。"""
     conn = None
     try:
         conn = get_conn()
         with conn.cursor() as cur:
             cur.execute(
                 "SELECT role,state,issue,pr FROM agent_states WHERE project_id=%s "
-                "AND (pr=%s OR issue=%s) ORDER BY id DESC LIMIT 1",
-                (int(project_id), str(int(pr_number)), str(int(pr_number))))
+                "AND pr=%s ORDER BY id DESC LIMIT 1",
+                (int(project_id), str(int(pr_number))))
+            row = cur.fetchone()
+            if row:
+                return row
+            cur.execute(
+                "SELECT role,state,issue,pr FROM agent_states WHERE project_id=%s "
+                "AND issue=%s ORDER BY id DESC LIMIT 1",
+                (int(project_id), str(int(pr_number))))
             return cur.fetchone()
     finally:
         if conn:

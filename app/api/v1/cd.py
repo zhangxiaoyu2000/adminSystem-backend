@@ -407,6 +407,13 @@ async def create_cd_project(request: Request, payload: CdProjectCreateRequest,
     if not isinstance(row, dict):
         raise HTTPException(status_code=500, detail="创建项目失败，请稍后重试")
     project_id = int(row["id"])
+    # 创建者写入项目成员（owner），为 #128 成员可读提供来源
+    try:
+        uid = user.get("uid") or user.get("id") or user.get("user_id")
+        if uid:
+            db.add_project_member(project_id, int(uid), "owner")
+    except Exception:  # noqa: BLE001
+        logger.exception("add project owner failed: project=%s", project_id)
     # 先做一次快速资源预占/释放：无可用主机立即 503（不进入长建盒流程）
     try:
         probe = await asyncio.to_thread(
