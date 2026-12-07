@@ -78,3 +78,9 @@ api_router.include_router(github_webhook.router)
 from . import platform_projects  # noqa: E402
 
 api_router.include_router(platform_projects.router)
+
+
+# issue #128：Issue/PR 聚合查询（追加挂载）
+from . import platform_repos  # noqa: E402
+
+api_router.include_router(platform_repos.router)
