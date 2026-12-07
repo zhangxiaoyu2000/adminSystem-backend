@@ -78,3 +78,9 @@ api_router.include_router(github_webhook.router)
 from . import platform_projects  # noqa: E402
 
 api_router.include_router(platform_projects.router)
+
+
+# issue #123：盒子管理平台 API（追加挂载）
+from . import platform_boxes  # noqa: E402
+
+api_router.include_router(platform_boxes.router)
