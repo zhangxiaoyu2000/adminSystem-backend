@@ -246,6 +246,23 @@ def require_permission(permission: str):
     return checker
 
 
+def require_any_permission(*permissions: str):
+    """满足任一权限即可（用于 cd:view / project:read 等跨模块读权限）。"""
+    def checker(
+        request: Request,
+        authorization: Optional[str] = Header(None),
+    ) -> Dict[str, Any]:
+        payload = decode_request_token(request, authorization)
+        if "admin" in (payload.get("roles") or []):
+            return payload
+        perms = auth.token_permissions(payload)
+        if not any(permission in perms for permission in permissions):
+            raise HTTPException(status_code=403,
+                                detail="角色无权访问 %s" % "/".join(permissions))
+        return payload
+    return checker
+
+
 require_status = require_permission("status")
 require_analyze = require_permission("analyze")
 require_events = require_permission("events")

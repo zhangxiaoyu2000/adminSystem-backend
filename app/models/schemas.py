@@ -1,4 +1,4 @@
-# -*- coding: utf-8 -*-
+﻿# -*- coding: utf-8 -*-
 """Pydantic 请求/响应模型"""
 from typing import Any, Dict, List, Optional
 
@@ -254,7 +254,7 @@ class ProgressPushRequest(BaseModel):
     # 让「缺失/空值」走路由层校验返回中文 400（而非 Pydantic 422），
     # 枚举与非空校验同在路由层（与 cd 先例口径一致）；
     # detail 可选自由键值对象，类型校验放路由层（非法 object 返回中文 400）
-    project: str = ""
+    project_id: Optional[int] = None
     skill: str = ""
     stage: str = ""
     status: str = ""
@@ -272,7 +272,8 @@ class AiChatItem(BaseModel):
     # GET /ai-chats 出参项：当前用户创建的历史会话（含 closed）；
     # last_message_at 尚无消息时为 null
     id: int
-    project: str
+    project_id: Optional[int] = None
+    project_name: str = ""
     title: str
     status: str
     created_at: str
@@ -283,14 +284,15 @@ class AiChatCreateRequest(BaseModel):
     # POST /ai-chats 入参契约：project 必填（缺失/空由路由层返回中文 400 而非
     # Pydantic 422，与 cd/progress 先例口径一致）；title 可选，缺省 None（路由层
     # 归一为空串——创建时无消息，后续首条消息落库后由 REST 读取路径惰性回填）
-    project: str = ""
+    project_id: Optional[int] = None
     title: Optional[str] = None
 
 
 class AiChatCreateResponse(BaseModel):
     # POST /ai-chats 出参契约：新建会话固定 status='open'
     id: int
-    project: str
+    project_id: Optional[int] = None
+    project_name: str = ""
     title: str
     status: str
 
@@ -316,7 +318,8 @@ class AiChatPendingItem(BaseModel):
     # GET /ai-chats/pending 出参项：unread_count=该会话 AI 水位后用户消息数；
     # last_message_at 尚无消息时为 null（排序时排最后）
     id: int
-    project: str
+    project_id: Optional[int] = None
+    project_name: str = ""
     title: str
     unread_count: int
     last_message_at: Optional[str] = None
@@ -425,6 +428,9 @@ class CdProjectCreateRequest(BaseModel):
     is_private: Optional[bool] = None
     repo_secret: Optional[str] = None
     server: Optional[CdServerSpec] = None
+    # issue #122：可选调度目标与资源；创建成功后自动建盒
+    host_id: Optional[str] = None
+    resource: Optional[Dict[str, Any]] = None
 
 
 class CdProjectUpdateRequest(BaseModel):
@@ -447,12 +453,18 @@ class ProgressEventItem(BaseModel):
     # detail 为 object（JSON 字符串由路由层解析，NULL/解析失败兜底不 500）；
     # created_at 统一 %Y-%m-%d %H:%M:%S（与 notifications 先例一致）
     id: int
-    project: str
+    project_id: Optional[int] = None
+    project_name: str = ""
     skill: str
     stage: str
     status: str
     detail: Dict[str, Any]
     created_at: str
+    source: str = ""
+    role: Optional[str] = None
+    repo_id: Optional[Any] = None
+    issue: Optional[Any] = None
+    pr: Optional[Any] = None
 
 
 class ProgressListResponse(BaseModel):
@@ -467,6 +479,11 @@ class ProgressRunningItem(BaseModel):
     skill: str
     stage: str
     detail: Dict[str, Any]
+    source: str = ""
+    role: Optional[str] = None
+    repo_id: Optional[Any] = None
+    issue: Optional[Any] = None
+    pr: Optional[Any] = None
 
 
 class ProgressRecentItem(BaseModel):
@@ -475,6 +492,11 @@ class ProgressRecentItem(BaseModel):
     stage: str
     status: str
     created_at: str
+    source: str = ""
+    role: Optional[str] = None
+    repo_id: Optional[Any] = None
+    issue: Optional[Any] = None
+    pr: Optional[Any] = None
 
 
 class ProgressProjectSummary(BaseModel):
@@ -482,7 +504,8 @@ class ProgressProjectSummary(BaseModel):
     # current_stage=该项目最近一条事件 stage；last_event_at=最近事件时间；
     # running=进行中事件（按 skill 去重保留最近一条，时间倒序）；
     # recent=最近 5 条事件（时间倒序）
-    project: str
+    project_id: Optional[int] = None
+    project_name: str = ""
     current_stage: str
     last_event_at: str
     running: List[ProgressRunningItem]
@@ -554,7 +577,8 @@ class AiProjectContextOut(BaseModel):
     # GET /v1/ai/project-context 出参契约（AI 服务账户专用，需 project:read）：
     # repo_secret 为解密明文（is_private=false 时为空串），仅此接口回显凭证；
     # tech_stack/repo 为 key:value 对象（JSON 列解析，空/非法兜底 {}）
-    project: str
+    project_id: int
+    project_name: str
     project_type: str
     tech_stack: Any = {}
     repo: Any = {}
@@ -583,4 +607,206 @@ class CdDeployAcceptedOut(BaseModel):
     hook: Optional[str] = None
     project: Optional[str] = None
     reason: Optional[str] = None
+
+
+# ---------------- ai-collab：AI 项目列表（issue #105） ----------------
+
+class AiProjectItem(BaseModel):
+    # GET /v1/ai/projects 出参契约：folder_path 用于同名项目区分；
+    # repo 为项目仓库 key:value 对象；不回显任何凭证
+    id: int
+    name: str
+    folder_path: str
+    repo: Any = {}
+    is_private: bool
+    project_type: str
+
+
+# ---------------- host-agent 注册（issue #116） ----------------
+
+class HostRegisterRequest(BaseModel):
+    # POST /agent/v1/register 入参（04 §2.1）；全部 Optional 以由路由层返回
+    # INVALID_REQUEST 400（而非 Pydantic 422）
+    bootstrap_token: Optional[str] = None
+    host_name: Optional[str] = None
+    os: Optional[str] = None
+    arch: Optional[str] = None
+    agent_version: Optional[str] = None
+    docker_version: Optional[str] = None
+    total_cpu_cores: Any = None
+    total_memory_mb: Any = None
+    total_disk_gb: Any = None
+    csr_pem: Optional[str] = None
+
+
+# ---------------- 盒子事件中心（issue #119） ----------------
+
+class EventClaimRequest(BaseModel):
+    # POST /events/v1/claim（05 §6.2）；均 Optional 由路由层返回 INVALID_REQUEST
+    box_id: Optional[str] = None
+    project_id: Any = None
+    subscription_id: Optional[str] = None
+    lease_sec: Any = None
+
+
+class EventAckRequest(BaseModel):
+    # POST /events/v1/ack（05 §6.3）：五字段校验
+    box_id: Optional[str] = None
+    project_id: Any = None
+    subscription_id: Optional[str] = None
+    event_id: Optional[str] = None
+    claim_token: Optional[str] = None
+
+
+# ---------------- 主机管理（issue #121） ----------------
+
+class HostRegisterTokenRequest(BaseModel):
+    # POST /v1/platform/hosts/register-token：note 可选
+    note: Optional[str] = None
+
+
+class HostDrainRequest(BaseModel):
+    # POST /v1/platform/hosts/{host_id}/drain：drain 必须为布尔（路由层校验）
+    drain: Any = True
+
+
+# ---------------- GitHub App 安装记录（issue #125） ----------------
+
+class GithubInstallationRequest(BaseModel):
+    # POST /v1/platform/github/installations：手动登记 installation
+    installation_id: int
+    owner: str
+    repos: Optional[List[str]] = None
+    status: Optional[str] = "active"
+
+
+# ---------------- GitHub API 代理（issue #127） ----------------
+
+class GithubIssueCreateRequest(BaseModel):
+    title: Optional[str] = None
+    body: Optional[str] = None
+    labels: Optional[List[str]] = None
+    assignees: Optional[List[str]] = None
+
+
+class GithubIssueUpdateRequest(BaseModel):
+    state: Optional[str] = None
+    labels: Optional[List[str]] = None
+    body: Optional[str] = None
+
+
+class GithubCommentRequest(BaseModel):
+    body: Optional[str] = None
+
+
+class GithubPullCreateRequest(BaseModel):
+    title: Optional[str] = None
+    head: Optional[str] = None
+    base: Optional[str] = None
+    body: Optional[str] = None
+    draft: Optional[bool] = False
+
+
+class GithubReviewRequest(BaseModel):
+    event: Optional[str] = None
+    commit_id: Optional[str] = None
+    body: Optional[str] = None
+
+
+class GithubMergeRequest(BaseModel):
+    commit_title: Optional[str] = None
+    commit_message: Optional[str] = None
+    merge_method: Optional[str] = "merge"
+    sha: Optional[str] = None
+
+
+class GithubTagRequest(BaseModel):
+    tag: Optional[str] = None
+    commit: Optional[str] = None
+    message: Optional[str] = None
+
+
+# ---------------- 盒子管理（issue #123） ----------------
+
+class BoxMigrateRequest(BaseModel):
+    # POST /v1/platform/boxes/{box_id}/migrate：target_host_id 可选
+    target_host_id: Optional[str] = None
+
+
+# ---------------- LLM 设置（issue #130） ----------------
+
+class LLMSettingsRequest(BaseModel):
+    providers: Optional[Any] = None
+    models: Optional[Any] = None
+    budgets: Optional[Any] = None
+    policies: Optional[Any] = None
+
+
+# ---------------- LLM 代理（issue #131） ----------------
+
+class LLMCompletionRequest(BaseModel):
+    model: Optional[str] = None
+    messages: Optional[Any] = None
+    stream: Optional[bool] = False
+    max_tokens: Optional[int] = 4096
+
+
+# ---------------- 项目成员/申请（issue #133） ----------------
+
+class ProjectApplicationRequest(BaseModel):
+    reason: Optional[str] = None
+
+
+class ProjectApproveRequest(BaseModel):
+    role: Optional[str] = "viewer"
+
+
+# ---------------- 角色模板/项目角色（issue #134） ----------------
+
+class RoleTemplateRequest(BaseModel):
+    key: Optional[str] = None
+    name: Optional[str] = None
+    skills: Optional[Any] = None
+    session: Optional[Any] = None
+    model_policy: Optional[Any] = None
+    permissions: Optional[Any] = None
+
+
+class ProjectRoleRequest(BaseModel):
+    key: Optional[str] = None
+    enabled: Optional[bool] = True
+    skills: Optional[Any] = None
+    repos: Optional[Any] = None
+    session: Optional[Any] = None
+    model_policy: Optional[Any] = None
+    resource: Optional[Any] = None
+
+
+class ProjectRoleUpdateRequest(BaseModel):
+    enabled: Optional[bool] = None
+    skills: Optional[Any] = None
+    repos: Optional[Any] = None
+    session: Optional[Any] = None
+    model_policy: Optional[Any] = None
+    resource: Optional[Any] = None
+
+
+# ---------------- 技能市场（issue #135） ----------------
+
+class SkillCreateRequest(BaseModel):
+    id: Optional[str] = None
+    name: Optional[str] = None
+    description: Optional[str] = None
+
+
+# ---------------- 发版记录（issue #136） ----------------
+
+class ReleaseCreateRequest(BaseModel):
+    repos: Optional[Any] = None
+    note: Optional[str] = None
+
+
+class ReleaseCallbackRequest(BaseModel):
+    status: Optional[str] = None
+    repos: Optional[Any] = None
 

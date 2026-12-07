@@ -8,8 +8,11 @@ require_permission 工厂；admin 角色代码内天然放行），限流统一 
 app/db/database.py；敏感字段（repo_secret/password/sudo_password）经
 app.core.crypto Fernet 加密后落库，出参一律 "******" 或不回显。
 """
+import asyncio
 import json
+import logging
 import re
+import threading
 from datetime import datetime
 from typing import Any, Dict, List, Optional
 
@@ -19,6 +22,7 @@ from app.api.deps import check_rate_limit
 from app.core import crypto
 from app.core.security import require_permission
 from app.db import database as db
+from app.services import box_lifecycle, host_scheduler
 from app.models.schemas import (
     CdDeleteResponse, CdFolderCreateRequest, CdFolderOut, CdFolderUpdateRequest,
     CdProjectCreateRequest, CdProjectItem, CdProjectOut, CdProjectUpdateRequest,
@@ -26,6 +30,7 @@ from app.models.schemas import (
 )
 
 router = APIRouter()
+logger = logging.getLogger("cd")
 
 # 项目类型枚举 / 服务器 ip（IPv4 与域名）格式正则（#55 契约口径）
 PROJECT_TYPES = ("mono", "distributed")
@@ -367,6 +372,22 @@ async def create_cd_project(request: Request, payload: CdProjectCreateRequest,
     if dup:
         raise HTTPException(status_code=400, detail="同级已存在同名项目")
 
+    # 4.1) #122 可选 host_id/resource：创建成功后自动调度建盒
+    host_id = str(payload.host_id or "").strip() or None
+    resource = payload.resource or {}
+    if resource and not isinstance(resource, dict):
+        raise HTTPException(status_code=400, detail="resource 必须为对象")
+    try:
+        memory_mb = int(resource.get("memory_mb") or 4096)
+        cpu_cores = float(resource.get("cpu_cores") or 2)
+        disk_gb = int(resource.get("disk_gb") or 10)
+    except (TypeError, ValueError):
+        raise HTTPException(status_code=400,
+                            detail="resource.memory_mb/cpu_cores/disk_gb 类型错误")
+    if memory_mb <= 0 or cpu_cores <= 0 or disk_gb <= 0:
+        raise HTTPException(status_code=400,
+                            detail="resource.memory_mb/cpu_cores/disk_gb 必须大于 0")
+
     # 5) 敏感字段 Fernet 加密后落库（空值不加密，保持 None/""）
     try:
         row = await db.async_call(
@@ -376,13 +397,51 @@ async def create_cd_project(request: Request, payload: CdProjectCreateRequest,
             crypto.encrypt_text(repo_secret) if repo_secret else None,
             ip, ssh_port, username,
             crypto.encrypt_text(password),
-            crypto.encrypt_text(sudo_password) if sudo_password else None)
+            crypto.encrypt_text(sudo_password) if sudo_password else None,
+            json.dumps({"memory_mb": memory_mb, "cpu_cores": cpu_cores,
+                        "disk_gb": disk_gb}, ensure_ascii=False))
     except ValueError as e:
         raise HTTPException(status_code=400, detail=str(e))
     except Exception as e:
         raise HTTPException(status_code=500, detail="创建项目失败: %s" % str(e)[:200])
     if not isinstance(row, dict):
         raise HTTPException(status_code=500, detail="创建项目失败，请稍后重试")
+    project_id = int(row["id"])
+    # 创建者写入项目成员（owner），为 #128 成员可读提供来源
+    try:
+        uid = user.get("uid") or user.get("id") or user.get("user_id")
+        if uid:
+            db.add_project_member(project_id, int(uid), "owner")
+    except Exception:  # noqa: BLE001
+        logger.exception("add project owner failed: project=%s", project_id)
+    # 先做一次快速资源预占/释放：无可用主机立即 503（不进入长建盒流程）
+    try:
+        probe = await asyncio.to_thread(
+            host_scheduler.reserve_host, memory_mb, cpu_cores, disk_gb,
+            "", "", None, host_id, None)
+        await asyncio.to_thread(host_scheduler.release,
+                                probe["reservation_id"])
+    except host_scheduler.ResourceInsufficient as exc:
+        db.update_cd_project_runtime(project_id, "failed", None, None, 0)
+        raise HTTPException(status_code=503,
+                            detail={"message": str(exc)[:300],
+                                    "project_id": project_id})
+    except Exception as exc:  # noqa: BLE001
+        db.update_cd_project_runtime(project_id, "failed", None, None, 0)
+        raise HTTPException(status_code=500,
+                            detail={"message": "资源预占失败: %s" % str(exc)[:200],
+                                    "project_id": project_id})
+    # 异步建盒：立即返回 provisioning，前端轮询 GET 详情获取状态（避免 300s 超时）
+    db.update_cd_project_runtime(project_id, "provisioning", None, None, 0)
+
+    def _build_box_bg():
+        try:
+            box_lifecycle.create(project_id, memory_mb, cpu_cores, disk_gb,
+                                 "", "", host_id)
+        except Exception:  # noqa: BLE001
+            logger.exception("async box create failed: project=%s", project_id)
+
+    threading.Thread(target=_build_box_bg, daemon=True).start()
     return _cd_project_out(row)
 
 

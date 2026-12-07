@@ -1,5 +1,5 @@
 # -*- coding: utf-8 -*-
-"""AI 需求分析 WebSocket 端点：/ws/ai-chat/{chat_id}?token=<JWT>（issue #63）
+"""AI 需求分析会话 WebSocket 端点：/v1/ws/ai-chat/{chat_id}?token=<JWT>（issue #63；兼容旧路径 /ws/ai-chat/{chat_id}，issue #110）。
 
 认证与角色判定（?token= 模式与 /events SSE 先例一致，浏览器无法设 WS 头）：
 - ?token= 携带 JWT（浏览器登录用户 / AI 服务账户），无效 → 4002 错误帧后关闭
@@ -25,12 +25,14 @@
 """
 import json
 import logging
+from datetime import datetime, timezone
 from typing import Any, Dict, List, Optional
 
 from fastapi import APIRouter, Query, WebSocket, WebSocketDisconnect
 
 from app.core import auth
 from app.db import database as db
+from app.services import box_token
 from app.services.ai_chat_hub import get_ai_chat_hub
 
 router = APIRouter()
@@ -54,6 +56,16 @@ async def _reject(ws: WebSocket, code: int, message: str) -> None:
         await ws.close()
     except Exception:
         pass
+
+
+def _rfc3339(value: Any) -> str:
+    if hasattr(value, "strftime"):
+        return value.strftime("%Y-%m-%dT%H:%M:%SZ")
+    return str(value or "")
+
+
+def _now_rfc3339() -> str:
+    return datetime.now(timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ")
 
 
 def _resolve_role(payload: Dict[str, Any], session: Dict[str, Any]) -> str:
@@ -83,8 +95,10 @@ async def _persist_and_forward(hub, chat_id: int, role: str, ftype: str,
     created_at = row["created_at"]
     if hasattr(created_at, "strftime"):  # pymysql 对 TIMESTAMP 回传 datetime，转字符串
         created_at = created_at.strftime("%Y-%m-%d %H:%M:%S")
+    ai_created = _rfc3339(row["created_at"])
     frame = {"type": ftype, "role": row["role"], "content": row["content"],
-             "options": row["options"], "created_at": created_at}
+             "options": row["options"],
+             "created_at": ai_created if role == "user" else created_at}
     delivered = await hub.send_to_peer(chat_id, role, frame)
     if role == "user" and delivered:
         # 水位口径：用户消息成功送达在线 AI 端后单调推进；AI 离线不推进
@@ -102,15 +116,20 @@ async def _handle_frame(hub, chat_id: int, role: str, ws: WebSocket,
         logger.info("[ai-chat %s] 忽略非法 type=%r (role=%s)", chat_id, ftype, role)
         return
     if ftype == "ping":
-        # 服务端回 pong（回给发送方）；心跳维持由客户端 ping 驱动
+        # 服务端回 pong（回给发送方）；AI 端（盒子）帧严格 RFC3339
         await hub.send_to(chat_id, role,
                           {"type": "pong", "role": role, "content": "",
-                           "options": [], "created_at": db.now_str()})
+                           "options": [],
+                           "created_at": _now_rfc3339() if role == "ai"
+                           else db.now_str()})
         return
     if ftype == "typing":
+        # 用户 → AI 的 typing 用 RFC3339；AI → 浏览器保持旧格式
         await hub.send_to_peer(chat_id, role,
                                {"type": "typing", "role": role, "content": "",
-                                "options": [], "created_at": db.now_str()})
+                                "options": [],
+                                "created_at": _now_rfc3339() if role == "user"
+                                else db.now_str()})
         return
     # message / question / summary：content 必填非空
     content = frame.get("content")
@@ -131,23 +150,30 @@ async def _handle_frame(hub, chat_id: int, role: str, ws: WebSocket,
 
 
 @router.websocket("/v1/ws/ai-chat/{chat_id}")
+@router.websocket("/ws/ai-chat/{chat_id}")  # 兼容 #84 前旧客户端路径（issue #110）
 async def ai_chat_ws(websocket: WebSocket, chat_id: int,
                      token: str = Query("")):
     """需求分析聊天室 WS 端点：?token= 认证 → 会话校验 → 登记 hub → 双向中转。"""
     hub = get_ai_chat_hub()
-    # 1) 认证：无效/缺失 token → 4002 错误帧后关闭
+    # 1) 认证：先按 box_token（05 §7.1）校验，再回退 JWT（旧 AI 账户兼容）
+    box_claims = None
+    payload = None
     try:
-        payload = auth.decode_token(token)
-    except auth.AuthError as exc:
-        await _reject(websocket, ERR_AUTH, str(exc))
-        return
-    # 1.1) AI 账户 token 版本校验（issue #65）：重置后旧 token 立即失效——
-    # WS ?token= 独立解析入口不经 security.decode_request_token，须同样校验
-    if payload.get("sub") == "ai-agent":
-        ver = await db.async_call(db.get_user_token_version, "ai-agent")
-        if int(payload.get("token_version") or 0) != int(ver or 0):
-            await _reject(websocket, ERR_AUTH, "token 已重置失效")
+        box_claims = box_token.verify_box_token(token)
+    except box_token.BoxTokenError:
+        pass
+    if box_claims is None:
+        try:
+            payload = auth.decode_token(token)
+        except auth.AuthError as exc:
+            await _reject(websocket, ERR_AUTH, str(exc))
             return
+        # 1.1) AI 账户 token 版本校验（issue #65）
+        if payload.get("sub") == "ai-agent":
+            ver = await db.async_call(db.get_user_token_version, "ai-agent")
+            if int(payload.get("token_version") or 0) != int(ver or 0):
+                await _reject(websocket, ERR_AUTH, "token 已重置失效")
+                return
     # 2) 会话校验：不存在 → 4002；已关闭 → 4003
     try:
         session = await db.async_call(db.get_ai_chat_session, chat_id)
@@ -157,8 +183,15 @@ async def ai_chat_ws(websocket: WebSocket, chat_id: int,
     if not session:
         await _reject(websocket, ERR_AUTH, "会话不存在")
         return
-    # 3) 参与者判定：会话创建者 → 用户端；requirement:chat（或 admin）→ AI 端
-    role = _resolve_role(payload, session)
+    # 3) 参与者判定：box_token 绑定项目 → AI 端；JWT 走旧规则
+    if box_claims is not None:
+        if int(box_claims.get("project_id") or 0) != int(
+                session.get("project_id") or 0):
+            await _reject(websocket, ERR_AUTH, "box_token 与项目不匹配")
+            return
+        role = "ai"
+    else:
+        role = _resolve_role(payload, session)
     if not role:
         await _reject(websocket, ERR_AUTH, "无权参与该会话")
         return

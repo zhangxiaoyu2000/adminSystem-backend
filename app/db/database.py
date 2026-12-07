@@ -1,4 +1,4 @@
-# -*- coding: utf-8 -*-
+﻿# -*- coding: utf-8 -*-
 """数据库访问层：MariaDB/MySQL 连接池 + RBAC + 三类记录 + IP 限流"""
 import asyncio
 import json
@@ -2047,9 +2047,14 @@ def cleanup_executions(retain_days: int = 90, max_per_project: int = 500
 
 
 # ---------------- AI 进度事件（issue #66） ----------------
-def insert_progress_event(project: str, skill: str, stage: str, status: str,
+def insert_progress_event(project_id: int, project_name: str, skill: str,
+                          stage: str, status: str,
                           detail: Optional[Dict[str, Any]] = None,
-                          created_at: Optional[str] = None) -> int:
+                          created_at: Optional[str] = None,
+                          source: str = "", role: Optional[str] = None,
+                          repo_id: Optional[Any] = None,
+                          issue: Optional[Any] = None,
+                          pr: Optional[Any] = None) -> int:
     """写入一条 AI 进度事件，返回自增 id。
 
     同一连接事务内顺带执行 90 天过期清理（DELETE created_at <
@@ -2073,11 +2078,16 @@ def insert_progress_event(project: str, skill: str, stage: str, status: str,
             detail_text = (json.dumps(detail, ensure_ascii=False)[:60000]
                            if isinstance(detail, dict) else None)
             cur.execute(
-                "INSERT INTO ai_progress_events "
-                "(project,skill,stage,status,detail,created_at) "
-                "VALUES (%s,%s,%s,%s,%s,%s)",
-                (str(project)[:128], str(skill)[:64], str(stage)[:32],
-                 str(status)[:32], detail_text, created_at or now_str()),
+                "INSERT INTO ai_progress_events (project_id,project_name,skill,"
+                "stage,status,detail,created_at,source,role,repo_id,issue,pr) "
+                "VALUES (%s,%s,%s,%s,%s,%s,%s,%s,%s,%s,%s,%s)",
+                (int(project_id), str(project_name)[:128], str(skill)[:64],
+                 str(stage)[:32], str(status)[:32], detail_text,
+                 created_at or now_str(), str(source or "skill")[:16],
+                 (str(role)[:64] if role else None),
+                 (str(repo_id)[:64] if repo_id is not None else None),
+                 (str(issue)[:32] if issue is not None else None),
+                 (str(pr)[:32] if pr is not None else None)),
             )
             event_id = int(cur.lastrowid)
             conn.commit()
@@ -2101,8 +2111,8 @@ def get_progress_event(event_id: int) -> Optional[Dict[str, Any]]:
         conn = get_conn()
         with conn.cursor() as cur:
             cur.execute(
-                "SELECT id,project,skill,stage,status,detail,created_at "
-                "FROM ai_progress_events WHERE id=%s LIMIT 1",
+                "SELECT id,project_id,project_name,skill,stage,status,detail,"
+                "created_at FROM ai_progress_events WHERE id=%s LIMIT 1",
                 (int(event_id),),
             )
             return cur.fetchone()
@@ -2130,9 +2140,9 @@ def get_ai_chat_session(chat_id: int) -> Optional[Dict[str, Any]]:
         conn = get_conn()
         with conn.cursor() as cur:
             cur.execute(
-                "SELECT id,user_id,project,title,status,ai_read_message_id,"
-                "created_at,last_message_at FROM ai_chat_sessions "
-                "WHERE id=%s LIMIT 1",
+                "SELECT id,user_id,project_id,project_name,title,status,"
+                "ai_read_message_id,created_at,last_message_at "
+                "FROM ai_chat_sessions WHERE id=%s LIMIT 1",
                 (int(chat_id),),
             )
             return cur.fetchone()
@@ -2330,8 +2340,8 @@ def list_ai_chat_sessions(user_id: int) -> List[Dict[str, Any]]:
         conn = get_conn()
         with conn.cursor() as cur:
             cur.execute(
-                "SELECT id,project,title,status,created_at,last_message_at "
-                "FROM ai_chat_sessions WHERE user_id=%s "
+                "SELECT id,project_id,project_name,title,status,created_at,"
+                "last_message_at FROM ai_chat_sessions WHERE user_id=%s "
                 "ORDER BY last_message_at DESC, id DESC",
                 (int(user_id),),
             )
@@ -2341,7 +2351,7 @@ def list_ai_chat_sessions(user_id: int) -> List[Dict[str, Any]]:
             conn.close()
 
 
-def create_ai_chat_session(user_id: int, project: str,
+def create_ai_chat_session(user_id: int, project_id: int, project_name: str,
                            title: str) -> Optional[Dict[str, Any]]:
     """事务内创建会话（status 固定 'open'，ai_read_message_id 用列默认 0）并回读完整行。
 
@@ -2356,15 +2366,17 @@ def create_ai_chat_session(user_id: int, project: str,
         with conn.cursor() as cur:
             conn.begin()
             cur.execute(
-                "INSERT INTO ai_chat_sessions (user_id,project,title,status) "
-                "VALUES (%s,%s,%s,'open')",
-                (int(user_id), str(project or "")[:128], str(title or "")[:255]),
+                "INSERT INTO ai_chat_sessions "
+                "(user_id,project_id,project_name,title,status) "
+                "VALUES (%s,%s,%s,%s,'open')",
+                (int(user_id), int(project_id), str(project_name or "")[:128],
+                 str(title or "")[:255]),
             )
             new_id = cur.lastrowid
             cur.execute(
-                "SELECT id,user_id,project,title,status,ai_read_message_id,"
-                "created_at,last_message_at FROM ai_chat_sessions "
-                "WHERE id=%s LIMIT 1",
+                "SELECT id,user_id,project_id,project_name,title,status,"
+                "ai_read_message_id,created_at,last_message_at "
+                "FROM ai_chat_sessions WHERE id=%s LIMIT 1",
                 (new_id,),
             )
             row = cur.fetchone()
@@ -2447,7 +2459,8 @@ def list_pending_ai_chat_sessions() -> List[Dict[str, Any]]:
         conn = get_conn()
         with conn.cursor() as cur:
             cur.execute(
-                "SELECT s.id,s.project,s.title,s.last_message_at,"
+                "SELECT s.id,s.project_id,s.project_name,s.title,"
+                "s.last_message_at,"
                 "(SELECT COUNT(*) FROM ai_chat_messages m "
                 " WHERE m.chat_id=s.id AND m.role='user' "
                 " AND m.id>s.ai_read_message_id) AS unread_count "
@@ -2646,7 +2659,8 @@ def create_cd_project(folder_id: int, name: str, project_type: str,
                       tech_stack: str, repo: str, is_private: bool,
                       repo_secret: Optional[str], server_ip: str, ssh_port: int,
                       username: str, password: Optional[str],
-                      sudo_password: Optional[str]) -> Dict[str, Any]:
+                      sudo_password: Optional[str],
+                      resource_json: Optional[str] = None) -> Dict[str, Any]:
     """新建项目：同事务重名检查 + INSERT + 回读，返回完整行（含密文列）。
 
     重名检查与写入同一事务（InnoDB 默认 REPEATABLE READ，应用层兜底口径与
@@ -2672,14 +2686,14 @@ def create_cd_project(folder_id: int, name: str, project_type: str,
                 "INSERT INTO cd_projects "
                 "(folder_id,name,project_type,tech_stack,repo,is_private,"
                 "repo_secret,repo_secret_enc,server_ip,ssh_port,username,"
-                "password,password_enc,sudo_password,sudo_password_enc) "
-                "VALUES (%s,%s,%s,%s,%s,%s,%s,%s,%s,%s,%s,%s,%s,%s,%s)",
+                "password,password_enc,sudo_password,sudo_password_enc,resource) "
+                "VALUES (%s,%s,%s,%s,%s,%s,%s,%s,%s,%s,%s,%s,%s,%s,%s,%s)",
                 (int(folder_id), str(name), str(project_type), str(tech_stack),
                  str(repo), bool(is_private), repo_secret,
                  1 if repo_secret else 0, (server_ip or "")[:64],
                  int(ssh_port), (username or "")[:64], password,
                  1 if password else 0, sudo_password,
-                 1 if sudo_password else 0),
+                 1 if sudo_password else 0, resource_json),
             )
             cur.execute(
                 "SELECT " + _CD_PROJECT_COLUMNS + " FROM cd_projects "
@@ -2836,7 +2850,8 @@ def delete_cd_project_cascade(project_id: int) -> Dict[str, int]:
     finally:
         if conn:
             conn.close()
-def list_progress_events(project: str = "", limit: int = 50, offset: int = 0
+def list_progress_events(project_id: Optional[int] = None, limit: int = 50,
+                         offset: int = 0
                          ) -> Tuple[List[Dict[str, Any]], int]:
     """分页查询进度事件（issue #67，时间倒序），返回 (items, total)。
 
@@ -2848,9 +2863,9 @@ def list_progress_events(project: str = "", limit: int = 50, offset: int = 0
     """
     where = "WHERE 1=1"
     params: List[Any] = []
-    if project:
-        where += " AND project=%s"
-        params.append(str(project)[:128])
+    if project_id is not None:
+        where += " AND project_id=%s"
+        params.append(int(project_id))
     conn = None
     try:
         conn = get_conn()
@@ -2863,8 +2878,9 @@ def list_progress_events(project: str = "", limit: int = 50, offset: int = 0
             limit_i = max(1, min(int(limit or 50), 200))
             offset_i = max(0, int(offset or 0))
             cur.execute(
-                "SELECT id,project,skill,stage,status,detail,created_at "
-                "FROM ai_progress_events " + where +
+                "SELECT id,project_id,project_name,skill,stage,status,detail,"
+                "created_at,source,role,repo_id,issue,pr FROM ai_progress_events "
+                + where +
                 " ORDER BY created_at DESC, id DESC LIMIT %s OFFSET %s",
                 tuple(params) + (limit_i, offset_i),
             )
@@ -2896,20 +2912,22 @@ def progress_summary_raw() -> Tuple[List[Dict[str, Any]], List[Dict[str, Any]],
         conn = get_conn()
         with conn.cursor() as cur:
             cur.execute(
-                "SELECT project, MAX(created_at) AS last_event_at "
-                "FROM ai_progress_events GROUP BY project "
-                "ORDER BY last_event_at DESC, project"
+                "SELECT project_id, MAX(project_name) AS project_name, "
+                "MAX(created_at) AS last_event_at "
+                "FROM ai_progress_events GROUP BY project_id "
+                "ORDER BY last_event_at DESC, project_id"
             )
             projects = cur.fetchall()
             cur.execute(
-                "SELECT id,project,skill,stage,detail,created_at "
+                "SELECT id,project_id,project_name,skill,stage,detail,created_at,"
+                "source,role,repo_id,issue,pr "
                 "FROM ai_progress_events WHERE status='running' "
                 "ORDER BY created_at DESC, id DESC"
             )
             runnings = cur.fetchall()
             cur.execute(
-                "SELECT id,project,skill,stage,status,created_at "
-                "FROM ai_progress_events "
+                "SELECT id,project_id,project_name,skill,stage,status,created_at,"
+                "source,role,repo_id,issue,pr FROM ai_progress_events "
                 "ORDER BY created_at DESC, id DESC"
             )
             all_rows = cur.fetchall()
@@ -3198,6 +3216,2636 @@ def get_cd_deploy_context_by_hook(hook_id: int) -> Optional[Dict[str, Any]]:
                 (int(hook_id),),
             )
             return cur.fetchone()
+    finally:
+        if conn:
+            conn.close()
+
+
+# ---------------- 平台操作审计（issue #112） ----------------
+# 写入方：app/services/audit.write_audit（已脱敏）；本层只做参数化 SQL。
+# 保留：默认 180 天，cleanup_audit_logs 供运维/定时任务调用。
+
+def insert_audit_log(actor: str, action: str, target_type: str,
+                     target_id: str, result: str = "success", ip: str = "",
+                     detail: Optional[Dict[str, Any]] = None) -> int:
+    """写一条 audit_logs 记录，返回自增 id；异常向上抛由 audit 服务兜底。"""
+    payload = json.dumps(detail, ensure_ascii=False)[:60000] if isinstance(detail, dict) else None
+    conn = None
+    try:
+        conn = get_conn()
+        with conn.cursor() as cur:
+            conn.begin()
+            cur.execute(
+                "INSERT INTO audit_logs "
+                "(actor,action,target_type,target_id,result,ip,detail) "
+                "VALUES (%s,%s,%s,%s,%s,%s,%s)",
+                (str(actor or "")[:128], str(action or "")[:128],
+                 str(target_type or "")[:64], str(target_id or "")[:64],
+                 str(result or "success")[:16], str(ip or "")[:64], payload))
+            audit_id = int(cur.lastrowid)
+            conn.commit()
+            return audit_id
+    except Exception:
+        if conn:
+            try:
+                conn.rollback()
+            except Exception:
+                pass
+        raise
+    finally:
+        if conn:
+            conn.close()
+
+
+def cleanup_audit_logs(days: int = 180) -> int:
+    """删除超过 days 天的审计记录，返回删除行数（默认 180 天）。"""
+    days_i = max(1, int(days or 180))
+    conn = None
+    try:
+        conn = get_conn()
+        with conn.cursor() as cur:
+            conn.begin()
+            cur.execute(
+                "DELETE FROM audit_logs "
+                "WHERE created_at < DATE_SUB(NOW(), INTERVAL %s DAY)",
+                (days_i,))
+            deleted = int(cur.rowcount or 0)
+            conn.commit()
+            return deleted
+    except Exception:
+        if conn:
+            try:
+                conn.rollback()
+            except Exception:
+                pass
+        raise
+    finally:
+        if conn:
+            conn.close()
+
+
+# ---------------- host-agent mTLS CA / 注册令牌（issue #113） ----------------
+# bootstrap_token 只存 sha256；消费用原子 UPDATE（一次性 + 24h 过期）。
+# 客户端证书按序列号登记与吊销，host_ca 服务负责密码学签发/校验。
+
+def insert_bootstrap_token(token_hash: str, note: str, created_by: str,
+                           expires_at: str) -> int:
+    """写入一次性 bootstrap_token（只存 hash），返回 id；异常向上抛。"""
+    conn = None
+    try:
+        conn = get_conn()
+        with conn.cursor() as cur:
+            conn.begin()
+            cur.execute(
+                "INSERT INTO host_bootstrap_tokens "
+                "(token_hash,note,created_by,expires_at) VALUES (%s,%s,%s,%s)",
+                (str(token_hash), str(note or "")[:255],
+                 str(created_by or "")[:128], expires_at))
+            token_id = int(cur.lastrowid)
+            conn.commit()
+            return token_id
+    except Exception:
+        if conn:
+            try:
+                conn.rollback()
+            except Exception:
+                pass
+        raise
+    finally:
+        if conn:
+            conn.close()
+
+
+def consume_bootstrap_token(token_hash: str) -> bool:
+    """原子消费令牌：未使用且未过期才置 used_at，返回是否成功。"""
+    conn = None
+    try:
+        conn = get_conn()
+        with conn.cursor() as cur:
+            conn.begin()
+            cur.execute(
+                "UPDATE host_bootstrap_tokens SET used_at=NOW() "
+                "WHERE token_hash=%s AND used_at IS NULL AND expires_at>NOW()",
+                (str(token_hash),))
+            ok = int(cur.rowcount or 0) > 0
+            conn.commit()
+            return ok
+    except Exception:
+        if conn:
+            try:
+                conn.rollback()
+            except Exception:
+                pass
+        raise
+    finally:
+        if conn:
+            conn.close()
+
+
+def insert_host_certificate(host_id: str, serial: str, subject_cn: str,
+                            cert_pem: str, issued_at: str,
+                            expires_at: str) -> int:
+    """登记签发的客户端证书，返回 id；serial 唯一键冲突向上抛。"""
+    conn = None
+    try:
+        conn = get_conn()
+        with conn.cursor() as cur:
+            conn.begin()
+            cur.execute(
+                "INSERT INTO host_certificates "
+                "(host_id,serial,subject_cn,cert_pem,issued_at,expires_at) "
+                "VALUES (%s,%s,%s,%s,%s,%s)",
+                (str(host_id)[:64], str(serial)[:64], str(subject_cn)[:128],
+                 str(cert_pem), issued_at, expires_at))
+            cert_id = int(cur.lastrowid)
+            conn.commit()
+            return cert_id
+    except Exception:
+        if conn:
+            try:
+                conn.rollback()
+            except Exception:
+                pass
+        raise
+    finally:
+        if conn:
+            conn.close()
+
+
+def get_host_certificate(serial: str) -> Optional[Dict[str, Any]]:
+    """按序列号查询证书登记/吊销状态，不存在返回 None。"""
+    conn = None
+    try:
+        conn = get_conn()
+        with conn.cursor() as cur:
+            cur.execute(
+                "SELECT id,host_id,serial,subject_cn,issued_at,expires_at,"
+                "revoked_at,revoke_reason FROM host_certificates "
+                "WHERE serial=%s LIMIT 1", (str(serial),))
+            return cur.fetchone()
+    finally:
+        if conn:
+            conn.close()
+
+
+def revoke_host_certificate(serial: str, reason: str = "") -> bool:
+    """吊销证书（写 revoked_at）；已吊销/不存在返回 False。"""
+    conn = None
+    try:
+        conn = get_conn()
+        with conn.cursor() as cur:
+            conn.begin()
+            cur.execute(
+                "UPDATE host_certificates SET revoked_at=NOW(), revoke_reason=%s "
+                "WHERE serial=%s AND revoked_at IS NULL",
+                (str(reason or "")[:255], str(serial)))
+            ok = int(cur.rowcount or 0) > 0
+            conn.commit()
+            return ok
+    except Exception:
+        if conn:
+            try:
+                conn.rollback()
+            except Exception:
+                pass
+        raise
+    finally:
+        if conn:
+            conn.close()
+
+
+# ---------------- AI 盒子（issue #114 / #120 共用） ----------------
+# 查询盒子当前代次与状态，供 box_token 校验（迁移/销毁后旧 token 立即失效）。
+
+def get_box(box_id: str) -> Optional[Dict[str, Any]]:
+    """按 box_id 查询盒子行，不存在返回 None；异常向上抛。"""
+    conn = None
+    try:
+        conn = get_conn()
+        with conn.cursor() as cur:
+            cur.execute(
+                "SELECT box_id,project_id,host_id,state,generation,memory_mb,"
+                "cpu_cores,disk_gb,container_name,last_heartbeat_at,"
+                "created_at,updated_at FROM boxes WHERE box_id=%s LIMIT 1",
+                (str(box_id),))
+            return cur.fetchone()
+    finally:
+        if conn:
+            conn.close()
+
+
+# ---------------- 盒子 manifest（issue #115） ----------------
+# manifest 生成数据来源：project_roles / project_repos；版本与签名历史落 box_manifests。
+
+def list_project_roles(project_id: int) -> List[Dict[str, Any]]:
+    """查询项目角色（manifest roles[] 来源），JSON 列原样返回由服务层解析。"""
+    conn = None
+    try:
+        conn = get_conn()
+        with conn.cursor() as cur:
+            cur.execute(
+                "SELECT role_id,`key`,enabled,skills,repos,`session`,"
+                "model_policy,resource FROM project_roles "
+                "WHERE project_id=%s ORDER BY role_id", (int(project_id),))
+            return cur.fetchall()
+    finally:
+        if conn:
+            conn.close()
+
+
+def list_project_repos(project_id: int) -> List[Dict[str, Any]]:
+    """查询项目仓库（manifest repos[] 来源）。"""
+    conn = None
+    try:
+        conn = get_conn()
+        with conn.cursor() as cur:
+            cur.execute(
+                "SELECT id,repo_id,full_name,default_branch,private,"
+                "deploy_key_ref,deploy_key_public FROM project_repos WHERE project_id=%s "
+                "ORDER BY repo_id",
+                (int(project_id),))
+            return cur.fetchall()
+    finally:
+        if conn:
+            conn.close()
+
+
+def get_latest_box_manifest_version(box_id: str) -> int:
+    """盒子最新 manifest 版本（无记录返回 0）。"""
+    conn = None
+    try:
+        conn = get_conn()
+        with conn.cursor() as cur:
+            cur.execute(
+                "SELECT COALESCE(MAX(CAST(version AS UNSIGNED)),0) AS v "
+                "FROM box_manifests WHERE box_id=%s", (str(box_id),))
+            row = cur.fetchone()
+            return int((row or {}).get("v") or 0)
+    finally:
+        if conn:
+            conn.close()
+
+
+def insert_box_manifest(box_id: str, version: int, manifest_json: str,
+                        signature: str) -> int:
+    """落一条 manifest 历史，返回自增 id。"""
+    conn = None
+    try:
+        conn = get_conn()
+        with conn.cursor() as cur:
+            conn.begin()
+            cur.execute(
+                "INSERT INTO box_manifests (box_id,version,manifest,signature) "
+                "VALUES (%s,%s,%s,%s)",
+                (str(box_id), int(version), str(manifest_json), str(signature)))
+            mid = int(cur.lastrowid)
+            conn.commit()
+            return mid
+    except Exception:
+        if conn:
+            try:
+                conn.rollback()
+            except Exception:
+                pass
+        raise
+    finally:
+        if conn:
+            conn.close()
+
+
+# ---------------- host-agent 注册（issue #116） ----------------
+# 同名 host_name 复用 host_id；重注册吊销旧证书；资源字段严格 04 §3.1 单位。
+
+def get_host_by_name(host_name: str) -> Optional[Dict[str, Any]]:
+    """按 host_name 查询主机（注册复用 host_id/吊销旧证书用）。"""
+    conn = None
+    try:
+        conn = get_conn()
+        with conn.cursor() as cur:
+            cur.execute(
+                "SELECT host_id,host_name,status FROM hosts "
+                "WHERE host_name=%s ORDER BY created_at LIMIT 1",
+                (str(host_name),))
+            return cur.fetchone()
+    finally:
+        if conn:
+            conn.close()
+
+
+def upsert_host(host_id: str, host_name: str, os_name: str, arch: str,
+                agent_version: str, docker_version: str, total_cpu_cores: float,
+                total_memory_mb: int, total_disk_gb: int) -> str:
+    """注册落库：存在则更新并置 online，否则插入；返回 host_id。"""
+    conn = None
+    try:
+        conn = get_conn()
+        with conn.cursor() as cur:
+            conn.begin()
+            cur.execute("SELECT host_id FROM hosts WHERE host_id=%s",
+                        (str(host_id),))
+            if cur.fetchone():
+                cur.execute(
+                    "UPDATE hosts SET host_name=%s,os=%s,arch=%s,"
+                    "agent_version=%s,docker_version=%s,total_cpu_cores=%s,"
+                    "total_memory_mb=%s,total_disk_gb=%s,status='online',"
+                    "last_heartbeat_at=NOW() WHERE host_id=%s",
+                    (str(host_name)[:128], str(os_name)[:64], str(arch)[:32],
+                     str(agent_version)[:32], str(docker_version)[:32],
+                     float(total_cpu_cores), int(total_memory_mb),
+                     int(total_disk_gb), str(host_id)))
+            else:
+                cur.execute(
+                    "INSERT INTO hosts (host_id,host_name,os,arch,agent_version,"
+                    "docker_version,total_cpu_cores,total_memory_mb,"
+                    "total_disk_gb,status,last_heartbeat_at) "
+                    "VALUES (%s,%s,%s,%s,%s,%s,%s,%s,%s,'online',NOW())",
+                    (str(host_id), str(host_name)[:128], str(os_name)[:64],
+                     str(arch)[:32], str(agent_version)[:32],
+                     str(docker_version)[:32], float(total_cpu_cores),
+                     int(total_memory_mb), int(total_disk_gb)))
+            conn.commit()
+            return str(host_id)
+    except Exception:
+        if conn:
+            try:
+                conn.rollback()
+            except Exception:
+                pass
+        raise
+    finally:
+        if conn:
+            conn.close()
+
+
+def revoke_host_certificates_by_host(host_id: str, reason: str = "") -> int:
+    """吊销某主机全部未吊销证书（重注册时调用），返回吊销行数。"""
+    conn = None
+    try:
+        conn = get_conn()
+        with conn.cursor() as cur:
+            conn.begin()
+            cur.execute(
+                "UPDATE host_certificates SET revoked_at=NOW(),revoke_reason=%s "
+                "WHERE host_id=%s AND revoked_at IS NULL",
+                (str(reason or "")[:255], str(host_id)))
+            affected = int(cur.rowcount or 0)
+            conn.commit()
+            return affected
+    except Exception:
+        if conn:
+            try:
+                conn.rollback()
+            except Exception:
+                pass
+        raise
+    finally:
+        if conn:
+            conn.close()
+
+
+# ---------------- host-agent 通道（issue #117） ----------------
+# 心跳更新 hosts 资源（04 §3.1 字段），45s 无心跳由 Hub 判离线写 status=offline。
+
+_HEARTBEAT_INT_FIELDS = ("total_memory_mb", "used_memory_mb",
+                         "total_disk_gb", "used_disk_gb", "box_count",
+                         "reserved_memory_mb", "available_memory_mb",
+                         "available_disk_gb")
+_HEARTBEAT_NUM_FIELDS = ("total_cpu_cores", "used_cpu_cores")
+_HEARTBEAT_STR_FIELDS = ("docker_version", "agent_version", "arch", "os")
+
+
+def get_host(host_id: str) -> Optional[Dict[str, Any]]:
+    """按 host_id 查询主机，不存在返回 None。"""
+    conn = None
+    try:
+        conn = get_conn()
+        with conn.cursor() as cur:
+            cur.execute(
+                "SELECT host_id,host_name,os,arch,status,agent_version,"
+                "docker_version,total_cpu_cores,used_cpu_cores,"
+                "total_memory_mb,used_memory_mb,total_disk_gb,used_disk_gb,"
+                "box_count,last_heartbeat_at FROM hosts WHERE host_id=%s LIMIT 1",
+                (str(host_id),))
+            return cur.fetchone()
+    finally:
+        if conn:
+            conn.close()
+
+
+def update_host_heartbeat(host_id: str, payload: Dict[str, Any]) -> bool:
+    """心跳落库：更新提供的资源字段 + status=online + last_heartbeat_at。"""
+    payload = payload or {}
+    status = str(payload.get("status") or "online")
+    if status not in ("online", "offline", "draining", "maintenance"):
+        status = "online"
+    sets = ["status=%s", "last_heartbeat_at=NOW()"]
+    params: List[Any] = [status]
+    for name in _HEARTBEAT_INT_FIELDS:
+        if name in payload:
+            try:
+                sets.append("%s=%%s" % name)
+                params.append(int(payload[name]))
+            except (TypeError, ValueError):
+                pass
+    for name in _HEARTBEAT_NUM_FIELDS:
+        if name in payload:
+            try:
+                sets.append("%s=%%s" % name)
+                params.append(float(payload[name]))
+            except (TypeError, ValueError):
+                pass
+    for name in _HEARTBEAT_STR_FIELDS:
+        if name in payload:
+            sets.append("%s=%%s" % name)
+            params.append(str(payload[name])[:64])
+    conn = None
+    try:
+        conn = get_conn()
+        with conn.cursor() as cur:
+            conn.begin()
+            cur.execute("UPDATE hosts SET " + ",".join(sets) + " WHERE host_id=%s",
+                        tuple(params) + (str(host_id),))
+            ok = int(cur.rowcount or 0) > 0
+            conn.commit()
+            return ok
+    except Exception:
+        if conn:
+            try:
+                conn.rollback()
+            except Exception:
+                pass
+        raise
+    finally:
+        if conn:
+            conn.close()
+
+
+def mark_host_offline(host_id: str) -> bool:
+    """判离线：status=offline（幂等）。"""
+    conn = None
+    try:
+        conn = get_conn()
+        with conn.cursor() as cur:
+            conn.begin()
+            cur.execute("UPDATE hosts SET status='offline' WHERE host_id=%s",
+                        (str(host_id),))
+            ok = int(cur.rowcount or 0) > 0
+            conn.commit()
+            return ok
+    finally:
+        if conn:
+            conn.close()
+
+
+# ---------------- 主机调度与资源预占（issue #118） ----------------
+# 候选查询带 active 预占汇总；预占用 GET_LOCK(host) + 复核 + INSERT 原子防超卖。
+
+def list_schedulable_hosts(os_name: str = "", arch: str = ""
+                           ) -> List[Dict[str, Any]]:
+    """在线主机 + 预占汇总（可选 OS/架构精确过滤），按 host_id 稳定排序。"""
+    where = "WHERE h.status='online'"
+    params: List[Any] = []
+    if os_name:
+        where += " AND h.os=%s"
+        params.append(str(os_name))
+    if arch:
+        where += " AND h.arch=%s"
+        params.append(str(arch))
+    conn = None
+    try:
+        conn = get_conn()
+        with conn.cursor() as cur:
+            cur.execute(
+                "SELECT h.host_id,h.host_name,h.os,h.arch,h.status,"
+                "h.total_cpu_cores,h.used_cpu_cores,h.total_memory_mb,"
+                "h.used_memory_mb,h.reserved_memory_mb,h.total_disk_gb,"
+                "h.used_disk_gb,h.box_count,"
+                "COALESCE((SELECT SUM(r.memory_mb) FROM host_reservations r "
+                " WHERE r.host_id=h.host_id AND r.status='reserved'),0) "
+                " AS reserved_memory_sum,"
+                "COALESCE((SELECT SUM(r.cpu_cores) FROM host_reservations r "
+                " WHERE r.host_id=h.host_id AND r.status='reserved'),0) "
+                " AS reserved_cpu_sum,"
+                "COALESCE((SELECT SUM(r.disk_gb) FROM host_reservations r "
+                " WHERE r.host_id=h.host_id AND r.status='reserved'),0) "
+                " AS reserved_disk_sum "
+                "FROM hosts h " + where + " ORDER BY h.host_id",
+                tuple(params))
+            return cur.fetchall()
+    finally:
+        if conn:
+            conn.close()
+
+
+def try_reserve_host(host_id: str, memory_mb: int, cpu_cores: float,
+                     disk_gb: int, project_id: Optional[int] = None,
+                     safety_mb: int = 2048) -> Optional[int]:
+    """原子预占：GET_LOCK(host) → 复核剩余 → INSERT；不满足返回 None。"""
+    conn = None
+    lock_name = "host-res:" + str(host_id)[:48]
+    try:
+        conn = get_conn()
+        with conn.cursor() as cur:
+            cur.execute("SELECT GET_LOCK(%s, 10) AS acquired", (lock_name,))
+            if int((cur.fetchone() or {}).get("acquired") or 0) != 1:
+                return None
+            cur.execute(
+                "SELECT total_cpu_cores,used_cpu_cores,total_memory_mb,"
+                "used_memory_mb,reserved_memory_mb,total_disk_gb,used_disk_gb "
+                "FROM hosts WHERE host_id=%s AND status='online' LIMIT 1",
+                (str(host_id),))
+            host = cur.fetchone()
+            if not host:
+                return None
+            cur.execute(
+                "SELECT COALESCE(SUM(memory_mb),0) AS m,"
+                "COALESCE(SUM(cpu_cores),0) AS c,"
+                "COALESCE(SUM(disk_gb),0) AS d FROM host_reservations "
+                "WHERE host_id=%s AND status='reserved'", (str(host_id),))
+            sums = cur.fetchone() or {}
+            free_mem = (float(host.get("total_memory_mb") or 0)
+                        - float(host.get("used_memory_mb") or 0)
+                        - (float(host.get("reserved_memory_mb") or 0)
+                           if float(host.get("reserved_memory_mb") or 0) > 0
+                           else float(safety_mb or 0))
+                        - float(sums.get("m") or 0))
+            free_cpu = (float(host.get("total_cpu_cores") or 0)
+                        - float(host.get("used_cpu_cores") or 0)
+                        - float(sums.get("c") or 0))
+            free_disk = (float(host.get("total_disk_gb") or 0)
+                         - float(host.get("used_disk_gb") or 0)
+                         - float(sums.get("d") or 0))
+            if (free_mem < float(memory_mb) or free_cpu < float(cpu_cores)
+                    or free_disk < float(disk_gb)):
+                return None
+            conn.begin()
+            cur.execute(
+                "INSERT INTO host_reservations "
+                "(host_id,project_id,memory_mb,cpu_cores,disk_gb,status) "
+                "VALUES (%s,%s,%s,%s,%s,'reserved')",
+                (str(host_id), int(project_id) if project_id is not None else None,
+                 int(memory_mb), float(cpu_cores), int(disk_gb)))
+            reservation_id = int(cur.lastrowid)
+            conn.commit()
+            return reservation_id
+    except Exception:
+        if conn:
+            try:
+                conn.rollback()
+            except Exception:
+                pass
+        raise
+    finally:
+        if conn:
+            try:
+                with conn.cursor() as cur:
+                    cur.execute("SELECT RELEASE_LOCK(%s)", (lock_name,))
+            except Exception:
+                pass
+            conn.close()
+
+
+def release_host_reservation(reservation_id: int) -> bool:
+    """释放预占（reserved→released），已释放/不存在返回 False。"""
+    conn = None
+    try:
+        conn = get_conn()
+        with conn.cursor() as cur:
+            conn.begin()
+            cur.execute(
+                "UPDATE host_reservations SET status='released',released_at=NOW() "
+                "WHERE id=%s AND status='reserved'", (int(reservation_id),))
+            ok = int(cur.rowcount or 0) > 0
+            conn.commit()
+            return ok
+    except Exception:
+        if conn:
+            try:
+                conn.rollback()
+            except Exception:
+                pass
+        raise
+    finally:
+        if conn:
+            conn.close()
+
+# ---------------- 事件中心（issue #119 / 05 §6） ----------------
+# event_id 为 evt_<uuid> 字符串；repo_id 为 project_repos.id（整数）；
+# 事件字段按 05 §6.4：namespace/type/project_id/repo_id/repo_full_name/
+# resource_kind/resource_number/occurred_at/payload。
+
+def create_event(event_id: str, event_code: str, namespace: str,
+                 event_type: str, project_id, repo_id, repo_full_name,
+                 resource_kind, resource_number, occurred_at,
+                 payload_json: str) -> str:
+    conn = None
+    try:
+        conn = get_conn()
+        with conn.cursor() as cur:
+            conn.begin()
+            cur.execute(
+                "INSERT INTO events (event_id,event_code,namespace,type,"
+                "project_id,repo_id,repo_full_name,resource_kind,"
+                "resource_number,occurred_at,payload) "
+                "VALUES (%s,%s,%s,%s,%s,%s,%s,%s,%s,%s,%s)",
+                (str(event_id)[:64], str(event_code or "")[:64],
+                 str(namespace or "")[:16], str(event_type)[:128],
+                 int(project_id) if project_id is not None else None,
+                 int(repo_id) if repo_id is not None else None,
+                 str(repo_full_name)[:255] if repo_full_name else None,
+                 str(resource_kind)[:16] if resource_kind else None,
+                 int(resource_number) if resource_number is not None else None,
+                 occurred_at, payload_json))
+            cur.execute(
+                "INSERT INTO outbox_events (event_type,payload,status) "
+                "VALUES (%s,%s,'pending')", (str(event_type)[:128], payload_json))
+            conn.commit()
+            return str(event_id)
+    except Exception:
+        if conn:
+            try:
+                conn.rollback()
+            except Exception:
+                pass
+        raise
+    finally:
+        if conn:
+            conn.close()
+
+
+def upsert_event_subscription(subscription_id: str, box_id: str,
+                              project_id: int, role, repo_id,
+                              event_types_json: str) -> None:
+    conn = None
+    try:
+        conn = get_conn()
+        with conn.cursor() as cur:
+            conn.begin()
+            cur.execute(
+                "INSERT INTO event_subscriptions "
+                "(subscription_id,box_id,project_id,role,repo_id,event_types) "
+                "VALUES (%s,%s,%s,%s,%s,%s) "
+                "ON DUPLICATE KEY UPDATE box_id=VALUES(box_id),"
+                "project_id=VALUES(project_id),role=VALUES(role),"
+                "repo_id=VALUES(repo_id),event_types=VALUES(event_types)",
+                (str(subscription_id)[:64], str(box_id)[:64], int(project_id),
+                 str(role)[:64] if role else None,
+                 int(repo_id) if repo_id is not None else None,
+                 event_types_json))
+            conn.commit()
+    except Exception:
+        if conn:
+            try:
+                conn.rollback()
+            except Exception:
+                pass
+        raise
+    finally:
+        if conn:
+            conn.close()
+
+
+def list_event_subscriptions(project_id: int):
+    conn = None
+    try:
+        conn = get_conn()
+        with conn.cursor() as cur:
+            cur.execute(
+                "SELECT subscription_id,box_id,project_id,role,repo_id,"
+                "event_types FROM event_subscriptions WHERE project_id=%s",
+                (int(project_id),))
+            return cur.fetchall()
+    finally:
+        if conn:
+            conn.close()
+
+
+def get_event_subscription(subscription_id: str):
+    conn = None
+    try:
+        conn = get_conn()
+        with conn.cursor() as cur:
+            cur.execute(
+                "SELECT subscription_id,box_id,project_id,role,repo_id,"
+                "event_types FROM event_subscriptions WHERE subscription_id=%s "
+                "LIMIT 1", (str(subscription_id),))
+            return cur.fetchone()
+    finally:
+        if conn:
+            conn.close()
+
+
+def resolve_project_repo_pk(project_id: int, repo_ref) -> Optional[int]:
+    """把 manifest 的 repo_id（整数主键 / repo_xxx / full_name）解析为 project_repos.id。"""
+    if repo_ref is None or repo_ref == "":
+        return None
+    try:
+        return int(repo_ref)
+    except (TypeError, ValueError):
+        pass
+    conn = None
+    try:
+        conn = get_conn()
+        with conn.cursor() as cur:
+            cur.execute(
+                "SELECT id FROM project_repos WHERE project_id=%s AND "
+                "(repo_id=%s OR full_name=%s) LIMIT 1",
+                (int(project_id), str(repo_ref), str(repo_ref)))
+            row = cur.fetchone()
+            return int(row["id"]) if row else None
+    finally:
+        if conn:
+            conn.close()
+
+
+def create_event_delivery(event_id: str, subscription_id: str,
+                          box_id: str) -> None:
+    conn = None
+    try:
+        conn = get_conn()
+        with conn.cursor() as cur:
+            conn.begin()
+            cur.execute(
+                "INSERT IGNORE INTO event_deliveries "
+                "(event_id,subscription_id,box_id,status) "
+                "VALUES (%s,%s,%s,'pending')",
+                (str(event_id)[:64], str(subscription_id)[:64],
+                 str(box_id)[:64]))
+            conn.commit()
+    except Exception:
+        if conn:
+            try:
+                conn.rollback()
+            except Exception:
+                pass
+        raise
+    finally:
+        if conn:
+            conn.close()
+
+
+def claim_event_delivery(subscription_id: str, box_id: str,
+                         claim_token: str, lease_sec: int):
+    """领取一条 pending/租约过期 delivery，返回 events 行 + lease_until（无则 None）。"""
+    conn = None
+    try:
+        conn = get_conn()
+        with conn.cursor() as cur:
+            conn.begin()
+            cur.execute(
+                "SELECT id,event_id FROM event_deliveries "
+                "WHERE subscription_id=%s AND box_id=%s AND "
+                "(status='pending' OR (status='claimed' AND lease_until<=NOW())) "
+                "ORDER BY id LIMIT 1 FOR UPDATE",
+                (str(subscription_id), str(box_id)))
+            row = cur.fetchone()
+            if not row:
+                conn.rollback()
+                return None
+            cur.execute(
+                "UPDATE event_deliveries SET status='claimed',claim_token=%s,"
+                "lease_until=DATE_ADD(NOW(), INTERVAL %s SECOND),"
+                "claimed_at=NOW() WHERE id=%s",
+                (str(claim_token), int(lease_sec), int(row["id"])))
+            cur.execute(
+                "SELECT e.event_id,e.namespace,e.type,e.project_id,e.repo_id,"
+                "e.repo_full_name,e.resource_kind,e.resource_number,"
+                "e.occurred_at,e.payload,d.lease_until "
+                "FROM events e JOIN event_deliveries d ON d.event_id=e.event_id "
+                "WHERE d.id=%s LIMIT 1", (int(row["id"]),))
+            event = cur.fetchone()
+            conn.commit()
+            return event
+    except Exception:
+        if conn:
+            try:
+                conn.rollback()
+            except Exception:
+                pass
+        raise
+    finally:
+        if conn:
+            conn.close()
+
+
+def ack_event_delivery(claim_token: str, box_id: str, project_id: int,
+                       subscription_id: str, event_id: str) -> str:
+    """ack：校验 token + box/project/subscription/event 归属；返回 acked|already|expired|invalid。"""
+    conn = None
+    try:
+        conn = get_conn()
+        with conn.cursor() as cur:
+            conn.begin()
+            cur.execute(
+                "SELECT d.id,d.status,(d.lease_until>NOW()) AS valid "
+                "FROM event_deliveries d JOIN event_subscriptions s "
+                "ON s.subscription_id=d.subscription_id "
+                "WHERE d.claim_token=%s AND d.box_id=%s AND d.event_id=%s "
+                "AND d.subscription_id=%s AND s.project_id=%s "
+                "ORDER BY d.id LIMIT 1 FOR UPDATE",
+                (str(claim_token), str(box_id), str(event_id),
+                 str(subscription_id), int(project_id)))
+            row = cur.fetchone()
+            if not row:
+                conn.rollback()
+                return "invalid"
+            if str(row.get("status")) == "acked":
+                conn.commit()
+                return "already"
+            if not int(row.get("valid") or 0):
+                conn.rollback()
+                return "expired"
+            cur.execute(
+                "UPDATE event_deliveries SET status='acked',acked_at=NOW() "
+                "WHERE id=%s", (int(row["id"]),))
+            conn.commit()
+            return "acked"
+    except Exception:
+        if conn:
+            try:
+                conn.rollback()
+            except Exception:
+                pass
+        raise
+    finally:
+        if conn:
+            conn.close()
+
+
+# ---------------- 主机管理平台 API（issue #121） ----------------
+
+def list_hosts() -> List[Dict[str, Any]]:
+    """全部主机（host_id 升序），含容量与心跳字段。"""
+    conn = None
+    try:
+        conn = get_conn()
+        with conn.cursor() as cur:
+            cur.execute(
+                "SELECT host_id,host_name,os,arch,status,agent_version,"
+                "docker_version,total_cpu_cores,used_cpu_cores,"
+                "total_memory_mb,used_memory_mb,reserved_memory_mb,"
+                "available_memory_mb,total_disk_gb,used_disk_gb,"
+                "available_disk_gb,box_count,last_heartbeat_at "
+                "FROM hosts ORDER BY host_id")
+            return cur.fetchall()
+    finally:
+        if conn:
+            conn.close()
+
+
+def list_boxes_by_host(host_id: str) -> List[Dict[str, Any]]:
+    """某主机上的盒子（id 升序）。"""
+    conn = None
+    try:
+        conn = get_conn()
+        with conn.cursor() as cur:
+            cur.execute(
+                "SELECT box_id,project_id,host_id,state,generation,memory_mb,"
+                "cpu_cores,disk_gb,last_heartbeat_at FROM boxes "
+                "WHERE host_id=%s ORDER BY box_id", (str(host_id),))
+            return cur.fetchall()
+    finally:
+        if conn:
+            conn.close()
+
+
+def set_host_status(host_id: str, status: str) -> bool:
+    """更新主机状态（drain/online），返回是否有行受影响。"""
+    conn = None
+    try:
+        conn = get_conn()
+        with conn.cursor() as cur:
+            conn.begin()
+            cur.execute("UPDATE hosts SET status=%s WHERE host_id=%s",
+                        (str(status)[:16], str(host_id)))
+            ok = int(cur.rowcount or 0) > 0
+            conn.commit()
+            return ok
+    finally:
+        if conn:
+            conn.close()
+
+
+# ---------------- 盒子通道与状态（issue #124 / 05 §2~§5） ----------------
+
+def update_box_heartbeat(box_id: str, payload: Dict[str, Any]) -> bool:
+    """刷新盒子最后心跳时间（payload 由服务层校验后传入）。"""
+    conn = None
+    try:
+        conn = get_conn()
+        with conn.cursor() as cur:
+            conn.begin()
+            cur.execute("UPDATE boxes SET last_heartbeat_at=NOW() WHERE box_id=%s",
+                        (str(box_id),))
+            ok = int(cur.rowcount or 0) > 0
+            conn.commit()
+            return ok
+    finally:
+        if conn:
+            conn.close()
+
+
+def get_latest_box_manifest(box_id: str) -> Optional[Dict[str, Any]]:
+    """盒子最新一条 manifest（按 id 倒序，含 signature）。"""
+    conn = None
+    try:
+        conn = get_conn()
+        with conn.cursor() as cur:
+            cur.execute(
+                "SELECT version,manifest,signature,created_at FROM box_manifests "
+                "WHERE box_id=%s ORDER BY id DESC LIMIT 1", (str(box_id),))
+            return cur.fetchone()
+    finally:
+        if conn:
+            conn.close()
+
+
+def upsert_agent_state(project_id: int, role: str, repo_id: Any,
+                       session_id: str, state: str, issue: Any, pr: Any,
+                       message: str) -> int:
+    """按 (project_id, role, repo_id) 更新或插入 agent_states，返回行 id。
+
+    session_id 是可变字段：会话重启只更新同一角色行，不新增重复行。
+    """
+    conn = None
+    try:
+        conn = get_conn()
+        with conn.cursor() as cur:
+            conn.begin()
+            cur.execute(
+                "SELECT id FROM agent_states WHERE project_id=%s AND role=%s "
+                "AND COALESCE(repo_id,'')=%s ORDER BY id DESC LIMIT 1",
+                (int(project_id), str(role)[:64],
+                 "" if repo_id is None else str(repo_id)))
+            row = cur.fetchone()
+            repo_text = None if repo_id is None else str(repo_id)[:64]
+            issue_text = None if issue is None else str(issue)[:32]
+            pr_text = None if pr is None else str(pr)[:32]
+            if row:
+                state_id = int(row["id"])
+                cur.execute(
+                    "UPDATE agent_states SET state=%s,issue=%s,pr=%s,message=%s,"
+                    "session_id=%s WHERE id=%s",
+                    (str(state)[:32], issue_text, pr_text, str(message or ""),
+                     str(session_id or "")[:64], state_id))
+            else:
+                cur.execute(
+                    "INSERT INTO agent_states (project_id,role,repo_id,"
+                    "session_id,state,issue,pr,message) VALUES (%s,%s,%s,%s,%s,%s,%s,%s)",
+                    (int(project_id), str(role)[:64], repo_text,
+                     str(session_id or "")[:64], str(state)[:32],
+                     issue_text, pr_text, str(message or "")))
+                state_id = int(cur.lastrowid)
+            conn.commit()
+            return state_id
+    except Exception:
+        if conn:
+            try:
+                conn.rollback()
+            except Exception:
+                pass
+        raise
+    finally:
+        if conn:
+            conn.close()
+
+
+def reconcile_agent_states(project_id: int, active: Any) -> int:
+    """把本次 heartbeat 未出现的角色置 finished，返回受影响行数。
+
+    active: iterable[(role, repo_id)]，repo_id 可为 None。
+    """
+    keys = {(str(role or "")[:64], "" if repo is None else str(repo)[:64])
+            for role, repo in (active or [])}
+    conn = None
+    try:
+        conn = get_conn()
+        with conn.cursor() as cur:
+            conn.begin()
+            cur.execute(
+                "SELECT id,role,COALESCE(repo_id,'') AS repo_id FROM agent_states "
+                "WHERE project_id=%s", (int(project_id),))
+            rows = cur.fetchall() or []
+            stale = [int(row["id"]) for row in rows
+                     if (str(row.get("role") or ""), str(row.get("repo_id") or ""))
+                     not in keys]
+            if stale:
+                placeholders = ",".join(["%s"] * len(stale))
+                cur.execute(
+                    "UPDATE agent_states SET state='finished',"
+                    "message='heartbeat 未上报角色已置 finished' "
+                    "WHERE id IN (" + placeholders + ")", tuple(stale))
+            conn.commit()
+            return len(stale)
+    except Exception:
+        if conn:
+            try:
+                conn.rollback()
+            except Exception:
+                pass
+        raise
+    finally:
+        if conn:
+            conn.close()
+
+
+def list_agent_states(project_id: int) -> List[Dict[str, Any]]:
+    """项目角色当前状态（每个 role+repo 仅最新一行，role 升序）。"""
+    conn = None
+    try:
+        conn = get_conn()
+        with conn.cursor() as cur:
+            cur.execute(
+                "SELECT a.role,a.repo_id,a.session_id,a.state,a.issue,a.pr,"
+                "a.message,a.updated_at FROM agent_states a JOIN ("
+                "SELECT MAX(id) AS id FROM agent_states WHERE project_id=%s "
+                "GROUP BY role, COALESCE(repo_id,'')) t ON a.id=t.id "
+                "ORDER BY a.role, a.id", (int(project_id),))
+            return cur.fetchall()
+    finally:
+        if conn:
+            conn.close()
+
+
+def mark_box_offline(box_id: str, reason: str = "heartbeat_timeout") -> bool:
+    """心跳超时：记录 previous_state 并置 boxes/当前项目 offline。
+
+    只有项目当前 box_id/generation 与超时盒子一致时才更新项目状态，
+    避免迁移/重建后旧 box 超时误伤新 box 的项目。
+    """
+    conn = None
+    try:
+        conn = get_conn()
+        with conn.cursor() as cur:
+            conn.begin()
+            cur.execute("SELECT project_id,state,generation FROM boxes "
+                        "WHERE box_id=%s FOR UPDATE", (str(box_id),))
+            row = cur.fetchone()
+            if not row:
+                conn.rollback()
+                return False
+            project_id = int(row.get("project_id") or 0)
+            previous = str(row.get("state") or "")
+            if previous == "offline":
+                conn.commit()
+                return False
+            generation = int(row.get("generation") or 0)
+            cur.execute("UPDATE boxes SET state='offline',previous_state=%s "
+                        "WHERE box_id=%s", (previous[:32], str(box_id)))
+            if project_id:
+                cur.execute(
+                    "UPDATE cd_projects SET status='offline' WHERE id=%s "
+                    "AND box_id=%s AND generation=%s",
+                    (project_id, str(box_id), generation))
+            payload = json.dumps({
+                "box_id": str(box_id), "project_id": project_id,
+                "previous": previous, "state": "offline",
+                "reason": str(reason or "heartbeat_timeout"),
+                "occurred_at": datetime.utcnow().strftime("%Y-%m-%dT%H:%M:%SZ"),
+            }, ensure_ascii=False)
+            cur.execute(
+                "INSERT INTO outbox_events (event_type,payload,status) "
+                "VALUES ('box.state_changed',%s,'pending')", (payload,))
+            conn.commit()
+            return True
+    except Exception:
+        if conn:
+            try:
+                conn.rollback()
+            except Exception:
+                pass
+        raise
+    finally:
+        if conn:
+            conn.close()
+
+
+def restore_box_online(box_id: str) -> bool:
+    """心跳恢复：offline 盒子回到 previous_state，并恢复当前项目状态。
+
+    仅当 cd_projects.box_id/generation 仍指向该盒子时更新项目，避免旧盒
+    恢复时覆盖已迁移的新盒项目状态。
+    """
+    conn = None
+    try:
+        conn = get_conn()
+        with conn.cursor() as cur:
+            conn.begin()
+            cur.execute("SELECT project_id,state,previous_state,generation "
+                        "FROM boxes WHERE box_id=%s FOR UPDATE", (str(box_id),))
+            row = cur.fetchone()
+            if not row or str(row.get("state") or "") != "offline":
+                conn.rollback()
+                return False
+            project_id = int(row.get("project_id") or 0)
+            generation = int(row.get("generation") or 0)
+            restored = str(row.get("previous_state") or "running")
+            if restored not in ("running", "paused", "stopped"):
+                restored = "running"
+            project_status = "paused" if restored == "stopped" else restored
+            cur.execute(
+                "UPDATE boxes SET state=%s,previous_state=NULL,"
+                "last_heartbeat_at=NOW() WHERE box_id=%s",
+                (restored[:32], str(box_id)))
+            if project_id:
+                cur.execute(
+                    "UPDATE cd_projects SET status=%s WHERE id=%s "
+                    "AND box_id=%s AND generation=%s",
+                    (project_status[:32], project_id, str(box_id), generation))
+            payload = json.dumps({
+                "box_id": str(box_id), "project_id": project_id,
+                "previous": "offline", "state": restored,
+                "reason": "heartbeat_recovered",
+                "occurred_at": datetime.utcnow().strftime("%Y-%m-%dT%H:%M:%SZ"),
+            }, ensure_ascii=False)
+            cur.execute(
+                "INSERT INTO outbox_events (event_type,payload,status) "
+                "VALUES ('box.state_changed',%s,'pending')", (payload,))
+            conn.commit()
+            return True
+    except Exception:
+        if conn:
+            try:
+                conn.rollback()
+            except Exception:
+                pass
+        raise
+    finally:
+        if conn:
+            conn.close()
+
+
+def insert_box_progress_event(project_id: int, role: str, repo_id: Any,
+                              stage: str, status_val: str, issue: Any,
+                              pr: Any, message: str,
+                              detail: Optional[Dict[str, Any]] = None) -> int:
+    """progress.report 入库（source='box'，含 role/repo/issue/pr 扩展列）。"""
+    project = get_cd_project(int(project_id)) or {}
+    project_name = str(project.get("name") or "")[:128]
+    payload = dict(detail or {})
+    if message:
+        payload["message"] = str(message)
+    conn = None
+    try:
+        conn = get_conn()
+        with conn.cursor() as cur:
+            conn.begin()
+            # 盒子进度只用 source='box' + role 列表达；skill 留空避免污染
+            # 现有进度卡片的 skill 枚举（合并出参口径由 #121 统一）。
+            cur.execute(
+                "INSERT INTO ai_progress_events (project_id,project_name,skill,"
+                "stage,status,detail,source,role,repo_id,issue,pr,created_at) "
+                "VALUES (%s,%s,'',%s,%s,%s,'box',%s,%s,%s,%s,%s)",
+                (int(project_id), project_name,
+                 str(stage)[:32], str(status_val)[:32],
+                 json.dumps(payload, ensure_ascii=False)[:60000],
+                 str(role)[:64],
+                 None if repo_id is None else str(repo_id)[:64],
+                 None if issue is None else str(issue)[:32],
+                 None if pr is None else str(pr)[:32], now_str()))
+            event_id = int(cur.lastrowid)
+            conn.commit()
+            return event_id
+    except Exception:
+        if conn:
+            try:
+                conn.rollback()
+            except Exception:
+                pass
+        raise
+    finally:
+        if conn:
+            conn.close()
+
+
+# ---------------- 盒子生命周期（issue #120） ----------------
+
+_BOX_FIELDS = ("host_id", "state", "generation", "memory_mb", "cpu_cores",
+               "disk_gb", "container_name")
+
+
+def get_box_by_project(project_id: int):
+    """项目当前盒子（非 destroyed，最新一条）。"""
+    conn = None
+    try:
+        conn = get_conn()
+        with conn.cursor() as cur:
+            cur.execute(
+                "SELECT box_id,project_id,host_id,state,generation,memory_mb,"
+                "cpu_cores,disk_gb,container_name,last_heartbeat_at "
+                "FROM boxes WHERE project_id=%s AND state<>'destroyed' "
+                "ORDER BY created_at DESC LIMIT 1", (int(project_id),))
+            return cur.fetchone()
+    finally:
+        if conn:
+            conn.close()
+
+
+def upsert_box(box_id: str, project_id: int, host_id: str, state: str,
+               generation: int, memory_mb: int, cpu_cores: float, disk_gb: int,
+               container_name: str = "") -> None:
+    conn = None
+    try:
+        conn = get_conn()
+        with conn.cursor() as cur:
+            conn.begin()
+            cur.execute(
+                "INSERT INTO boxes (box_id,project_id,host_id,state,generation,"
+                "memory_mb,cpu_cores,disk_gb,container_name) "
+                "VALUES (%s,%s,%s,%s,%s,%s,%s,%s,%s) "
+                "ON DUPLICATE KEY UPDATE project_id=VALUES(project_id),"
+                "host_id=VALUES(host_id),state=VALUES(state),"
+                "generation=VALUES(generation),memory_mb=VALUES(memory_mb),"
+                "cpu_cores=VALUES(cpu_cores),disk_gb=VALUES(disk_gb),"
+                "container_name=VALUES(container_name)",
+                (str(box_id)[:64], int(project_id), str(host_id)[:64],
+                 str(state)[:32], int(generation), int(memory_mb),
+                 float(cpu_cores), int(disk_gb), str(container_name)[:128]))
+            conn.commit()
+    except Exception:
+        if conn:
+            try:
+                conn.rollback()
+            except Exception:
+                pass
+        raise
+    finally:
+        if conn:
+            conn.close()
+
+
+def update_box_fields(box_id: str, fields: Dict[str, Any]) -> bool:
+    items = [(k, v) for k, v in (fields or {}).items() if k in _BOX_FIELDS]
+    if not items:
+        return False
+    conn = None
+    try:
+        conn = get_conn()
+        with conn.cursor() as cur:
+            conn.begin()
+            sets = ",".join("%s=%%s" % k for k, _ in items)
+            cur.execute("UPDATE boxes SET " + sets + " WHERE box_id=%s",
+                        tuple(v for _, v in items) + (str(box_id),))
+            ok = int(cur.rowcount or 0) > 0
+            conn.commit()
+            return ok
+    except Exception:
+        if conn:
+            try:
+                conn.rollback()
+            except Exception:
+                pass
+        raise
+    finally:
+        if conn:
+            conn.close()
+
+
+def update_cd_project_runtime(project_id: int, status: str, host_id,
+                              box_id, generation: int) -> bool:
+    conn = None
+    try:
+        conn = get_conn()
+        with conn.cursor() as cur:
+            conn.begin()
+            cur.execute(
+                "UPDATE cd_projects SET status=%s,host_id=%s,box_id=%s,"
+                "generation=%s WHERE id=%s",
+                (str(status)[:32], str(host_id)[:64] if host_id else None,
+                 str(box_id)[:64] if box_id else None, int(generation),
+                 int(project_id)))
+            ok = int(cur.rowcount or 0) > 0
+            conn.commit()
+            return ok
+    except Exception:
+        if conn:
+            try:
+                conn.rollback()
+            except Exception:
+                pass
+        raise
+    finally:
+        if conn:
+            conn.close()
+
+
+def commit_host_reservation(reservation_id: int) -> bool:
+    conn = None
+    try:
+        conn = get_conn()
+        with conn.cursor() as cur:
+            conn.begin()
+            cur.execute(
+                "UPDATE host_reservations SET status='committed' "
+                "WHERE id=%s AND status='reserved'", (int(reservation_id),))
+            ok = int(cur.rowcount or 0) > 0
+            conn.commit()
+            return ok
+    finally:
+        if conn:
+            conn.close()
+
+
+# ---------------- 项目级命名锁（issue #120，生命周期串行化） ----------------
+
+def acquire_named_lock(name: str, timeout: int = 10):
+    """GET_LOCK 获取命名锁；成功返回持有锁的连接（调用方负责 release），失败 None。"""
+    conn = None
+    try:
+        conn = get_conn()
+        with conn.cursor() as cur:
+            cur.execute("SELECT GET_LOCK(%s, %s) AS acquired",
+                        (str(name)[:64], int(timeout)))
+            if int((cur.fetchone() or {}).get("acquired") or 0) != 1:
+                conn.close()
+                return None
+        return conn
+    except Exception:
+        if conn:
+            conn.close()
+        raise
+
+
+def release_named_lock(conn, name: str) -> None:
+    """释放命名锁并关闭连接（幂等/异常兜底）。"""
+    if conn is None:
+        return
+    try:
+        with conn.cursor() as cur:
+            cur.execute("SELECT RELEASE_LOCK(%s)", (str(name)[:64],))
+    except Exception:
+        pass
+    finally:
+        try:
+            conn.close()
+        except Exception:
+            pass
+
+
+# ---------------- GitHub App / deploy key（issue #125） ----------------
+
+def get_project_repo(repo_pk: int) -> Optional[Dict[str, Any]]:
+    """按 project_repos.id（整数主键）查询仓库。"""
+    conn = None
+    try:
+        conn = get_conn()
+        with conn.cursor() as cur:
+            cur.execute(
+                "SELECT id,repo_id,project_id,full_name,default_branch,private,"
+                "clone_url,deploy_key_ref,deploy_key_public,"
+                "deploy_key_created_at FROM project_repos WHERE id=%s LIMIT 1",
+                (int(repo_pk),))
+            return cur.fetchone()
+    finally:
+        if conn:
+            conn.close()
+
+
+def list_github_installations() -> List[Dict[str, Any]]:
+    """全部 GitHub App 安装记录（installation_id 升序）。"""
+    conn = None
+    try:
+        conn = get_conn()
+        with conn.cursor() as cur:
+            cur.execute(
+                "SELECT installation_id,owner,repos,status,created_at,updated_at "
+                "FROM github_installations ORDER BY installation_id")
+            return cur.fetchall()
+    finally:
+        if conn:
+            conn.close()
+
+
+def upsert_github_installation(installation_id: int, owner: str,
+                               repos_json: str, status: str) -> bool:
+    """按 installation_id 插入或更新安装记录。"""
+    conn = None
+    try:
+        conn = get_conn()
+        with conn.cursor() as cur:
+            conn.begin()
+            cur.execute(
+                "INSERT INTO github_installations "
+                "(installation_id,owner,repos,status) VALUES (%s,%s,%s,%s) "
+                "ON DUPLICATE KEY UPDATE owner=VALUES(owner),"
+                "repos=VALUES(repos),status=VALUES(status)",
+                (int(installation_id), str(owner)[:255], repos_json,
+                 str(status)[:16]))
+            conn.commit()
+            return True
+    except Exception:
+        if conn:
+            try:
+                conn.rollback()
+            except Exception:
+                pass
+        raise
+    finally:
+        if conn:
+            conn.close()
+
+
+def save_deploy_key(repo_pk: int, deploy_key_ref: str, public_key: str,
+                    private_key_enc: str) -> bool:
+    conn = None
+    try:
+        conn = get_conn()
+        with conn.cursor() as cur:
+            conn.begin()
+            cur.execute(
+                "UPDATE project_repos SET deploy_key_ref=%s,deploy_key_public=%s,"
+                "deploy_key_private_enc=%s,deploy_key_created_at=NOW() "
+                "WHERE id=%s",
+                (str(deploy_key_ref)[:128], str(public_key), str(private_key_enc),
+                 int(repo_pk)))
+            ok = int(cur.rowcount or 0) > 0
+            conn.commit()
+            return ok
+    except Exception:
+        if conn:
+            try:
+                conn.rollback()
+            except Exception:
+                pass
+        raise
+    finally:
+        if conn:
+            conn.close()
+
+
+def get_deploy_key(repo_pk: int) -> Optional[Dict[str, Any]]:
+    """deploy key 元数据（不含私钥密文/明文）。repo_pk=project_repos.id。"""
+    conn = None
+    try:
+        conn = get_conn()
+        with conn.cursor() as cur:
+            cur.execute(
+                "SELECT id,repo_id,deploy_key_ref,deploy_key_public,"
+                "deploy_key_created_at FROM project_repos WHERE id=%s "
+                "LIMIT 1", (int(repo_pk),))
+            return cur.fetchone()
+    finally:
+        if conn:
+            conn.close()
+
+
+def get_deploy_key_private_enc(repo_pk: int) -> Optional[str]:
+    """内部读取 deploy key 私钥密文（仅供凭证接口解密使用，禁止出参）。"""
+    conn = None
+    try:
+        conn = get_conn()
+        with conn.cursor() as cur:
+            cur.execute(
+                "SELECT deploy_key_private_enc FROM project_repos "
+                "WHERE id=%s LIMIT 1", (int(repo_pk),))
+            row = cur.fetchone()
+            return (row or {}).get("deploy_key_private_enc")
+    finally:
+        if conn:
+            conn.close()
+
+
+def revoke_deploy_key(repo_pk: int) -> bool:
+    """吊销 deploy key（清空引用/公私钥/时间），repo_pk=project_repos.id。"""
+    conn = None
+    try:
+        conn = get_conn()
+        with conn.cursor() as cur:
+            conn.begin()
+            cur.execute(
+                "UPDATE project_repos SET deploy_key_ref=NULL,"
+                "deploy_key_public=NULL,deploy_key_private_enc=NULL,"
+                "deploy_key_created_at=NULL WHERE id=%s", (int(repo_pk),))
+            ok = int(cur.rowcount or 0) > 0
+            conn.commit()
+            return ok
+    except Exception:
+        if conn:
+            try:
+                conn.rollback()
+            except Exception:
+                pass
+        raise
+    finally:
+        if conn:
+            conn.close()
+
+
+# ---------------- GitHub webhook 快照（issue #126） ----------------
+
+def list_project_repos_by_full_name(full_name: str) -> List[Dict[str, Any]]:
+    """按 owner/repo 查全部已登记仓库（用于 webhook 唯一映射判断）。"""
+    conn = None
+    try:
+        conn = get_conn()
+        with conn.cursor() as cur:
+            cur.execute(
+                "SELECT id,repo_id,project_id,full_name,default_branch "
+                "FROM project_repos WHERE full_name=%s ORDER BY id",
+                (str(full_name),))
+            return cur.fetchall()
+    finally:
+        if conn:
+            conn.close()
+
+
+def get_github_installation(installation_id: int) -> Optional[Dict[str, Any]]:
+    conn = None
+    try:
+        conn = get_conn()
+        with conn.cursor() as cur:
+            cur.execute(
+                "SELECT installation_id,owner,repos,status FROM github_installations "
+                "WHERE installation_id=%s LIMIT 1", (int(installation_id),))
+            return cur.fetchone()
+    finally:
+        if conn:
+            conn.close()
+
+
+def claim_webhook_delivery(delivery_id: str) -> Optional[str]:
+    """幂等领取 webhook delivery；首次返回 None，重复返回已记录 event_id。"""
+    if not str(delivery_id or "").strip():
+        return None
+    conn = None
+    try:
+        conn = get_conn()
+        with conn.cursor() as cur:
+            conn.begin()
+            cur.execute(
+                "INSERT IGNORE INTO github_webhook_deliveries (delivery_id) "
+                "VALUES (%s)", (str(delivery_id)[:128],))
+            if int(cur.rowcount or 0) == 1:
+                conn.commit()
+                return None
+            cur.execute("SELECT event_id FROM github_webhook_deliveries "
+                        "WHERE delivery_id=%s LIMIT 1", (str(delivery_id)[:128],))
+            row = cur.fetchone() or {}
+            conn.commit()
+            return str(row.get("event_id") or "")
+    except Exception:
+        if conn:
+            try:
+                conn.rollback()
+            except Exception:
+                pass
+        raise
+    finally:
+        if conn:
+            conn.close()
+
+
+def finish_webhook_delivery(delivery_id: str, event_id: str) -> None:
+    if not str(delivery_id or "").strip():
+        return
+    conn = None
+    try:
+        conn = get_conn()
+        with conn.cursor() as cur:
+            conn.begin()
+            cur.execute("UPDATE github_webhook_deliveries SET event_id=%s "
+                        "WHERE delivery_id=%s",
+                        (str(event_id or "")[:64], str(delivery_id)[:128]))
+            conn.commit()
+    except Exception:
+        if conn:
+            try:
+                conn.rollback()
+            except Exception:
+                pass
+        raise
+    finally:
+        if conn:
+            conn.close()
+
+
+def drop_webhook_delivery(delivery_id: str) -> None:
+    if not str(delivery_id or "").strip():
+        return
+    conn = None
+    try:
+        conn = get_conn()
+        with conn.cursor() as cur:
+            conn.begin()
+            cur.execute("DELETE FROM github_webhook_deliveries WHERE delivery_id=%s",
+                        (str(delivery_id)[:128],))
+            conn.commit()
+    except Exception:
+        if conn:
+            try:
+                conn.rollback()
+            except Exception:
+                pass
+        raise
+    finally:
+        if conn:
+            conn.close()
+
+
+def upsert_issue_snapshot(repo_key: str, number: int, title: str, state: str,
+                          labels_json: str, assignees_json: str,
+                          updated_at, raw_json: str) -> None:
+    conn = None
+    try:
+        conn = get_conn()
+        with conn.cursor() as cur:
+            conn.begin()
+            cur.execute(
+                "INSERT INTO issue_snapshots (repo_id,number,title,state,labels,"
+                "assignees,updated_at,raw) VALUES (%s,%s,%s,%s,%s,%s,%s,%s) "
+                "ON DUPLICATE KEY UPDATE title=VALUES(title),state=VALUES(state),"
+                "labels=VALUES(labels),assignees=VALUES(assignees),"
+                "updated_at=VALUES(updated_at),raw=VALUES(raw),"
+                "fetched_at=CURRENT_TIMESTAMP",
+                (str(repo_key), int(number), str(title)[:512], str(state)[:16],
+                 labels_json, assignees_json, updated_at, raw_json))
+            conn.commit()
+    except Exception:
+        if conn:
+            try:
+                conn.rollback()
+            except Exception:
+                pass
+        raise
+    finally:
+        if conn:
+            conn.close()
+
+
+def upsert_pr_snapshot(repo_key: str, number: int, title: str, state: str,
+                       head_sha: str, mergeable, labels_json: str,
+                       assignees_json: str, checks_json: str,
+                       updated_at, raw_json: str) -> None:
+    conn = None
+    try:
+        conn = get_conn()
+        with conn.cursor() as cur:
+            conn.begin()
+            cur.execute(
+                "INSERT INTO pr_snapshots (repo_id,number,title,state,head_sha,"
+                "mergeable,labels,assignees,checks,updated_at,raw) VALUES "
+                "(%s,%s,%s,%s,%s,%s,%s,%s,%s,%s,%s) "
+                "ON DUPLICATE KEY UPDATE title=VALUES(title),state=VALUES(state),"
+                "head_sha=VALUES(head_sha),mergeable=VALUES(mergeable),"
+                "labels=VALUES(labels),assignees=VALUES(assignees),"
+                "checks=VALUES(checks),updated_at=VALUES(updated_at),"
+                "raw=VALUES(raw),fetched_at=CURRENT_TIMESTAMP",
+                (str(repo_key), int(number), str(title)[:512], str(state)[:16],
+                 str(head_sha or "")[:64],
+                 None if mergeable is None else ('true' if mergeable is True else ('false' if mergeable is False else str(mergeable)[:16])),
+                 labels_json, assignees_json, checks_json, updated_at, raw_json))
+            conn.commit()
+    except Exception:
+        if conn:
+            try:
+                conn.rollback()
+            except Exception:
+                pass
+        raise
+    finally:
+        if conn:
+            conn.close()
+
+
+# ---------------- 项目生命周期（issue #122 / contracts-api 三） ----------------
+
+def get_project_runtime(project_id: int) -> Optional[Dict[str, Any]]:
+    """项目运行时字段（状态/主机/盒子/代次）。"""
+    conn = None
+    try:
+        conn = get_conn()
+        with conn.cursor() as cur:
+            cur.execute(
+                "SELECT id,name,status,host_id,box_id,generation,resource "
+                "FROM cd_projects WHERE id=%s LIMIT 1", (int(project_id),))
+            return cur.fetchone()
+    finally:
+        if conn:
+            conn.close()
+
+
+# ---------------- 盒子管理（issue #123 / contracts-api 三·盒子） ----------------
+
+def list_boxes_with_host() -> List[Dict[str, Any]]:
+    """盒子列表（排除 destroyed），附带主机状态用于 AI Box 离线映射。"""
+    conn = None
+    try:
+        conn = get_conn()
+        with conn.cursor() as cur:
+            cur.execute(
+                "SELECT b.box_id,b.project_id,b.host_id,b.state,b.generation,"
+                "b.memory_mb,b.cpu_cores,b.last_heartbeat_at,"
+                "h.status AS host_status FROM boxes b "
+                "LEFT JOIN hosts h ON h.host_id=b.host_id "
+                "WHERE b.state<>'destroyed' ORDER BY b.box_id")
+            return cur.fetchall()
+    finally:
+        if conn:
+            conn.close()
+
+
+# ---------------- Issue/PR 聚合查询（issue #128） ----------------
+
+def add_project_member(project_id: int, user_id: int, role: str = "owner") -> None:
+    """项目创建者/成员写入（幂等）；#128 依赖，成员 API 落地前先由创建流程写入。"""
+    conn = None
+    try:
+        conn = get_conn()
+        with conn.cursor() as cur:
+            conn.begin()
+            cur.execute(
+                "INSERT INTO project_members (project_id,user_id,role) "
+                "VALUES (%s,%s,%s) ON DUPLICATE KEY UPDATE role=VALUES(role)",
+                (int(project_id), int(user_id), str(role)[:16]))
+            conn.commit()
+    except Exception:
+        if conn:
+            try:
+                conn.rollback()
+            except Exception:
+                pass
+        raise
+    finally:
+        if conn:
+            conn.close()
+
+
+def get_project_member(project_id: int, user_id: int) -> Optional[Dict[str, Any]]:
+    conn = None
+    try:
+        conn = get_conn()
+        with conn.cursor() as cur:
+            cur.execute(
+                "SELECT project_id,user_id,role FROM project_members "
+                "WHERE project_id=%s AND user_id=%s LIMIT 1",
+                (int(project_id), int(user_id)))
+            return cur.fetchone()
+    finally:
+        if conn:
+            conn.close()
+
+
+def list_issue_snapshots(repo_key: str, state: str = "", limit: int = 50,
+                         offset: int = 0):
+    conn = None
+    try:
+        conn = get_conn()
+        with conn.cursor() as cur:
+            where = "repo_id=%s"
+            params: List[Any] = [str(repo_key)]
+            if state:
+                where += " AND state=%s"
+                params.append(str(state))
+            cur.execute("SELECT COUNT(*) AS n FROM issue_snapshots WHERE " + where,
+                        tuple(params))
+            total = int((cur.fetchone() or {}).get("n") or 0)
+            cur.execute(
+                "SELECT repo_id,number,title,state,labels,assignees,updated_at,"
+                "fetched_at FROM issue_snapshots WHERE " + where +
+                " ORDER BY number DESC LIMIT %s OFFSET %s",
+                tuple(params + [int(limit), int(offset)]))
+            return total, (cur.fetchall() or [])
+    finally:
+        if conn:
+            conn.close()
+
+
+def get_issue_snapshot(repo_key: str, number: int) -> Optional[Dict[str, Any]]:
+    conn = None
+    try:
+        conn = get_conn()
+        with conn.cursor() as cur:
+            cur.execute(
+                "SELECT repo_id,number,title,state,labels,assignees,updated_at,"
+                "raw,fetched_at FROM issue_snapshots WHERE repo_id=%s AND "
+                "number=%s LIMIT 1", (str(repo_key), int(number)))
+            return cur.fetchone()
+    finally:
+        if conn:
+            conn.close()
+
+
+def list_pr_snapshots(repo_key: str, state: str = "", limit: int = 50,
+                      offset: int = 0):
+    conn = None
+    try:
+        conn = get_conn()
+        with conn.cursor() as cur:
+            where = "repo_id=%s"
+            params: List[Any] = [str(repo_key)]
+            if state:
+                where += " AND state=%s"
+                params.append(str(state))
+            cur.execute("SELECT COUNT(*) AS n FROM pr_snapshots WHERE " + where,
+                        tuple(params))
+            total = int((cur.fetchone() or {}).get("n") or 0)
+            cur.execute(
+                "SELECT repo_id,number,title,state,head_sha,mergeable,labels,"
+                "assignees,checks,updated_at,fetched_at FROM pr_snapshots "
+                "WHERE " + where + " ORDER BY number DESC LIMIT %s OFFSET %s",
+                tuple(params + [int(limit), int(offset)]))
+            return total, (cur.fetchall() or [])
+    finally:
+        if conn:
+            conn.close()
+
+
+def get_pr_snapshot(repo_key: str, number: int) -> Optional[Dict[str, Any]]:
+    conn = None
+    try:
+        conn = get_conn()
+        with conn.cursor() as cur:
+            cur.execute(
+                "SELECT repo_id,number,title,state,head_sha,mergeable,labels,"
+                "assignees,checks,updated_at,raw,fetched_at FROM pr_snapshots "
+                "WHERE repo_id=%s AND number=%s LIMIT 1",
+                (str(repo_key), int(number)))
+            return cur.fetchone()
+    finally:
+        if conn:
+            conn.close()
+
+
+def get_agent_state_for_issue(project_id: int,
+                              issue_number: int) -> Optional[Dict[str, Any]]:
+    conn = None
+    try:
+        conn = get_conn()
+        with conn.cursor() as cur:
+            cur.execute(
+                "SELECT role,state,issue,pr FROM agent_states WHERE project_id=%s "
+                "AND issue=%s ORDER BY id DESC LIMIT 1",
+                (int(project_id), str(int(issue_number))))
+            return cur.fetchone()
+    finally:
+        if conn:
+            conn.close()
+
+
+def get_agent_state_for_pr(project_id: int,
+                           pr_number: int) -> Optional[Dict[str, Any]]:
+    """PR 关联：先取 pr=number 最新行，仅缺失时回退 issue=number（防同号 issue 串台）。"""
+    conn = None
+    try:
+        conn = get_conn()
+        with conn.cursor() as cur:
+            cur.execute(
+                "SELECT role,state,issue,pr FROM agent_states WHERE project_id=%s "
+                "AND pr=%s ORDER BY id DESC LIMIT 1",
+                (int(project_id), str(int(pr_number))))
+            row = cur.fetchone()
+            if row:
+                return row
+            cur.execute(
+                "SELECT role,state,issue,pr FROM agent_states WHERE project_id=%s "
+                "AND issue=%s ORDER BY id DESC LIMIT 1",
+                (int(project_id), str(int(pr_number))))
+            return cur.fetchone()
+    finally:
+        if conn:
+            conn.close()
+
+
+# ---------------- GitHub API 代理（issue #127） ----------------
+
+def find_github_installation_by_owner(owner: str) -> Optional[Dict[str, Any]]:
+    conn = None
+    try:
+        conn = get_conn()
+        with conn.cursor() as cur:
+            cur.execute(
+                "SELECT installation_id,owner,repos,status FROM github_installations "
+                "WHERE owner=%s AND status='active' ORDER BY installation_id LIMIT 1",
+                (str(owner),))
+            return cur.fetchone()
+    finally:
+        if conn:
+            conn.close()
+
+
+# ---------------- AI 需求会话改造（issue #129 / 05 §7） ----------------
+
+def get_open_ai_chat_by_project(project_id: int) -> Optional[Dict[str, Any]]:
+    conn = None
+    try:
+        conn = get_conn()
+        with conn.cursor() as cur:
+            cur.execute(
+                "SELECT id,user_id,project_id,status FROM ai_chat_sessions "
+                "WHERE project_id=%s AND status='open' ORDER BY id DESC LIMIT 1",
+                (int(project_id),))
+            return cur.fetchone()
+    finally:
+        if conn:
+            conn.close()
+
+
+def list_ai_chat_sessions_visible(user_id: int) -> List[Dict[str, Any]]:
+    """创建者本人 + 所属项目成员可见的会话（closed 也返回，按最近活跃排序）。"""
+    conn = None
+    try:
+        conn = get_conn()
+        with conn.cursor() as cur:
+            cur.execute(
+                "SELECT DISTINCT s.id,s.project_id,s.project_name,s.title,"
+                "s.status,s.created_at,s.last_message_at "
+                "FROM ai_chat_sessions s LEFT JOIN project_members m "
+                "ON m.project_id=s.project_id AND m.user_id=%s "
+                "WHERE s.user_id=%s OR m.user_id IS NOT NULL "
+                "ORDER BY s.last_message_at DESC, s.id DESC",
+                (int(user_id), int(user_id)))
+            return cur.fetchall()
+    finally:
+        if conn:
+            conn.close()
+
+
+# ---------------- LLM 网关（issue #130） ----------------
+
+def get_llm_settings() -> Optional[Dict[str, Any]]:
+    conn = None
+    try:
+        conn = get_conn()
+        with conn.cursor() as cur:
+            cur.execute(
+                "SELECT id,providers,models,budgets,policies,updated_at "
+                "FROM llm_settings WHERE id=1 LIMIT 1")
+            return cur.fetchone()
+    finally:
+        if conn:
+            conn.close()
+
+
+def save_llm_settings(providers_json: str, models_json: str,
+                      budgets_json: str, policies_json: str) -> bool:
+    conn = None
+    try:
+        conn = get_conn()
+        with conn.cursor() as cur:
+            conn.begin()
+            cur.execute(
+                "INSERT INTO llm_settings (id,providers,models,budgets,policies) "
+                "VALUES (1,%s,%s,%s,%s) ON DUPLICATE KEY UPDATE "
+                "providers=VALUES(providers),models=VALUES(models),"
+                "budgets=VALUES(budgets),policies=VALUES(policies)",
+                (providers_json, models_json, budgets_json, policies_json))
+            conn.commit()
+            return True
+    except Exception:
+        if conn:
+            try:
+                conn.rollback()
+            except Exception:
+                pass
+        raise
+    finally:
+        if conn:
+            conn.close()
+
+
+def record_llm_usage(project_id: int, role: Optional[str], provider: str,
+                     model: str, prompt_tokens: int = 0,
+                     completion_tokens: int = 0, cost: float = 0) -> int:
+    conn = None
+    try:
+        conn = get_conn()
+        with conn.cursor() as cur:
+            conn.begin()
+            cur.execute(
+                "INSERT INTO llm_usage (project_id,role,provider,model,"
+                "prompt_tokens,completion_tokens,cost) VALUES (%s,%s,%s,%s,%s,%s,%s)",
+                (int(project_id), (str(role)[:64] if role else None),
+                 str(provider or "")[:64], str(model or "")[:128],
+                 int(prompt_tokens or 0), int(completion_tokens or 0),
+                 float(cost or 0)))
+            usage_id = int(cur.lastrowid)
+            conn.commit()
+            return usage_id
+    except Exception:
+        if conn:
+            try:
+                conn.rollback()
+            except Exception:
+                pass
+        raise
+    finally:
+        if conn:
+            conn.close()
+
+
+# ---------------- LLM 代理预算（issue #131） ----------------
+
+def sum_llm_cost(project_id: int) -> float:
+    """项目本月 LLM 费用合计（预算判断）。"""
+    conn = None
+    try:
+        conn = get_conn()
+        with conn.cursor() as cur:
+            cur.execute(
+                "SELECT COALESCE(SUM(cost),0) AS total FROM llm_usage "
+                "WHERE project_id=%s AND created_at>=DATE_FORMAT(NOW(),'%%Y-%%m-01')",
+                (int(project_id),))
+            row = cur.fetchone() or {}
+            return float(row.get("total") or 0)
+    finally:
+        if conn:
+            conn.close()
+
+
+# ---------------- 项目成员与申请（issue #133） ----------------
+
+def list_project_members_with_users(project_id: int):
+    conn = None
+    try:
+        conn = get_conn()
+        with conn.cursor() as cur:
+            cur.execute(
+                "SELECT m.user_id,m.role,m.joined_at,u.username "
+                "FROM project_members m LEFT JOIN users u ON u.id=m.user_id "
+                "WHERE m.project_id=%s ORDER BY m.id", (int(project_id),))
+            return cur.fetchall()
+    finally:
+        if conn:
+            conn.close()
+
+
+def get_pending_application(project_id: int, user_id: int):
+    conn = None
+    try:
+        conn = get_conn()
+        with conn.cursor() as cur:
+            cur.execute(
+                "SELECT id FROM project_applications WHERE project_id=%s "
+                "AND user_id=%s AND status='pending' ORDER BY id DESC LIMIT 1",
+                (int(project_id), int(user_id)))
+            return cur.fetchone()
+    finally:
+        if conn:
+            conn.close()
+
+
+def create_project_application(project_id: int, user_id: int,
+                               reason: str) -> int:
+    conn = None
+    try:
+        conn = get_conn()
+        with conn.cursor() as cur:
+            conn.begin()
+            cur.execute(
+                "INSERT INTO project_applications (project_id,user_id,reason,"
+                "status,role) VALUES (%s,%s,%s,'pending','viewer')",
+                (int(project_id), int(user_id), str(reason or "")[:2000]))
+            app_id = int(cur.lastrowid)
+            conn.commit()
+            return app_id
+    except Exception:
+        if conn:
+            try:
+                conn.rollback()
+            except Exception:
+                pass
+        raise
+    finally:
+        if conn:
+            conn.close()
+
+
+def list_project_applications(project_id: int, status: str = ""):
+    conn = None
+    try:
+        conn = get_conn()
+        with conn.cursor() as cur:
+            where = "a.project_id=%s"
+            params = [int(project_id)]
+            if status:
+                where += " AND a.status=%s"
+                params.append(str(status))
+            cur.execute(
+                "SELECT a.id,a.user_id,u.username,a.reason,a.status,a.role,"
+                "a.created_at FROM project_applications a LEFT JOIN users u "
+                "ON u.id=a.user_id WHERE " + where + " ORDER BY a.id DESC",
+                tuple(params))
+            return cur.fetchall()
+    finally:
+        if conn:
+            conn.close()
+
+
+def get_project_application(application_id: int):
+    conn = None
+    try:
+        conn = get_conn()
+        with conn.cursor() as cur:
+            cur.execute(
+                "SELECT id,project_id,user_id,reason,status,role FROM "
+                "project_applications WHERE id=%s LIMIT 1",
+                (int(application_id),))
+            return cur.fetchone()
+    finally:
+        if conn:
+            conn.close()
+
+
+def review_project_application(application_id: int, status: str, role: str,
+                               reviewed_by: int) -> bool:
+    conn = None
+    try:
+        conn = get_conn()
+        with conn.cursor() as cur:
+            conn.begin()
+            cur.execute(
+                "UPDATE project_applications SET status=%s,role=%s,"
+                "reviewed_by=%s,reviewed_at=NOW() WHERE id=%s AND status='pending'",
+                (str(status)[:16], str(role)[:16], int(reviewed_by),
+                 int(application_id)))
+            ok = int(cur.rowcount or 0) > 0
+            conn.commit()
+            return ok
+    except Exception:
+        if conn:
+            try:
+                conn.rollback()
+            except Exception:
+                pass
+        raise
+    finally:
+        if conn:
+            conn.close()
+
+
+def approve_project_application(application_id: int, role: str,
+                                reviewed_by: int) -> bool:
+    """审批通过 + 成员 upsert 同一事务（防「已通过但无成员」）。"""
+    conn = None
+    try:
+        conn = get_conn()
+        with conn.cursor() as cur:
+            conn.begin()
+            cur.execute(
+                "SELECT project_id,user_id,status FROM project_applications "
+                "WHERE id=%s FOR UPDATE", (int(application_id),))
+            row = cur.fetchone()
+            if not row or str(row.get("status")) != "pending":
+                conn.rollback()
+                return False
+            project_id = int(row["project_id"])
+            user_id = int(row["user_id"])
+            cur.execute(
+                "UPDATE project_applications SET status='approved',role=%s,"
+                "reviewed_by=%s,reviewed_at=NOW() WHERE id=%s",
+                (str(role)[:16], int(reviewed_by), int(application_id)))
+            cur.execute(
+                "INSERT INTO project_members (project_id,user_id,role) "
+                "VALUES (%s,%s,%s) ON DUPLICATE KEY UPDATE role=VALUES(role)",
+                (project_id, user_id, str(role)[:16]))
+            conn.commit()
+            return True
+    except Exception:
+        if conn:
+            try:
+                conn.rollback()
+            except Exception:
+                pass
+        raise
+    finally:
+        if conn:
+            conn.close()
+
+
+# ---------------- 角色模板与项目角色（issue #134） ----------------
+
+def list_role_templates():
+    conn = None
+    try:
+        conn = get_conn()
+        with conn.cursor() as cur:
+            cur.execute(
+                "SELECT id,`key`,name,skills,`session`,model_policy,permissions "
+                "FROM role_templates ORDER BY id")
+            return cur.fetchall()
+    finally:
+        if conn:
+            conn.close()
+
+
+def get_role_template_by_key(key: str):
+    conn = None
+    try:
+        conn = get_conn()
+        with conn.cursor() as cur:
+            cur.execute(
+                "SELECT id,`key`,name,skills,`session`,model_policy,permissions "
+                "FROM role_templates WHERE `key`=%s LIMIT 1", (str(key),))
+            return cur.fetchone()
+    finally:
+        if conn:
+            conn.close()
+
+
+def create_role_template(key: str, name: str, skills_json: str,
+                         session_json: str, model_policy_json: str,
+                         permissions_json: str) -> int:
+    conn = None
+    try:
+        conn = get_conn()
+        with conn.cursor() as cur:
+            conn.begin()
+            cur.execute(
+                "INSERT INTO role_templates (`key`,name,skills,`session`,"
+                "model_policy,permissions) VALUES (%s,%s,%s,%s,%s,%s)",
+                (str(key)[:64], str(name)[:128], skills_json, session_json,
+                 model_policy_json, permissions_json))
+            template_id = int(cur.lastrowid)
+            conn.commit()
+            return template_id
+    except Exception:
+        if conn:
+            try:
+                conn.rollback()
+            except Exception:
+                pass
+        raise
+    finally:
+        if conn:
+            conn.close()
+
+
+def get_project_role_by_key(project_id: int, key: str):
+    conn = None
+    try:
+        conn = get_conn()
+        with conn.cursor() as cur:
+            cur.execute(
+                "SELECT role_id,project_id,`key`,enabled,skills,repos,`session`,"
+                "model_policy,resource FROM project_roles WHERE project_id=%s "
+                "AND `key`=%s LIMIT 1", (int(project_id), str(key)))
+            return cur.fetchone()
+    finally:
+        if conn:
+            conn.close()
+
+
+def get_project_role(role_id: int):
+    conn = None
+    try:
+        conn = get_conn()
+        with conn.cursor() as cur:
+            cur.execute(
+                "SELECT role_id,project_id,`key`,enabled,skills,repos,`session`,"
+                "model_policy,resource FROM project_roles WHERE role_id=%s LIMIT 1",
+                (int(role_id),))
+            return cur.fetchone()
+    finally:
+        if conn:
+            conn.close()
+
+
+def create_project_role(project_id: int, key: str, enabled: bool,
+                        skills_json: str, repos_json: str, session_json: str,
+                        model_policy_json: str, resource_json: str) -> int:
+    conn = None
+    try:
+        conn = get_conn()
+        with conn.cursor() as cur:
+            conn.begin()
+            cur.execute(
+                "INSERT INTO project_roles (project_id,`key`,enabled,skills,repos,"
+                "`session`,model_policy,resource) VALUES (%s,%s,%s,%s,%s,%s,%s,%s)",
+                (int(project_id), str(key)[:64], 1 if enabled else 0,
+                 skills_json, repos_json, session_json, model_policy_json,
+                 resource_json))
+            role_id = int(cur.lastrowid)
+            conn.commit()
+            return role_id
+    except Exception:
+        if conn:
+            try:
+                conn.rollback()
+            except Exception:
+                pass
+        raise
+    finally:
+        if conn:
+            conn.close()
+
+
+def update_project_role(role_id: int, fields: Dict[str, Any]) -> bool:
+    allowed = {"enabled", "skills", "repos", "session", "model_policy",
+               "resource"}
+    items = [(k, v) for k, v in (fields or {}).items() if k in allowed]
+    if not items:
+        return False
+    conn = None
+    try:
+        conn = get_conn()
+        with conn.cursor() as cur:
+            conn.begin()
+            sets = ",".join("`%s`=%%s" % k for k, _ in items)
+            cur.execute("UPDATE project_roles SET " + sets + " WHERE role_id=%s",
+                        tuple(v for _, v in items) + (int(role_id),))
+            ok = int(cur.rowcount or 0) > 0
+            conn.commit()
+            return ok
+    except Exception:
+        if conn:
+            try:
+                conn.rollback()
+            except Exception:
+                pass
+        raise
+    finally:
+        if conn:
+            conn.close()
+
+
+# ---------------- 技能市场（issue #135） ----------------
+
+def list_skills():
+    conn = None
+    try:
+        conn = get_conn()
+        with conn.cursor() as cur:
+            cur.execute("SELECT id,name,description,latest_version,created_at,"
+                        "updated_at FROM skills ORDER BY id")
+            return cur.fetchall()
+    finally:
+        if conn:
+            conn.close()
+
+
+def get_skill(skill_id: str):
+    conn = None
+    try:
+        conn = get_conn()
+        with conn.cursor() as cur:
+            cur.execute("SELECT id,name,description,latest_version,created_at,"
+                        "updated_at FROM skills WHERE id=%s LIMIT 1",
+                        (str(skill_id),))
+            return cur.fetchone()
+    finally:
+        if conn:
+            conn.close()
+
+
+def create_skill(skill_id: str, name: str, description: str) -> None:
+    conn = None
+    try:
+        conn = get_conn()
+        with conn.cursor() as cur:
+            conn.begin()
+            cur.execute("INSERT INTO skills (id,name,description) VALUES (%s,%s,%s)",
+                        (str(skill_id)[:64], str(name)[:128],
+                         str(description or "")[:2000]))
+            conn.commit()
+    except Exception:
+        if conn:
+            try:
+                conn.rollback()
+            except Exception:
+                pass
+        raise
+    finally:
+        if conn:
+            conn.close()
+
+
+def get_skill_version(skill_id: str, version: str):
+    conn = None
+    try:
+        conn = get_conn()
+        with conn.cursor() as cur:
+            cur.execute(
+                "SELECT id,skill_id,version,checksum,size_bytes,manifest,"
+                "package_path,created_at FROM skill_versions WHERE skill_id=%s "
+                "AND version=%s LIMIT 1", (str(skill_id), str(version)))
+            return cur.fetchone()
+    finally:
+        if conn:
+            conn.close()
+
+
+def create_skill_version(skill_id: str, version: str, checksum: str,
+                         size_bytes: int, manifest: str,
+                         package_path: str) -> int:
+    conn = None
+    try:
+        conn = get_conn()
+        with conn.cursor() as cur:
+            conn.begin()
+            cur.execute(
+                "INSERT INTO skill_versions (skill_id,version,checksum,"
+                "size_bytes,manifest,package_path) VALUES (%s,%s,%s,%s,%s,%s)",
+                (str(skill_id)[:64], str(version)[:32], str(checksum)[:128],
+                 int(size_bytes), str(manifest or ""), str(package_path)[:512]))
+            version_id = int(cur.lastrowid)
+            cur.execute("UPDATE skills SET latest_version=%s WHERE id=%s",
+                        (str(version)[:32], str(skill_id)[:64]))
+            conn.commit()
+            return version_id
+    except Exception:
+        if conn:
+            try:
+                conn.rollback()
+            except Exception:
+                pass
+        raise
+    finally:
+        if conn:
+            conn.close()
+
+
+# ---------------- 发版记录（issue #136） ----------------
+
+def latest_release_version(project_id: int) -> str:
+    conn = None
+    try:
+        conn = get_conn()
+        with conn.cursor() as cur:
+            cur.execute(
+                "SELECT version FROM releases WHERE project_id=%s "
+                "ORDER BY id DESC LIMIT 1", (int(project_id),))
+            row = cur.fetchone()
+            return str((row or {}).get("version") or "")
+    finally:
+        if conn:
+            conn.close()
+
+
+def create_release(project_id: int, version: str, note: str,
+                   status: str = "requested") -> int:
+    conn = None
+    try:
+        conn = get_conn()
+        with conn.cursor() as cur:
+            conn.begin()
+            cur.execute(
+                "INSERT INTO releases (project_id,version,status,note) "
+                "VALUES (%s,%s,%s,%s)",
+                (int(project_id), str(version)[:64], str(status)[:32],
+                 str(note or "")[:2000]))
+            release_id = int(cur.lastrowid)
+            conn.commit()
+            return release_id
+    except Exception:
+        if conn:
+            try:
+                conn.rollback()
+            except Exception:
+                pass
+        raise
+    finally:
+        if conn:
+            conn.close()
+
+
+def create_release_repo(release_id: int, repo_id: int, commit_sha: str,
+                        tag: str = "", status: str = "requested") -> None:
+    conn = None
+    try:
+        conn = get_conn()
+        with conn.cursor() as cur:
+            conn.begin()
+            cur.execute(
+                "INSERT INTO release_repos (release_id,repo_id,tag,commit_sha,"
+                "status) VALUES (%s,%s,%s,%s,%s)",
+                (int(release_id), str(repo_id), str(tag or "")[:128],
+                 str(commit_sha or "")[:64], str(status)[:32]))
+            conn.commit()
+    except Exception:
+        if conn:
+            try:
+                conn.rollback()
+            except Exception:
+                pass
+        raise
+    finally:
+        if conn:
+            conn.close()
+
+
+def list_project_releases(project_id: int):
+    conn = None
+    try:
+        conn = get_conn()
+        with conn.cursor() as cur:
+            cur.execute(
+                "SELECT id,project_id,version,status,note,created_at,updated_at "
+                "FROM releases WHERE project_id=%s ORDER BY id DESC",
+                (int(project_id),))
+            return cur.fetchall()
+    finally:
+        if conn:
+            conn.close()
+
+
+def get_release(release_id: int):
+    conn = None
+    try:
+        conn = get_conn()
+        with conn.cursor() as cur:
+            cur.execute(
+                "SELECT id,project_id,version,status,note,created_at,updated_at "
+                "FROM releases WHERE id=%s LIMIT 1", (int(release_id),))
+            return cur.fetchone()
+    finally:
+        if conn:
+            conn.close()
+
+
+def list_release_repos(release_id: int):
+    conn = None
+    try:
+        conn = get_conn()
+        with conn.cursor() as cur:
+            cur.execute(
+                "SELECT repo_id,tag,commit_sha,status FROM release_repos "
+                "WHERE release_id=%s ORDER BY id", (int(release_id),))
+            return cur.fetchall()
+    finally:
+        if conn:
+            conn.close()
+
+
+def update_release_status(release_id: int, status: str) -> bool:
+    conn = None
+    try:
+        conn = get_conn()
+        with conn.cursor() as cur:
+            conn.begin()
+            cur.execute("UPDATE releases SET status=%s WHERE id=%s",
+                        (str(status)[:32], int(release_id)))
+            ok = int(cur.rowcount or 0) > 0
+            conn.commit()
+            return ok
+    except Exception:
+        if conn:
+            try:
+                conn.rollback()
+            except Exception:
+                pass
+        raise
+    finally:
+        if conn:
+            conn.close()
+
+
+def create_release_with_repos(project_id: int, version: str, note: str,
+                              repos) -> int:
+    """releases + 全部 release_repos 同一事务。"""
+    conn = None
+    try:
+        conn = get_conn()
+        with conn.cursor() as cur:
+            conn.begin()
+            cur.execute(
+                "INSERT INTO releases (project_id,version,status,note) "
+                "VALUES (%s,%s,'requested',%s)",
+                (int(project_id), str(version)[:64], str(note or "")[:2000]))
+            release_id = int(cur.lastrowid)
+            for item in repos or []:
+                cur.execute(
+                    "INSERT INTO release_repos (release_id,repo_id,tag,"
+                    "commit_sha,status) VALUES (%s,%s,%s,%s,'requested')",
+                    (release_id, str(item["repo_id"]), "", str(item["commit"])[:64]))
+            conn.commit()
+            return release_id
+    except Exception:
+        if conn:
+            try:
+                conn.rollback()
+            except Exception:
+                pass
+        raise
+    finally:
+        if conn:
+            conn.close()
+
+
+def update_release_result(release_id: int, status: str, repos) -> bool:
+    """回调结果：release 状态 + 各 repo tag/status 同事务更新。"""
+    conn = None
+    try:
+        conn = get_conn()
+        with conn.cursor() as cur:
+            conn.begin()
+            cur.execute("UPDATE releases SET status=%s WHERE id=%s",
+                        (str(status)[:32], int(release_id)))
+            for item in repos or []:
+                cur.execute(
+                    "UPDATE release_repos SET tag=%s,status=%s WHERE "
+                    "release_id=%s AND repo_id=%s",
+                    (str(item.get("tag") or "")[:128],
+                     str(item.get("status") or status)[:32],
+                     int(release_id), str(item.get("repo_id"))))
+            conn.commit()
+            return True
+    except Exception:
+        if conn:
+            try:
+                conn.rollback()
+            except Exception:
+                pass
+        raise
     finally:
         if conn:
             conn.close()

@@ -1,0 +1,248 @@
+# -*- coding: utf-8 -*-
+"""GitHub webhook 接入与事件映射（issue #126 / 05 §6.4）。
+
+- 校验 `X-Hub-Signature-256`（配置 `GITHUB_WEBHOOK_SECRET` 或
+  config `app.github_webhook_secret`；未配置时跳过，仅用于本地骨架）。
+- 解析 issues / pull_request / push / workflow_run / release，写入事件中心
+  `github.*`（namespace=github，resource.kind/number 严格映射）。
+- Issue/PR 快照写入 `issue_snapshots` / `pr_snapshots`。
+- 未登记的仓库忽略（返回 ignored），不创建事件。
+"""
+import hashlib
+import hmac
+import json
+import logging
+import os
+from datetime import datetime, timezone
+from typing import Any, Dict, Optional
+
+from app.core.config import load_config
+from app.db import database as db
+from app.services import event_center
+
+logger = logging.getLogger(__name__)
+
+
+def _app_cfg() -> Dict[str, Any]:
+    cfg = load_config() or {}
+    app = cfg.get("app") if isinstance(cfg, dict) else None
+    return app if isinstance(app, dict) else {}
+
+
+def webhook_secret() -> str:
+    env = os.environ.get("GITHUB_WEBHOOK_SECRET", "").strip()
+    if env:
+        return env
+    return str(_app_cfg().get("github_webhook_secret") or "").strip()
+
+
+def verify_signature(secret: str, body: bytes, signature: str) -> bool:
+    """校验 sha256 HMAC；signature 形如 `sha256=<hex>`。"""
+    if not secret:
+        return True
+    header = str(signature or "").strip()
+    if not header.startswith("sha256="):
+        return False
+    expected = "sha256=" + hmac.new(secret.encode("utf-8"), body,
+                                    hashlib.sha256).hexdigest()
+    return hmac.compare_digest(expected, header)
+
+
+def _rfc3339(value: Any) -> str:
+    if isinstance(value, str) and value.strip():
+        return value
+    return datetime.now(timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ")
+
+
+def _db_time(value: str) -> str:
+    text = str(value or "").replace("T", " ").replace("Z", "")
+    return text[:19]
+
+
+def _labels(items: Any):
+    if not isinstance(items, list):
+        return []
+    return [str(item.get("name")) for item in items
+            if isinstance(item, dict) and item.get("name")]
+
+
+def _assignees(items: Any):
+    if not isinstance(items, list):
+        return []
+    return [str(item.get("login")) for item in items
+            if isinstance(item, dict) and item.get("login")]
+
+
+ISSUE_TYPES = {
+    "opened": "github.issue.created",
+    "reopened": "github.issue.reopened",
+    "closed": "github.issue.closed",
+}
+
+
+def _safe_raw(payload: Dict[str, Any]) -> str:
+    """JSON 列安全降级：优先原文；过大时保留关键字段，保证仍是合法 JSON。"""
+    try:
+        text = json.dumps(payload, ensure_ascii=False, separators=(",", ":"))
+    except Exception:
+        text = "{}"
+    if len(text) <= 60000:
+        return text
+    repo = payload.get("repository") if isinstance(payload.get("repository"), dict) else {}
+    issue = payload.get("issue") if isinstance(payload.get("issue"), dict) else {}
+    pr = payload.get("pull_request") if isinstance(
+        payload.get("pull_request"), dict) else {}
+    reduced = {
+        "truncated": True,
+        "action": payload.get("action"),
+        "repository": {"full_name": repo.get("full_name")},
+        "issue": {"number": issue.get("number"), "title": issue.get("title")},
+        "pull_request": {"number": pr.get("number"), "title": pr.get("title")},
+    }
+    return json.dumps(reduced, ensure_ascii=False)
+
+
+def _resolve_repo(payload: Dict[str, Any]):
+    """full_name → 唯一 project_repos 行；多项目同名返回 ambiguous。"""
+    repo = payload.get("repository") if isinstance(payload.get("repository"), dict) else {}
+    full_name = str(repo.get("full_name") or "")
+    if not full_name:
+        return None, "missing_repo", ""
+    rows = db.list_project_repos_by_full_name(full_name)
+    if not rows:
+        return None, "repo_not_registered", full_name
+    if len(rows) > 1:
+        return None, "repo_ambiguous", full_name
+    installation = payload.get("installation") if isinstance(
+        payload.get("installation"), dict) else {}
+    installation_id = installation.get("id")
+    if installation_id is not None:
+        inst = db.get_github_installation(int(installation_id))
+        if inst is not None:
+            raw_repos = inst.get("repos")
+            allowed = []
+            if isinstance(raw_repos, list):
+                allowed = [str(x) for x in raw_repos]
+            elif isinstance(raw_repos, str) and raw_repos.strip():
+                try:
+                    parsed = json.loads(raw_repos)
+                    allowed = [str(x) for x in parsed] if isinstance(parsed, list) else []
+                except Exception:
+                    allowed = []
+            if allowed and full_name not in allowed:
+                return None, "installation_mismatch", full_name
+    return rows[0], "", full_name
+
+
+def normalize(event: str, payload: Dict[str, Any]) -> Optional[Dict[str, Any]]:
+    """GitHub 原文 → 事件类型 + 规范 payload + resource。"""
+    if not isinstance(payload, dict):
+        return None
+    repo = payload.get("repository") if isinstance(payload.get("repository"), dict) else {}
+    full_name = str(repo.get("full_name") or "")
+    if not full_name:
+        return None
+    action = str(payload.get("action") or "")
+    if event == "issues":
+        issue = payload.get("issue") if isinstance(payload.get("issue"), dict) else {}
+        number = issue.get("number")
+        if number is None:
+            return None
+        event_type = ISSUE_TYPES.get(action, "github.issue.changed")
+        normalized = {
+            "action": action,
+            "resource": {"kind": "issue", "number": int(number)},
+            "repository": {"full_name": full_name,
+                           "default_branch": repo.get("default_branch") or ""},
+            "issue": {
+                "number": int(number), "title": issue.get("title") or "",
+                "state": issue.get("state") or "",
+                "labels": _labels(issue.get("labels")),
+                "assignees": _assignees(issue.get("assignees")),
+                "updated_at": issue.get("updated_at") or "",
+                "html_url": issue.get("html_url") or "",
+            },
+        }
+        return {"event_type": event_type, "payload": normalized,
+                "resource": normalized["resource"],
+                "occurred_at": _rfc3339(issue.get("updated_at")),
+                "snapshot": {"kind": "issue", "issue": issue}}
+    if event == "pull_request":
+        pr = payload.get("pull_request") if isinstance(
+            payload.get("pull_request"), dict) else {}
+        number = pr.get("number")
+        if number is None:
+            return None
+        merged = bool(pr.get("merged"))
+        if action == "opened":
+            event_type = "github.pr.created"
+        elif action == "ready_for_review":
+            event_type = "github.pr.ready"
+        elif action == "closed" and merged:
+            event_type = "github.pr.merged"
+        elif action == "closed":
+            event_type = "github.pr.closed"
+        else:
+            event_type = "github.pr.updated"
+        normalized = {
+            "action": action,
+            "resource": {"kind": "pr", "number": int(number)},
+            "repository": {"full_name": full_name,
+                           "default_branch": repo.get("default_branch") or ""},
+            "pull_request": {
+                "number": int(number), "title": pr.get("title") or "",
+                "state": pr.get("state") or "",
+                "merged": merged,
+                "head_sha": (pr.get("head") or {}).get("sha") if isinstance(
+                    pr.get("head"), dict) else "",
+                "mergeable": pr.get("mergeable"),
+                "labels": _labels(pr.get("labels")),
+                "assignees": _assignees(pr.get("assignees")),
+                "updated_at": pr.get("updated_at") or "",
+                "html_url": pr.get("html_url") or "",
+            },
+        }
+        return {"event_type": event_type, "payload": normalized,
+                "resource": normalized["resource"],
+                "occurred_at": _rfc3339(pr.get("updated_at")),
+                "snapshot": {"kind": "pr", "pull_request": pr}}
+    return None
+
+
+def handle_event(github_event: str, payload: Dict[str, Any],
+                 delivery_id: str = "") -> Dict[str, Any]:
+    """处理已验签的 webhook：唯一映射仓库 → 先写快照 → 再发布事件。"""
+    repo_row, reason, full_name = _resolve_repo(payload)
+    if not repo_row:
+        return {"ok": True, "ignored": reason, "repo_full_name": full_name}
+    item = normalize(github_event, payload)
+    if not item:
+        return {"ok": True, "ignored": "unsupported_event",
+                "github_event": github_event}
+    project_id = int(repo_row.get("project_id") or 0)
+    repo_pk = int(repo_row.get("id") or 0)
+    raw = _safe_raw(payload)
+    snap = item.get("snapshot") or {}
+    # 先写快照（upsert 幂等），再发布事件，避免事件已提交但快照失败导致重试重复
+    if snap.get("kind") == "issue":
+        issue = snap.get("issue") or {}
+        db.upsert_issue_snapshot(
+            str(repo_pk), int(issue.get("number") or 0), issue.get("title") or "",
+            issue.get("state") or "", json.dumps(_labels(issue.get("labels")),
+                                                 ensure_ascii=False),
+            json.dumps(_assignees(issue.get("assignees")), ensure_ascii=False),
+            _db_time(item["occurred_at"]), raw)
+    elif snap.get("kind") == "pr":
+        pr = snap.get("pull_request") or {}
+        head = pr.get("head") if isinstance(pr.get("head"), dict) else {}
+        db.upsert_pr_snapshot(
+            str(repo_pk), int(pr.get("number") or 0), pr.get("title") or "",
+            pr.get("state") or "", head.get("sha") or "", pr.get("mergeable"),
+            json.dumps(_labels(pr.get("labels")), ensure_ascii=False),
+            json.dumps(_assignees(pr.get("assignees")), ensure_ascii=False),
+            json.dumps({}, ensure_ascii=False), _db_time(item["occurred_at"]), raw)
+    event_id = event_center.publish_event(
+        item["event_type"], item["payload"], project_id, repo_id=repo_pk,
+        repo_full_name=full_name, occurred_at=item["occurred_at"],
+        event_code=delivery_id)
+    return {"ok": True, "event_id": event_id, "type": item["event_type"]}

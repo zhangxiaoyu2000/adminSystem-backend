@@ -20,6 +20,7 @@ title 缺省回填口径：
   after_id=0 全量读取路径惰性回填为该消息内容前 20 字（幂等条件 UPDATE，
   回填失败不影响读取）
 """
+import asyncio
 import logging
 from datetime import datetime
 from typing import Any, Dict, List, Optional
@@ -34,6 +35,7 @@ from app.models.schemas import (
     AiChatCloseResponse, AiChatCreateRequest, AiChatCreateResponse,
     AiChatItem, AiChatMessageItem, AiChatPendingItem,
 )
+from app.services import box_channel
 from app.services.ai_chat_hub import get_ai_chat_hub
 
 router = APIRouter()
@@ -67,13 +69,14 @@ async def list_ai_chats(request: Request,
     check_rate_limit(request)
     uid = int(user.get("uid") or 0)
     try:
-        rows = await db.async_call(db.list_ai_chat_sessions, uid)
+        rows = await db.async_call(db.list_ai_chat_sessions_visible, uid)
     except Exception as e:
         raise HTTPException(status_code=500,
                             detail="会话列表读取失败: %s" % str(e)[:200])
     return [{
         "id": int(r["id"]),
-        "project": r.get("project") or "",
+        "project_id": int(r["project_id"]) if r.get("project_id") is not None else None,
+        "project_name": r.get("project_name") or "",
         "title": r.get("title") or "",
         "status": r.get("status") or "open",
         "created_at": _fmt_time(r.get("created_at")) or "",
@@ -89,22 +92,62 @@ async def create_ai_chat(request: Request, payload: AiChatCreateRequest,
     新会话固定 status='open'、ai_read_message_id=0；title 缺省口径见模块 docstring。
     """
     check_rate_limit(request)
-    project = (payload.project or "").strip()
+    submitted = set(payload.model_fields_set or [])
+    if "project_id" not in submitted or payload.project_id is None:
+        raise HTTPException(status_code=400, detail="project_id 必填")
+    try:
+        project_id = int(payload.project_id)
+    except (TypeError, ValueError):
+        raise HTTPException(status_code=400, detail="project_id 必须为整数")
+    project = await db.async_call(db.get_cd_project, project_id)
     if not project:
-        raise HTTPException(status_code=400, detail="project 必填（项目名不能为空）")
+        raise HTTPException(status_code=404, detail="项目不存在：%s" % project_id)
+    project_name = str(project.get("name") or "")
     title = (payload.title or "").strip()[:255]
     uid = int(user.get("uid") or 0)
+    if "admin" not in (user.get("roles") or []):
+        member = await db.async_call(db.get_project_member, project_id, uid)
+        if not member:
+            raise HTTPException(status_code=403, detail="非项目成员，不能创建会话")
+    lock_name = "ai-chat-project:%d" % project_id
+    lock = await db.async_call(db.acquire_named_lock, lock_name, 10)
+    if lock is None:
+        raise HTTPException(status_code=409, detail="会话正在创建，请稍后重试")
     try:
+        existing = await db.async_call(db.get_open_ai_chat_by_project, project_id)
+        if existing:
+            raise HTTPException(status_code=409,
+                                detail={"message": "项目已有 open 会话",
+                                        "chat_id": int(existing["id"])})
         row = await db.async_call(db.create_ai_chat_session,
-                                  uid, project[:128], title)
+                                  uid, project_id, project_name, title)
+    except HTTPException:
+        raise
     except Exception as e:
         raise HTTPException(status_code=500,
                             detail="会话创建失败: %s" % str(e)[:200])
+    finally:
+        try:
+            await db.async_call(db.release_named_lock, lock, lock_name)
+        except Exception:  # noqa: BLE001
+            logger.warning("[ai-chat] release project lock failed: %s", lock_name)
     if not row:
         raise HTTPException(status_code=500, detail="会话创建失败")
+    # 向盒子下发 chat.open（05 §4.6）；失败不阻断创建，仅记日志
+    try:
+        box = await db.async_call(db.get_box_by_project, project_id)
+        if box:
+            await asyncio.to_thread(
+                box_channel.HUB.request, box["box_id"], "chat.open",
+                {"chat_id": int(row["id"]), "project_id": project_id,
+                 "created_by": uid}, None, 30.0)
+    except Exception as exc:  # noqa: BLE001
+        logger.warning("[ai-chat %s] chat.open 下发失败（不阻断创建）: %s",
+                       row["id"], exc)
     return {
         "id": int(row["id"]),
-        "project": row.get("project") or "",
+        "project_id": int(row["project_id"]) if row.get("project_id") is not None else None,
+        "project_name": row.get("project_name") or "",
         "title": row.get("title") or "",
         "status": row.get("status") or "open",
     }
@@ -130,8 +173,11 @@ async def list_ai_chat_messages(request: Request, chat_id: int,
         raise HTTPException(status_code=404, detail="会话不存在")
     uid = int(user.get("uid") or 0)
     if uid != int(session["user_id"]) and not _is_ai_account(user):
-        raise HTTPException(status_code=403,
-                            detail="无权读取该会话消息（仅创建者或 AI 账户）")
+        member = await db.async_call(db.get_project_member,
+                                     int(session.get("project_id") or 0), uid)
+        if not member:
+            raise HTTPException(status_code=403,
+                                detail="无权读取该会话消息")
     try:
         rows = await db.async_call(db.list_ai_chat_messages,
                                    chat_id, max(int(after_id or 0), 0))
@@ -188,6 +234,16 @@ async def close_ai_chat(request: Request, chat_id: int,
     except Exception as exc:
         logger.warning("[ai-chat %s] close 后断开 WS 连接失败（不阻断关单）: %s",
                        chat_id, exc)
+    try:
+        box = await db.async_call(db.get_box_by_project,
+                                  int(session.get("project_id") or 0))
+        if box:
+            await asyncio.to_thread(
+                box_channel.HUB.request, box["box_id"], "chat.close",
+                {"chat_id": chat_id, "reason": "user_closed"}, None, 30.0)
+    except Exception as exc:  # noqa: BLE001
+        logger.warning("[ai-chat %s] chat.close 下发失败（不阻断关单）: %s",
+                       chat_id, exc)
     return {"id": chat_id, "status": "closed"}
 
 
@@ -211,7 +267,8 @@ async def list_pending_ai_chats(request: Request,
                             detail="待处理队列读取失败: %s" % str(e)[:200])
     return [{
         "id": int(r["id"]),
-        "project": r.get("project") or "",
+        "project_id": int(r["project_id"]) if r.get("project_id") is not None else None,
+        "project_name": r.get("project_name") or "",
         "title": r.get("title") or "",
         "unread_count": int(r.get("unread_count") or 0),
         "last_message_at": _fmt_time(r.get("last_message_at")),

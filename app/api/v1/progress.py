@@ -1,18 +1,19 @@
-# -*- coding: utf-8 -*-
-"""AI 进度推送与查询接口：POST /progress（AI 账户上报，#66）+ GET /progress、
-GET /progress/summary（进度事件列表与按项目聚合，#67）
+﻿# -*- coding: utf-8 -*-
+"""AI 进度上报与查询接口：POST /progress（AI 账户上报，#66）+ GET /progress、
+GET /progress/summary（进度列表与按项目聚合，#67；issue #103 改 project_id）。
 
 鉴权口径：写入走 progress:write 权限点守护（require_auth + require_permission
-工厂，AI 账户 JWT perms 内含该点；admin 角色代码内天然放行）；两个查询接口
-仅普通登录即可读（require_auth）。限流统一 check_rate_limit。
-写入后双通道分发：① 经既有 GET /events 的 event_bus 推 progress 事件（SSE）
-② notifications 全员广播落行（type=pipeline、source=ai，每人一行）。
-项目名与 cd_projects 不匹配不影响写入（不校验存在性，聚合在查询侧）。
+工厂，AI 账户 JWT perms 内含该点；admin 角色代码内天然放行）；查询接口
+（普通登录用户可读）用 require_auth。统一 check_rate_limit。
+写入后双通道分发：① GET /events 的 event_bus 发 progress 事件（SSE）；
+② notifications 全员广播（type=pipeline，source=ai，每事件一行）。
+项目标识口径（issue #102/#103）：入参与存储均用 project_id（cd_projects.id），
+project_name 为写入时名称快照；SSE/通知同时携带两者，同名项目不再串。
 SQL 只在 app/db/database.py。
 """
 import json
 from datetime import datetime
-from typing import Any, Dict, List
+from typing import Any, Dict, List, Optional
 
 from fastapi import APIRouter, Depends, HTTPException, Request
 
@@ -27,12 +28,12 @@ from app.models.schemas import (
 
 router = APIRouter()
 
-# 枚举口径（契约原文）：skill 四类 / stage 六阶段 / status 四态
+# 枚举口径（契约原文）：skill 技能 / stage 阶段 / status 状态
 SKILLS = ("frontend-pipeline", "backend-pipeline", "issue-split", "pr-review")
 STAGES = ("requirement", "develop", "review", "merge", "done", "failed")
 STATUSES = ("started", "running", "finished", "failed")
 
-# 查询口径：limit 默认 50、上限 200（越界 400，与 list_notifications 先例一致）
+# 查询口径：limit 默认 50、最大 200；越过 400（与 list_notifications 一致）
 PROGRESS_LIMIT_DEFAULT = 50
 PROGRESS_LIMIT_MAX = 200
 
@@ -41,20 +42,24 @@ PROGRESS_LIMIT_MAX = 200
 async def push_progress(request: Request, payload: ProgressPushRequest,
                         user: Dict[str, Any] = Depends(
                             require_permission("progress:write"))):
-    """进度推送（AI→平台）：落 ai_progress_events 并双通道分发，出参 { id, notified }。
+    """进度推送：AI → 平台，落 ai_progress_events 并双通道分发，出参 { id, notified }。
 
-    - 校验：project 必填非空；skill/stage/status 枚举；detail 可选 object
-      （非法类型 400 中文 detail，与 cd 路由层校验先例口径一致）
-    - ① event_bus 推 progress 事件（payload=入参 + created_at，与落库行同刻）
-    - ② notifications 全员广播落行（content={project,skill,stage,status,message}，
-      message 取 detail.message 可空）；notified=广播是否成功落行（写入行数>0）
+    - 校验：project_id 必填（不存在 404）；skill/stage/status 枚举；detail 可选 object
+      （不合法返回 400 中文 detail，沿 cd 路由层校验收敛口径）；
+    - 经 event_bus 发 progress 事件（payload=入参 + project_name + created_at）；
+    - 经 notifications 全员广播（content={project_id,project_name,skill,stage,status,message}）；
+      message 取 detail.message 可空；notified=广播是否成功（行数>0）。
     """
     check_rate_limit(request)
 
-    # 1) 入参校验（中文 detail，400）
-    project = (payload.project or "").strip()
-    if not project:
-        raise HTTPException(status_code=400, detail="project 不能为空")
+    # 1) 入参校验（含 detail，400）
+    submitted = set(payload.model_fields_set or [])
+    if "project_id" not in submitted or payload.project_id is None:
+        raise HTTPException(status_code=400, detail="project_id 必填")
+    try:
+        project_id = int(payload.project_id)
+    except (TypeError, ValueError):
+        raise HTTPException(status_code=400, detail="project_id 必须为整数")
     if payload.skill not in SKILLS:
         raise HTTPException(status_code=400, detail="skill 非法，允许值: %s"
                             % ", ".join(SKILLS))
@@ -68,33 +73,42 @@ async def push_progress(request: Request, payload: ProgressPushRequest,
     if detail is not None and not isinstance(detail, dict):
         raise HTTPException(status_code=400, detail="detail 必须是对象（object）")
 
-    # 2) 落库（created_at 与 SSE payload 同刻；项目名不匹配不影响写入）
+    # 2) 项目存在性 + 名称快照（issue #103：project_id 关联，名称只展示）
+    project = await db.async_call(db.get_cd_project, project_id)
+    if not project:
+        raise HTTPException(status_code=404, detail="项目不存在：%s" % project_id)
+    project_name = str(project.get("name") or "")
+
+    # 3) 落库（created_at 与 SSE payload 同源）
     created_at = db.now_str()
     try:
         event_id = await db.async_call(db.insert_progress_event,
-                                       project, payload.skill, payload.stage,
+                                       project_id, project_name,
+                                       payload.skill, payload.stage,
                                        payload.status, detail, created_at)
     except Exception as e:
         raise HTTPException(status_code=500, detail="进度事件写入失败: %s" % str(e)[:200])
 
-    # 3) 双通道分发（失败不回滚事件写入）
-    #    ① 既有 event_bus（GET /events SSE 消费）：payload=入参 + created_at
+    # 4) 双通道分发（失败不回滚事件写入）
+    #    ① 广播 event_bus（GET /events SSE 唤醒），payload 带 project_id/project_name
     event_bus = request.app.state.event_bus
     await event_bus.publish({
         "type": "progress",
-        "project": project,
+        "project_id": project_id,
+        "project_name": project_name,
         "skill": payload.skill,
         "stage": payload.stage,
         "status": payload.status,
         "detail": detail if detail is not None else {},
         "created_at": created_at,
     })
-    #    ② notifications 全员广播落行（type=pipeline、source=ai）
+    #    ② notifications 全员广播（type=pipeline，source=ai）
     message = ""
     if isinstance(detail, dict):
         message = str(detail.get("message") or "")
     notified = await db.async_call(db.broadcast_notification_to_all, "ai", "pipeline", {
-        "project": project,
+        "project_id": project_id,
+        "project_name": project_name,
         "skill": payload.skill,
         "stage": payload.stage,
         "status": payload.status,
@@ -103,18 +117,18 @@ async def push_progress(request: Request, payload: ProgressPushRequest,
     return {"id": int(event_id), "notified": bool(notified and notified > 0)}
 
 
-# ---------------- 进度查询与项目聚合（issue #67，只读） ----------------
+# ---------------- 进度查询与项目聚合（issue #67；#103 改 project_id） ----------------
 def _fmt_created(created):
-    """created_at 统一格式化为 %Y-%m-%d %H:%M:%S 字符串（与 notifications 先例一致）。"""
+    """created_at 统一格式化为 %Y-%m-%d %H:%M:%S 字符串（与 notifications 一致）。"""
     if isinstance(created, datetime):
         return created.strftime("%Y-%m-%d %H:%M:%S")
     return str(created or "")
 
 
 def _parse_detail(raw):
-    """把 detail JSON 字符串解析为 object（出参契约 detail: object）。
+    """把 detail JSON 字符串解析为 object（契约 detail: object）。
 
-    解析失败 / 非 dict（如数组、标量）一律兜底为 {"raw": 原文}，NULL 兜底 {}，
+    解析失败 / 非 dict（数组、字符串）一律兜底为 {"raw": 原文}，NULL 返回 {}；
     保证出参恒为 dict 且接口不因脏数据 500（与 notifications._parse_content 同口径）。
     """
     if raw is None:
@@ -130,41 +144,59 @@ def _parse_detail(raw):
     return {"raw": str(parsed)}
 
 
+def _int_or_none(value: Any):
+    if value is None or value == "":
+        return None
+    try:
+        return int(value)
+    except (TypeError, ValueError):
+        return None
+
+
+def _source(row: Dict[str, Any]) -> str:
+    return row.get("source") or ("skill" if row.get("skill") else "box")
+
+
 def _to_item(row: Dict[str, Any]) -> ProgressEventItem:
-    """DB 行 → ProgressEventItem 出参（detail 解析为 object）。"""
+    """DB 行 → ProgressEventItem 出参（detail 恒为 object）。"""
+    pid = row.get("project_id")
     return ProgressEventItem(
         id=int(row.get("id") or 0),
-        project=row.get("project") or "",
-        skill=row.get("skill") or "",
+        project_id=int(pid) if pid is not None else None,
+        project_name=row.get("project_name") or "",
+        skill=row.get("skill") or row.get("role") or "",
         stage=row.get("stage") or "",
         status=row.get("status") or "",
         detail=_parse_detail(row.get("detail")),
         created_at=_fmt_created(row.get("created_at")),
+        source=_source(row),
+        role=row.get("role"),
+        repo_id=_int_or_none(row.get("repo_id")),
+        issue=_int_or_none(row.get("issue")),
+        pr=_int_or_none(row.get("pr")),
     )
 
 
 @router.get("/v1/progress", response_model=ProgressListResponse, tags=["progress"])
-async def list_progress(request: Request, project: str = "",
+async def list_progress(request: Request, project_id: Optional[int] = None,
                         limit: int = PROGRESS_LIMIT_DEFAULT, offset: int = 0,
                         user: Dict[str, Any] = Depends(require_auth)):
-    """查询进度事件列表：项目过滤 + limit/offset 分页，时间倒序（普通登录用户可读）。
+    """查询进度事件列表（项目过滤 + limit/offset 分页，时间倒序，普通登录用户可读）。
 
-    入参：project 可选（精确匹配，空=全部）、limit 1~200（默认 50）、
-    offset ≥0（默认 0）；越界口径为 400 中文 detail
-    （与 GET /notifications 手工校验先例一致，不用 FastAPI 422）。
-    出参：{ total, items: [{ id, project, skill, stage, status, detail, created_at }] }，
-    items 按 created_at DESC, id DESC（时间倒序）；total 为同过滤条件总数。
+    入参：project_id 可选（精确匹配，缺省=全量）；limit 1~200（默认 50），
+    offset ≥0（默认 0），越界统一 400 中文 detail。
+    出参：{ total, items: [{ id, project_id, project_name, skill, stage, status,
+    detail, created_at }] }，items 按 created_at DESC, id DESC。
     """
     check_rate_limit(request)
     if not (1 <= limit <= PROGRESS_LIMIT_MAX):
-        raise HTTPException(status_code=400, detail="limit 需在 1~200 之间")
+        raise HTTPException(status_code=400, detail="limit 必须在 1~200 之间")
     if offset < 0:
         raise HTTPException(status_code=400, detail="offset 不能为负数")
 
-    # 只读查询（同步 DB 函数经 async_call 调用，异常 500 中文 detail）
     try:
         rows, total = await db.async_call(
-            db.list_progress_events, (project or "").strip(), limit, offset)
+            db.list_progress_events, project_id, limit, offset)
     except Exception as e:
         raise HTTPException(status_code=500, detail="进度事件查询失败: %s" % str(e)[:200])
     return ProgressListResponse(
@@ -177,17 +209,15 @@ async def list_progress(request: Request, project: str = "",
             tags=["progress"])
 async def progress_summary(request: Request,
                            user: Dict[str, Any] = Depends(require_auth)):
-    """按项目聚合进度事件（普通登录用户可读；首页进度卡片与项目详情页 AI 开发区共用）。
+    """按项目（project_id）聚合进度事件，普通登录用户可读，用于项目详情 AI 进度。
 
-    聚合口径（正文未细化，按此实现）：
+    聚合口径：
     - current_stage = 该项目最近一条事件的 stage
     - last_event_at = 该项目最近一条事件的 created_at
-    - running = 该项目 status='running' 的事件，按 skill 去重保留最近一条
-      （skill/stage/detail 一组），running 数组时间倒序
+    - running = 该项目 status='running' 的事件按 skill 去重（每个 skill 取最近一条）
     - recent = 该项目最近 5 条事件（时间倒序）
-    - 项目排序：按 last_event_at 倒序（最近活跃在前），同刻按项目名升序
-    时间排序口径统一 created_at DESC, id DESC（与 GET /progress 列表一致）。
-    出参：[ { project, current_stage, last_event_at, running, recent } ]；
+    - 项目排序：按 last_event_at 倒序（活跃在前），同刻按 project_id 稳定排序
+    出参：[ { project_id, project_name, current_stage, last_event_at, running, recent } ]，
     空库返回 []。
     """
     check_rate_limit(request)
@@ -196,41 +226,52 @@ async def progress_summary(request: Request,
     except Exception as e:
         raise HTTPException(status_code=500, detail="进度聚合查询失败: %s" % str(e)[:200])
 
-    # running：按 (project, skill) 去重保留最近一条（行已按时间倒序，首见即最近）
-    running_map: Dict[str, List[ProgressRunningItem]] = {}
+    # running：按 (project_id, skill) 去重保留最近一条（SQL 已按时间倒序）
+    running_map: Dict[Any, List[ProgressRunningItem]] = {}
+    seen_skill = set()
     for row in runnings or []:
-        key = "%s|%s" % (row.get("project") or "", row.get("skill") or "")
-        if key in running_map:
+        pid = row.get("project_id")
+        skill = row.get("skill") or row.get("role") or ""
+        key = (pid, _source(row), skill, _int_or_none(row.get("repo_id")))
+        if key in seen_skill:
             continue
-        running_map.setdefault(key, [])
-        running_map[key].append(ProgressRunningItem(
-            skill=row.get("skill") or "",
+        seen_skill.add(key)
+        running_map.setdefault(pid, []).append(ProgressRunningItem(
+            skill=skill,
             stage=row.get("stage") or "",
             detail=_parse_detail(row.get("detail")),
+            source=_source(row),
+            role=row.get("role"),
+            repo_id=_int_or_none(row.get("repo_id")),
+            issue=_int_or_none(row.get("issue")),
+            pr=_int_or_none(row.get("pr")),
         ))
-    running_by_project: Dict[str, List[ProgressRunningItem]] = {}
-    for key, items in running_map.items():
-        running_by_project.setdefault(key.split("|", 1)[0], []).extend(items)
 
-    # current_stage / recent：行已按时间倒序，逐项目首见即最近一条，累计前 5 条
-    current_stage: Dict[str, str] = {}
-    recent_map: Dict[str, List[ProgressRecentItem]] = {}
+    # current_stage / recent：全量已按时间倒序，取各项目首条与前 5 条
+    current_stage: Dict[Any, str] = {}
+    recent_map: Dict[Any, List[ProgressRecentItem]] = {}
     for row in all_rows or []:
-        proj = row.get("project") or ""
-        if proj not in current_stage:
-            current_stage[proj] = row.get("stage") or ""
-        if len(recent_map.get(proj, [])) < 5:
-            recent_map.setdefault(proj, []).append(ProgressRecentItem(
-                skill=row.get("skill") or "",
+        pid = row.get("project_id")
+        if pid not in current_stage:
+            current_stage[pid] = row.get("stage") or ""
+        if len(recent_map.get(pid, [])) < 5:
+            recent_map.setdefault(pid, []).append(ProgressRecentItem(
+                skill=row.get("skill") or row.get("role") or "",
                 stage=row.get("stage") or "",
                 status=row.get("status") or "",
                 created_at=_fmt_created(row.get("created_at")),
+                source=_source(row),
+                role=row.get("role"),
+                repo_id=_int_or_none(row.get("repo_id")),
+                issue=_int_or_none(row.get("issue")),
+                pr=_int_or_none(row.get("pr")),
             ))
 
     return [ProgressProjectSummary(
-        project=p["project"] or "",
-        current_stage=current_stage.get(p["project"] or "", ""),
+        project_id=p["project_id"] if p.get("project_id") is not None else None,
+        project_name=p.get("project_name") or "",
+        current_stage=current_stage.get(p.get("project_id"), ""),
         last_event_at=_fmt_created(p.get("last_event_at")),
-        running=running_by_project.get(p["project"] or "", []),
-        recent=recent_map.get(p["project"] or "", []),
+        running=running_map.get(p.get("project_id"), []),
+        recent=recent_map.get(p.get("project_id"), []),
     ) for p in projects or []]
