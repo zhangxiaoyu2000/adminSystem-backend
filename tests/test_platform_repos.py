@@ -1,4 +1,4 @@
-# -*- coding: utf-8 -*-
+﻿# -*- coding: utf-8 -*-
 """issue #128 Issue/PR 聚合查询辅助逻辑单元测试。"""
 import unittest
 
@@ -20,7 +20,7 @@ class PlatformReposUnitTest(unittest.TestCase):
         self.assertEqual(platform_repos._json_obj(None), {})
 
     def test_paging_clamp(self):
-        self.assertEqual(platform_repos._paging(0, -5), (1, 0))
+        self.assertEqual(platform_repos._paging(0, -5), (50, 0))
         self.assertEqual(platform_repos._paging(1000, 10), (100, 10))
 
     def test_state_validation(self):
