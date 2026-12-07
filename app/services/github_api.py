@@ -1,4 +1,4 @@
-# -*- coding: utf-8 -*-
+﻿# -*- coding: utf-8 -*-
 """GitHub API 代理（issue #127 / 05 §8）。
 
 - 盒子不持有 installation token：平台用 github_installations + github_app 读取 token，
@@ -73,7 +73,17 @@ def _token_for_repo(repo: Dict[str, Any]) -> str:
     if not installation:
         raise GitHubAPIError(502, "GITHUB_UNAVAILABLE",
                              "仓库 owner 未登记 GitHub App installation: %s" % owner)
-    token = github_app.installation_token(int(installation["installation_id"]))
+    try:
+        token = github_app.installation_token(
+            int(installation["installation_id"]))
+    except github_app.GitHubAppTokenError as exc:
+        raise GitHubAPIError(502, "GITHUB_UNAVAILABLE",
+                             "installation token 换取失败: %s"
+                             % str(exc)[:200])
+    except Exception as exc:  # noqa: BLE001
+        raise GitHubAPIError(502, "GITHUB_UNAVAILABLE",
+                             "installation token 换取失败: %s"
+                             % str(exc)[:200])
     if not token:
         raise GitHubAPIError(502, "GITHUB_UNAVAILABLE",
                              "installation token 未配置: %s" % owner)
