@@ -102,3 +102,9 @@ api_router.include_router(github_proxy.router)
 from . import platform_llm  # noqa: E402
 
 api_router.include_router(platform_llm.router)
+
+
+# issue #131：LLM 代理（追加挂载）
+from . import llm_completions  # noqa: E402
+
+api_router.include_router(llm_completions.router)

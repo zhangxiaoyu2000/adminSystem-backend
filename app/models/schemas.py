@@ -726,3 +726,12 @@ class LLMSettingsRequest(BaseModel):
     budgets: Optional[Any] = None
     policies: Optional[Any] = None
 
+
+# ---------------- LLM 代理（issue #131） ----------------
+
+class LLMCompletionRequest(BaseModel):
+    model: Optional[str] = None
+    messages: Optional[Any] = None
+    stream: Optional[bool] = False
+    max_tokens: Optional[int] = 4096
+

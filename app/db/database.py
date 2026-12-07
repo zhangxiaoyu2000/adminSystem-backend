@@ -5222,3 +5222,22 @@ def record_llm_usage(project_id: int, role: Optional[str], provider: str,
         if conn:
             conn.close()
 
+
+# ---------------- LLM 代理预算（issue #131） ----------------
+
+def sum_llm_cost(project_id: int) -> float:
+    """项目本月 LLM 费用合计（预算判断）。"""
+    conn = None
+    try:
+        conn = get_conn()
+        with conn.cursor() as cur:
+            cur.execute(
+                "SELECT COALESCE(SUM(cost),0) AS total FROM llm_usage "
+                "WHERE project_id=%s AND created_at>=DATE_FORMAT(NOW(),'%%Y-%%m-01')",
+                (int(project_id),))
+            row = cur.fetchone() or {}
+            return float(row.get("total") or 0)
+    finally:
+        if conn:
+            conn.close()
+
