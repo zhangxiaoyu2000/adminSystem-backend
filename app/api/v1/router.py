@@ -126,3 +126,9 @@ api_router.include_router(platform_members.router)
 from . import platform_roles  # noqa: E402
 
 api_router.include_router(platform_roles.router)
+
+
+# issue #135：技能市场（追加挂载）
+from . import platform_skills  # noqa: E402
+
+api_router.include_router(platform_skills.router)

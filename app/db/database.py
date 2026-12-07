@@ -5547,3 +5547,99 @@ def update_project_role(role_id: int, fields: Dict[str, Any]) -> bool:
         if conn:
             conn.close()
 
+
+# ---------------- 技能市场（issue #135） ----------------
+
+def list_skills():
+    conn = None
+    try:
+        conn = get_conn()
+        with conn.cursor() as cur:
+            cur.execute("SELECT id,name,description,latest_version,created_at,"
+                        "updated_at FROM skills ORDER BY id")
+            return cur.fetchall()
+    finally:
+        if conn:
+            conn.close()
+
+
+def get_skill(skill_id: str):
+    conn = None
+    try:
+        conn = get_conn()
+        with conn.cursor() as cur:
+            cur.execute("SELECT id,name,description,latest_version,created_at,"
+                        "updated_at FROM skills WHERE id=%s LIMIT 1",
+                        (str(skill_id),))
+            return cur.fetchone()
+    finally:
+        if conn:
+            conn.close()
+
+
+def create_skill(skill_id: str, name: str, description: str) -> None:
+    conn = None
+    try:
+        conn = get_conn()
+        with conn.cursor() as cur:
+            conn.begin()
+            cur.execute("INSERT INTO skills (id,name,description) VALUES (%s,%s,%s)",
+                        (str(skill_id)[:64], str(name)[:128],
+                         str(description or "")[:2000]))
+            conn.commit()
+    except Exception:
+        if conn:
+            try:
+                conn.rollback()
+            except Exception:
+                pass
+        raise
+    finally:
+        if conn:
+            conn.close()
+
+
+def get_skill_version(skill_id: str, version: str):
+    conn = None
+    try:
+        conn = get_conn()
+        with conn.cursor() as cur:
+            cur.execute(
+                "SELECT id,skill_id,version,checksum,size_bytes,manifest,"
+                "package_path,created_at FROM skill_versions WHERE skill_id=%s "
+                "AND version=%s LIMIT 1", (str(skill_id), str(version)))
+            return cur.fetchone()
+    finally:
+        if conn:
+            conn.close()
+
+
+def create_skill_version(skill_id: str, version: str, checksum: str,
+                         size_bytes: int, manifest: str,
+                         package_path: str) -> int:
+    conn = None
+    try:
+        conn = get_conn()
+        with conn.cursor() as cur:
+            conn.begin()
+            cur.execute(
+                "INSERT INTO skill_versions (skill_id,version,checksum,"
+                "size_bytes,manifest,package_path) VALUES (%s,%s,%s,%s,%s,%s)",
+                (str(skill_id)[:64], str(version)[:32], str(checksum)[:128],
+                 int(size_bytes), str(manifest or ""), str(package_path)[:512]))
+            version_id = int(cur.lastrowid)
+            cur.execute("UPDATE skills SET latest_version=%s WHERE id=%s",
+                        (str(version)[:32], str(skill_id)[:64]))
+            conn.commit()
+            return version_id
+    except Exception:
+        if conn:
+            try:
+                conn.rollback()
+            except Exception:
+                pass
+        raise
+    finally:
+        if conn:
+            conn.close()
+

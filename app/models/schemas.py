@@ -774,3 +774,11 @@ class ProjectRoleUpdateRequest(BaseModel):
     session: Optional[Any] = None
     model_policy: Optional[Any] = None
     resource: Optional[Any] = None
+
+
+# ---------------- 技能市场（issue #135） ----------------
+
+class SkillCreateRequest(BaseModel):
+    id: Optional[str] = None
+    name: Optional[str] = None
+    description: Optional[str] = None
