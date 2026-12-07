@@ -114,3 +114,9 @@ api_router.include_router(llm_completions.router)
 from . import box_credentials  # noqa: E402
 
 api_router.include_router(box_credentials.router)
+
+
+# issue #133：项目成员与申请（追加挂载）
+from . import platform_members  # noqa: E402
+
+api_router.include_router(platform_members.router)

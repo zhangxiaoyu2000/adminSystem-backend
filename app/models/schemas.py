@@ -735,3 +735,13 @@ class LLMCompletionRequest(BaseModel):
     stream: Optional[bool] = False
     max_tokens: Optional[int] = 4096
 
+
+# ---------------- 项目成员/申请（issue #133） ----------------
+
+class ProjectApplicationRequest(BaseModel):
+    reason: Optional[str] = None
+
+
+class ProjectApproveRequest(BaseModel):
+    role: Optional[str] = "viewer"
+
