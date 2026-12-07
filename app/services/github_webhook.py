@@ -110,35 +110,51 @@ def _safe_raw(payload: Dict[str, Any]) -> str:
     return json.dumps(reduced, ensure_ascii=False)
 
 
-def _resolve_repo(payload: Dict[str, Any]):
-    """full_name → 唯一 project_repos 行；多项目同名返回 ambiguous。"""
-    repo = payload.get("repository") if isinstance(payload.get("repository"), dict) else {}
-    full_name = str(repo.get("full_name") or "")
-    if not full_name:
-        return None, "missing_repo", ""
-    rows = db.list_project_repos_by_full_name(full_name)
-    if not rows:
-        return None, "repo_not_registered", full_name
-    if len(rows) > 1:
-        return None, "repo_ambiguous", full_name
+def _installation_allows(payload: Dict[str, Any], full_name: str) -> bool:
+    """校验 webhook 的 installation 是否授权该仓库（无记录时放行）。"""
     installation = payload.get("installation") if isinstance(
         payload.get("installation"), dict) else {}
     installation_id = installation.get("id")
-    if installation_id is not None:
-        inst = db.get_github_installation(int(installation_id))
-        if inst is not None:
-            raw_repos = inst.get("repos")
+    if installation_id is None:
+        return True
+    inst = db.get_github_installation(int(installation_id))
+    if inst is None:
+        return True
+    raw = inst.get("repos")
+    allowed = []
+    if isinstance(raw, list):
+        allowed = [str(item) for item in raw]
+    elif isinstance(raw, str) and raw.strip():
+        try:
+            parsed = json.loads(raw)
+            allowed = [str(item) for item in parsed] if isinstance(parsed, list) else []
+        except Exception:
             allowed = []
-            if isinstance(raw_repos, list):
-                allowed = [str(x) for x in raw_repos]
-            elif isinstance(raw_repos, str) and raw_repos.strip():
-                try:
-                    parsed = json.loads(raw_repos)
-                    allowed = [str(x) for x in parsed] if isinstance(parsed, list) else []
-                except Exception:
-                    allowed = []
-            if allowed and full_name not in allowed:
-                return None, "installation_mismatch", full_name
+    if allowed and full_name not in allowed:
+        return False
+    return True
+
+
+def _resolve_repos(payload: Dict[str, Any]):
+    """full_name → 所有绑定的 project_repos 行（issue #202 多项目）。"""
+    repo = payload.get("repository") if isinstance(
+        payload.get("repository"), dict) else {}
+    full_name = str(repo.get("full_name") or "")
+    if not full_name:
+        return [], "missing_repo", ""
+    rows = db.list_project_repos_by_full_name(full_name)
+    if not rows:
+        return [], "repo_not_registered", full_name
+    if not _installation_allows(payload, full_name):
+        return [], "installation_mismatch", full_name
+    return rows, "", full_name
+
+
+def _resolve_repo(payload: Dict[str, Any]):
+    """兼容旧调用：返回首个绑定行；无绑定时 reason。"""
+    rows, reason, full_name = _resolve_repos(payload)
+    if reason:
+        return None, reason, full_name
     return rows[0], "", full_name
 
 
@@ -321,40 +337,47 @@ def handle_installation_event(github_event: str,
 
 def handle_event(github_event: str, payload: Dict[str, Any],
                  delivery_id: str = "") -> Dict[str, Any]:
-    """处理已验签的 webhook：唯一映射仓库 → 先写快照 → 再发布事件。"""
+    """处理已验签 webhook：更新所有绑定项目快照并逐项目发布事件。"""
     if github_event in ("installation", "installation_repositories"):
         return handle_installation_event(github_event, payload)
-    repo_row, reason, full_name = _resolve_repo(payload)
-    if not repo_row:
+    rows, reason, full_name = _resolve_repos(payload)
+    if not rows:
         return {"ok": True, "ignored": reason, "repo_full_name": full_name}
     item = normalize(github_event, payload)
     if not item:
         return {"ok": True, "ignored": "unsupported_event",
                 "github_event": github_event}
-    project_id = int(repo_row.get("project_id") or 0)
-    repo_pk = int(repo_row.get("id") or 0)
     raw = _safe_raw(payload)
     snap = item.get("snapshot") or {}
-    # 先写快照（upsert 幂等），再发布事件，避免事件已提交但快照失败导致重试重复
-    if snap.get("kind") == "issue":
-        issue = snap.get("issue") or {}
-        db.upsert_issue_snapshot(
-            str(repo_pk), int(issue.get("number") or 0), issue.get("title") or "",
-            issue.get("state") or "", json.dumps(_labels(issue.get("labels")),
-                                                 ensure_ascii=False),
-            json.dumps(_assignees(issue.get("assignees")), ensure_ascii=False),
-            _db_time(item["occurred_at"]), raw)
-    elif snap.get("kind") == "pr":
-        pr = snap.get("pull_request") or {}
-        head = pr.get("head") if isinstance(pr.get("head"), dict) else {}
-        db.upsert_pr_snapshot(
-            str(repo_pk), int(pr.get("number") or 0), pr.get("title") or "",
-            pr.get("state") or "", head.get("sha") or "", pr.get("mergeable"),
-            json.dumps(_labels(pr.get("labels")), ensure_ascii=False),
-            json.dumps(_assignees(pr.get("assignees")), ensure_ascii=False),
-            json.dumps({}, ensure_ascii=False), _db_time(item["occurred_at"]), raw)
-    event_id = event_center.publish_event(
-        item["event_type"], item["payload"], project_id, repo_id=repo_pk,
-        repo_full_name=full_name, occurred_at=item["occurred_at"],
-        event_code=delivery_id)
-    return {"ok": True, "event_id": event_id, "type": item["event_type"]}
+    event_ids = []
+    for repo_row in rows:
+        project_id = int(repo_row.get("project_id") or 0)
+        repo_pk = int(repo_row.get("id") or 0)
+        # 先写快照（upsert 幂等），再发布事件
+        if snap.get("kind") == "issue":
+            issue = snap.get("issue") or {}
+            db.upsert_issue_snapshot(
+                str(repo_pk), int(issue.get("number") or 0),
+                issue.get("title") or "", issue.get("state") or "",
+                json.dumps(_labels(issue.get("labels")), ensure_ascii=False),
+                json.dumps(_assignees(issue.get("assignees")),
+                           ensure_ascii=False),
+                _db_time(item["occurred_at"]), raw)
+        elif snap.get("kind") == "pr":
+            pr = snap.get("pull_request") or {}
+            head = pr.get("head") if isinstance(pr.get("head"), dict) else {}
+            db.upsert_pr_snapshot(
+                str(repo_pk), int(pr.get("number") or 0),
+                pr.get("title") or "", pr.get("state") or "",
+                head.get("sha") or "", pr.get("mergeable"),
+                json.dumps(_labels(pr.get("labels")), ensure_ascii=False),
+                json.dumps(_assignees(pr.get("assignees")),
+                           ensure_ascii=False),
+                json.dumps({}, ensure_ascii=False),
+                _db_time(item["occurred_at"]), raw)
+        event_ids.append(event_center.publish_event(
+            item["event_type"], item["payload"], project_id, repo_id=repo_pk,
+            repo_full_name=full_name, occurred_at=item["occurred_at"],
+            event_code=delivery_id))
+    return {"ok": True, "event_id": event_ids[0], "event_ids": event_ids,
+            "projects": len(event_ids), "type": item["event_type"]}
