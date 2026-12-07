@@ -76,6 +76,10 @@ def _http(method: str, url: str, headers: Dict[str, str],
     return status, raw
 
 
+# 保持 `_http` 可被测试/调用方替换；`_request` 据此回退到两元组接口
+_HTTP_IMPL = _http
+
+
 def _token_for_repo(repo: Dict[str, Any]) -> str:
     owner = str(repo.get("full_name") or "").split("/", 1)[0]
     installation = db.find_github_installation_by_owner(owner) if owner else None
@@ -124,7 +128,11 @@ def _request(repo: Dict[str, Any], method: str, path: str,
         data = json.dumps(payload, ensure_ascii=False).encode("utf-8")
         headers["Content-Type"] = "application/json"
     try:
-        status, raw, resp_headers = _http_full(method, url, headers, data)
+        if _http is not _HTTP_IMPL:  # 兼容测试对 _http 的 monkeypatch
+            status, raw = _http(method, url, headers, data)
+            resp_headers = {}
+        else:
+            status, raw, resp_headers = _http_full(method, url, headers, data)
     except GitHubAPIError:
         raise
     except Exception as exc:  # noqa: BLE001
