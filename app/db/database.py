@@ -5094,3 +5094,20 @@ def get_agent_state_for_pr(project_id: int,
     finally:
         if conn:
             conn.close()
+
+
+# ---------------- GitHub API 代理（issue #127） ----------------
+
+def find_github_installation_by_owner(owner: str) -> Optional[Dict[str, Any]]:
+    conn = None
+    try:
+        conn = get_conn()
+        with conn.cursor() as cur:
+            cur.execute(
+                "SELECT installation_id,owner,repos,status FROM github_installations "
+                "WHERE owner=%s AND status='active' ORDER BY installation_id LIMIT 1",
+                (str(owner),))
+            return cur.fetchone()
+    finally:
+        if conn:
+            conn.close()

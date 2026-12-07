@@ -665,6 +665,52 @@ class GithubInstallationRequest(BaseModel):
     status: Optional[str] = "active"
 
 
+# ---------------- GitHub API 代理（issue #127） ----------------
+
+class GithubIssueCreateRequest(BaseModel):
+    title: Optional[str] = None
+    body: Optional[str] = None
+    labels: Optional[List[str]] = None
+    assignees: Optional[List[str]] = None
+
+
+class GithubIssueUpdateRequest(BaseModel):
+    state: Optional[str] = None
+    labels: Optional[List[str]] = None
+    body: Optional[str] = None
+
+
+class GithubCommentRequest(BaseModel):
+    body: Optional[str] = None
+
+
+class GithubPullCreateRequest(BaseModel):
+    title: Optional[str] = None
+    head: Optional[str] = None
+    base: Optional[str] = None
+    body: Optional[str] = None
+    draft: Optional[bool] = False
+
+
+class GithubReviewRequest(BaseModel):
+    event: Optional[str] = None
+    commit_id: Optional[str] = None
+    body: Optional[str] = None
+
+
+class GithubMergeRequest(BaseModel):
+    commit_title: Optional[str] = None
+    commit_message: Optional[str] = None
+    merge_method: Optional[str] = "merge"
+    sha: Optional[str] = None
+
+
+class GithubTagRequest(BaseModel):
+    tag: Optional[str] = None
+    commit: Optional[str] = None
+    message: Optional[str] = None
+
+
 # ---------------- 盒子管理（issue #123） ----------------
 
 class BoxMigrateRequest(BaseModel):
