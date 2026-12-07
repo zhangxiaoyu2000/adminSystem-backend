@@ -109,17 +109,28 @@ async def create_ai_chat(request: Request, payload: AiChatCreateRequest,
         member = await db.async_call(db.get_project_member, project_id, uid)
         if not member:
             raise HTTPException(status_code=403, detail="非项目成员，不能创建会话")
-    existing = await db.async_call(db.get_open_ai_chat_by_project, project_id)
-    if existing:
-        raise HTTPException(status_code=409,
-                            detail={"message": "项目已有 open 会话",
-                                    "chat_id": int(existing["id"])})
+    lock_name = "ai-chat-project:%d" % project_id
+    lock = await db.async_call(db.acquire_named_lock, lock_name, 10)
+    if lock is None:
+        raise HTTPException(status_code=409, detail="会话正在创建，请稍后重试")
     try:
+        existing = await db.async_call(db.get_open_ai_chat_by_project, project_id)
+        if existing:
+            raise HTTPException(status_code=409,
+                                detail={"message": "项目已有 open 会话",
+                                        "chat_id": int(existing["id"])})
         row = await db.async_call(db.create_ai_chat_session,
                                   uid, project_id, project_name, title)
+    except HTTPException:
+        raise
     except Exception as e:
         raise HTTPException(status_code=500,
                             detail="会话创建失败: %s" % str(e)[:200])
+    finally:
+        try:
+            await db.async_call(db.release_named_lock, lock, lock_name)
+        except Exception:  # noqa: BLE001
+            logger.warning("[ai-chat] release project lock failed: %s", lock_name)
     if not row:
         raise HTTPException(status_code=500, detail="会话创建失败")
     # 向盒子下发 chat.open（05 §4.6）；失败不阻断创建，仅记日志

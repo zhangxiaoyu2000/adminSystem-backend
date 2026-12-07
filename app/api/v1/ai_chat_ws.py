@@ -25,6 +25,7 @@
 """
 import json
 import logging
+from datetime import datetime, timezone
 from typing import Any, Dict, List, Optional
 
 from fastapi import APIRouter, Query, WebSocket, WebSocketDisconnect
@@ -61,6 +62,10 @@ def _rfc3339(value: Any) -> str:
     if hasattr(value, "strftime"):
         return value.strftime("%Y-%m-%dT%H:%M:%SZ")
     return str(value or "")
+
+
+def _now_rfc3339() -> str:
+    return datetime.now(timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ")
 
 
 def _resolve_role(payload: Dict[str, Any], session: Dict[str, Any]) -> str:
@@ -111,15 +116,20 @@ async def _handle_frame(hub, chat_id: int, role: str, ws: WebSocket,
         logger.info("[ai-chat %s] 忽略非法 type=%r (role=%s)", chat_id, ftype, role)
         return
     if ftype == "ping":
-        # 服务端回 pong（回给发送方）；心跳维持由客户端 ping 驱动
+        # 服务端回 pong（回给发送方）；AI 端（盒子）帧严格 RFC3339
         await hub.send_to(chat_id, role,
                           {"type": "pong", "role": role, "content": "",
-                           "options": [], "created_at": db.now_str()})
+                           "options": [],
+                           "created_at": _now_rfc3339() if role == "ai"
+                           else db.now_str()})
         return
     if ftype == "typing":
+        # 用户 → AI 的 typing 用 RFC3339；AI → 浏览器保持旧格式
         await hub.send_to_peer(chat_id, role,
                                {"type": "typing", "role": role, "content": "",
-                                "options": [], "created_at": db.now_str()})
+                                "options": [],
+                                "created_at": _now_rfc3339() if role == "user"
+                                else db.now_str()})
         return
     # message / question / summary：content 必填非空
     content = frame.get("content")
