@@ -176,3 +176,23 @@ def box_stats(box_id: str, request: Request,
         "network_rx_bytes": data.get("network_rx_bytes", 0),
         "network_tx_bytes": data.get("network_tx_bytes", 0),
     }
+
+
+@router.delete("/v1/platform/boxes/{box_id}", tags=["platform"])
+def delete_box(box_id: str, request: Request,
+               user: Dict[str, Any] = Depends(
+                   require_permission("host:box_delete"))):
+    """删除已销毁盒子记录（含 box_manifests/agent_sessions/agent_states）。"""
+    check_rate_limit(request)
+    box = _box_or_404(box_id)
+    if str(box.get("state") or "") != "destroyed":
+        raise HTTPException(status_code=409, detail="仅 destroyed 盒子可删除")
+    actor = user.get("username") or user.get("sub") or "unknown"
+    audit.write_audit(actor, "box.delete", "box", box_id,
+                      ip=get_client_ip(request),
+                      detail={"project_id": int(box.get("project_id") or 0)})
+    info = db.delete_box_record(box_id)
+    if not info:
+        raise HTTPException(status_code=404, detail="盒子不存在")
+    return {"deleted": True}
+
