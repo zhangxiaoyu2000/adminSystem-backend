@@ -5111,3 +5111,41 @@ def find_github_installation_by_owner(owner: str) -> Optional[Dict[str, Any]]:
     finally:
         if conn:
             conn.close()
+
+
+# ---------------- AI 需求会话改造（issue #129 / 05 §7） ----------------
+
+def get_open_ai_chat_by_project(project_id: int) -> Optional[Dict[str, Any]]:
+    conn = None
+    try:
+        conn = get_conn()
+        with conn.cursor() as cur:
+            cur.execute(
+                "SELECT id,user_id,project_id,status FROM ai_chat_sessions "
+                "WHERE project_id=%s AND status='open' ORDER BY id DESC LIMIT 1",
+                (int(project_id),))
+            return cur.fetchone()
+    finally:
+        if conn:
+            conn.close()
+
+
+def list_ai_chat_sessions_visible(user_id: int) -> List[Dict[str, Any]]:
+    """创建者本人 + 所属项目成员可见的会话（closed 也返回，按最近活跃排序）。"""
+    conn = None
+    try:
+        conn = get_conn()
+        with conn.cursor() as cur:
+            cur.execute(
+                "SELECT DISTINCT s.id,s.project_id,s.project_name,s.title,"
+                "s.status,s.created_at,s.last_message_at "
+                "FROM ai_chat_sessions s LEFT JOIN project_members m "
+                "ON m.project_id=s.project_id AND m.user_id=%s "
+                "WHERE s.user_id=%s OR m.user_id IS NOT NULL "
+                "ORDER BY s.last_message_at DESC, s.id DESC",
+                (int(user_id), int(user_id)))
+            return cur.fetchall()
+    finally:
+        if conn:
+            conn.close()
+
