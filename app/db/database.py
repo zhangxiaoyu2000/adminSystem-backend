@@ -5850,3 +5850,40 @@ def update_release_result(release_id: int, status: str, repos) -> bool:
         if conn:
             conn.close()
 
+
+# ---------------- 删除销毁盒子（issue #170） ----------------
+
+def delete_box_record(box_id: str):
+    conn = None
+    try:
+        conn = get_conn()
+        with conn.cursor() as cur:
+            conn.begin()
+            cur.execute("SELECT project_id,state FROM boxes WHERE box_id=%s "
+                        "FOR UPDATE", (str(box_id),))
+            row = cur.fetchone()
+            if not row:
+                conn.rollback()
+                return None
+            cur.execute("DELETE FROM agent_states WHERE session_id IN "
+                        "(SELECT session_id FROM agent_sessions WHERE box_id=%s)",
+                        (str(box_id),))
+            cur.execute("DELETE FROM agent_sessions WHERE box_id=%s",
+                        (str(box_id),))
+            cur.execute("DELETE FROM box_manifests WHERE box_id=%s",
+                        (str(box_id),))
+            cur.execute("DELETE FROM boxes WHERE box_id=%s", (str(box_id),))
+            conn.commit()
+            return {"project_id": int(row.get("project_id") or 0),
+                    "state": row.get("state") or ""}
+    except Exception:
+        if conn:
+            try:
+                conn.rollback()
+            except Exception:
+                pass
+        raise
+    finally:
+        if conn:
+            conn.close()
+
